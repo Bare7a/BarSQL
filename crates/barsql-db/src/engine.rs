@@ -1,11 +1,13 @@
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use barsql_core::TableStructure;
 use barsql_core::schema::primary_keys;
 use barsql_core::{
-    ColumnInfo, ConnectionConfig, ConnectionStatus, ConstraintInfo, DriverType, FunctionList, IndexInfo, ObjectKind,
-    ObjectRef, QueryError, RoutineInfo, Row, RowDelete, RowUpdate, SchemaInfo, TableDataRequest, TableInfo,
-    TriggerInfo, Value,
+    ColumnInfo, ConnectionConfig, ConnectionStatus, ConstraintInfo, DatabaseInfo, DriverType, FunctionList, IndexInfo,
+    ObjectKind, ObjectRef, QueryError, ReferencingKey, RoutineInfo, Row, RowDelete, RowUpdate, SchemaInfo,
+    TableDataRequest, TableInfo, TableSize, TriggerInfo, Value,
 };
 use barsql_sql::dml::{build_insert, build_insert_with, build_table_select};
 use barsql_sql::{
@@ -23,6 +25,12 @@ use crate::script::{Buffered, StatementRunner};
 use crate::sqlite::{SqliteConnectOptions, SqliteEngine, SqliteSession};
 use crate::turso::{TursoEngine, TursoOptions, TursoSession};
 use crate::{Cancel, ChunkBuilder, ResultChunk};
+
+// Postgres' invalid_catalog_name, MySQL's ER_BAD_DB_ERROR, ClickHouse's UNKNOWN_DATABASE, SQL Server's "Cannot open
+// database".
+pub fn is_missing_database(error: &QueryError) -> bool {
+    matches!(error.code.as_str(), "3D000" | "1049" | "81" | "4060")
+}
 
 // A pool for Postgres, MySQL and SQL Server, a single connection for SQLite, an HTTP client for Turso and
 // ClickHouse.
@@ -138,9 +146,7 @@ impl Engine {
             }
             .await;
             match listed {
-                // Postgres' invalid_catalog_name, MySQL's ER_BAD_DB_ERROR, ClickHouse's UNKNOWN_DATABASE, SQL Server's
-                // "Cannot open database".
-                Err(error) if matches!(error.code.as_str(), "3D000" | "1049" | "81" | "4060") => missing = Some(error),
+                Err(error) if is_missing_database(&error) => missing = Some(error),
                 other => return other,
             }
         }
@@ -209,6 +215,17 @@ impl Engine {
         dispatch!(self, e => e.connection_info().await)
     }
 
+    pub async fn round_trip(&self) -> Result<Option<Duration>, QueryError> {
+        Ok(Some(match self {
+            Engine::Postgres(e) => e.round_trip().await?,
+            Engine::MySql(e) => e.round_trip().await?,
+            Engine::SqlServer(e) => e.round_trip().await?,
+            Engine::ClickHouse(e) => e.round_trip().await?,
+            Engine::Turso(e) => e.round_trip().await?,
+            Engine::Sqlite(_) => return Ok(None),
+        }))
+    }
+
     pub async fn list_schemas(&self) -> Result<Vec<SchemaInfo>, QueryError> {
         dispatch!(self, e => e.list_schemas().await)
     }
@@ -219,6 +236,29 @@ impl Engine {
 
     pub async fn list_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnInfo>, QueryError> {
         dispatch!(self, e => e.list_columns(schema, table).await)
+    }
+
+    // ClickHouse keeps no foreign keys.
+    pub async fn referencing_keys(&self, schema: &str, table: &str) -> Result<Vec<ReferencingKey>, QueryError> {
+        match self {
+            Engine::Postgres(e) => e.referencing_keys(schema, table).await,
+            Engine::MySql(e) => e.referencing_keys(schema, table).await,
+            Engine::SqlServer(e) => e.referencing_keys(schema, table).await,
+            Engine::Sqlite(e) => e.referencing_keys(schema, table).await,
+            Engine::Turso(e) => e.referencing_keys(schema, table).await,
+            Engine::ClickHouse(_) => Ok(Vec::new()),
+        }
+    }
+
+    // SQLite and Turso keep no figures short of counting every row.
+    pub async fn table_sizes(&self, schema: &str) -> Result<HashMap<String, TableSize>, QueryError> {
+        match self {
+            Engine::Postgres(e) => e.table_sizes(schema).await,
+            Engine::MySql(e) => e.table_sizes(schema).await,
+            Engine::SqlServer(e) => e.table_sizes(schema).await,
+            Engine::ClickHouse(e) => e.table_sizes(schema).await,
+            Engine::Sqlite(_) | Engine::Turso(_) => Ok(HashMap::new()),
+        }
     }
 
     pub async fn list_indexes(&self, schema: &str, table: &str) -> Result<Vec<IndexInfo>, QueryError> {
@@ -261,6 +301,26 @@ impl Engine {
             Self::ClickHouse(e) => e.list_databases().await,
             Self::SqlServer(e) => e.list_databases().await,
             Self::Sqlite(_) | Self::Turso(_) => Ok(Vec::new()),
+        }
+    }
+
+    pub async fn database_list(&self) -> Result<Vec<DatabaseInfo>, QueryError> {
+        match self {
+            Self::Postgres(e) => e.database_list().await,
+            Self::MySql(e) => e.database_list().await,
+            Self::ClickHouse(e) => e.database_list().await,
+            Self::SqlServer(e) => e.database_list().await,
+            Self::Sqlite(_) | Self::Turso(_) => Ok(Vec::new()),
+        }
+    }
+
+    pub async fn database_sizes(&self) -> Result<HashMap<String, u64>, QueryError> {
+        match self {
+            Self::Postgres(e) => e.database_sizes().await,
+            Self::MySql(e) => e.database_sizes().await,
+            Self::ClickHouse(e) => e.database_sizes().await,
+            Self::SqlServer(e) => e.database_sizes().await,
+            Self::Sqlite(_) | Self::Turso(_) => Ok(HashMap::new()),
         }
     }
 

@@ -92,7 +92,7 @@ struct Call<'a> {
 
 impl ChEngine {
     pub async fn connect(options: ChOptions) -> Result<Arc<Self>, QueryError> {
-        let tunnel = options.ssh.clone().map(TunnelSlot::new);
+        let tunnel = options.ssh.clone().map(TunnelSlot::shared);
         let tls = match options.tls {
             Some(mode) => Some(
                 http_client_config(mode)
@@ -206,6 +206,11 @@ impl ChEngine {
             rows.push(tsv::text_fields(&line));
         }
         Ok(rows)
+    }
+
+    // /ping answers without running a query, so it adds nothing to the server's query log.
+    pub async fn round_trip(&self) -> Result<Duration, QueryError> {
+        Ok(self.client.time(&Request::get("/ping"), MAX_ERROR).await?)
     }
 
     // A statement of the app's own that returns nothing, like KILL QUERY.
@@ -368,7 +373,10 @@ impl Streaming<'_> {
         self.kinds = columns.iter().map(|c| types::kind(&c.type_name)).collect();
         self.builder = ChunkBuilder::new(columns.len(), self.batch_rows.min(1024));
         let columns: Arc<[ColumnMeta]> = columns.into();
-        let _ = self.sink.send(ScriptEvent::Meta { result_index: self.index, columns: columns.clone() }).await;
+        let _ = self
+            .sink
+            .send(ScriptEvent::Meta { result_index: self.index, columns: columns.clone(), statement: self.stmt.into() })
+            .await;
         self.columns = Some(columns);
     }
 

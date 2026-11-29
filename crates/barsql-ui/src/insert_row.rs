@@ -130,7 +130,6 @@ pub struct InsertRowForm {
     error: Option<SharedString>,
     invalid: Option<Invalid>,
     on_inserted: OnInserted,
-    scroll: ScrollHandle,
 }
 
 impl InsertRowForm {
@@ -172,7 +171,6 @@ impl InsertRowForm {
             error: None,
             invalid: None,
             on_inserted,
-            scroll: ScrollHandle::new(),
         }
     }
 
@@ -398,7 +396,7 @@ impl InsertRowForm {
 impl Render for InsertRowForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = if self.loading {
-            modal::body().child(div().text_size(TEXT_SM).child(t(cx, "tableView.addRowDialog.loading")))
+            modal::body().child(form::loading_state(t(cx, "tableView.addRowDialog.loading"), cx))
         } else {
             let message = self.invalid.map(|invalid| match invalid {
                 Invalid::Required => t(cx, "tableView.addRowDialog.errorRequired"),
@@ -413,7 +411,7 @@ impl Render for InsertRowForm {
                 .child(v_flex().gap(rems(0.923)).mt(rems(0.615)).children(fields))
         };
         let (ready, saving) = (self.ready(), self.saving);
-        modal::scroll_content().child(modal::scroll_body(&self.scroll, body)).child(
+        modal::scroll_content().child(modal::scroll_body(body)).child(
             modal::footer(cx)
                 .child(
                     Button::new("insert-row-cancel")

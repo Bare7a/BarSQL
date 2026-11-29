@@ -1,24 +1,24 @@
 {
   "update": {
-    "checking": "Checking for Updates…",
+    "checking": "Checking for updates…",
     "contacting": "Contacting update server…",
-    "available": "Update Available",
-    "upToDate": "You're Up to Date",
-    "failed": "Update Failed",
-    "skip": "Skip This Version",
-    "remind": "Remind Me Later",
-    "retry": "Try Again",
-    "install": "Install Update",
-    "restart": "Restart & Apply",
-    "downloading": "Downloading Update",
+    "available": "Update available",
+    "upToDate": "You're up to date",
+    "failed": "Update failed",
+    "skip": "Skip this version",
+    "remind": "Remind me later",
+    "retry": "Try again",
+    "install": "Install update",
+    "restart": "Restart & apply",
+    "downloading": "Downloading update",
     "starting": "Starting download…",
     "progress": "{{percent}}% · {{written}} of {{total}}",
     "downloaded": "Downloaded {{written}}",
-    "verifying": "Verifying Update",
+    "verifying": "Verifying update",
     "checksum": "Checking the checksum…",
-    "installing": "Installing Update",
+    "installing": "Installing update",
     "unpacking": "Unpacking and staging…",
-    "ready": "Update Ready",
+    "ready": "Update ready",
     "adminPrompt": "BarSQL needs your password to install the update.",
     "during": "During {{stage}}: {{message}}",
     "stage": {
@@ -29,6 +29,8 @@
     }
   },
   "app": {
+    "recentConnections": "Recent connections",
+    "pickEngine": "Or start with an engine",
     "queryTabWithConn": "Query {{num}} · {{conn}}",
     "statusRunning": "Running… {{seconds}} s",
     "statusStreaming_one": "Streaming… {{count}} row · {{seconds}} s",
@@ -45,6 +47,15 @@
     "columnCount_other": "{{count}} columns"
   },
   "editor": {
+    "runAll": "Run all",
+    "replaceAll": "Replace all",
+    "findNext": "Find next",
+    "actionSaveQuery": "Save query",
+    "actionRunSelection": "Run selection",
+    "actionRunAll": "Run all",
+    "actionRenameSaved": "Rename saved query",
+    "moveToDatabase": "Switch database",
+    "databaseBusy": "Finish the transaction or edits first",
     "sql": {
       "columnsCount_one": "{{count}} column",
       "columnsCount_other": "{{count}} columns",
@@ -75,9 +86,36 @@
     "contextFormat": "Format SQL",
     "beginTxn": "Begin transaction",
     "beginTxnHint": "Queries on this tab run in it until you commit or roll back",
-    "contextGoToDefinition": "Go to definition"
+    "contextGoToDefinition": "Go to definition",
+    "changedOnDisk": "This query's file changed on disk.",
+    "goneFromDisk": "This query's file was deleted or moved. Saving writes it again.",
+    "reloadFromDisk": "Reload",
+    "keepMine": "Keep my edits",
+    "saveOptions": "Save options",
+    "saveAs": "Save as…"
   },
   "connection": {
+    "tabColor": "Tab color",
+    "sslMode": "SSL mode",
+    "sshUsername": "SSH username",
+    "sshPort": "SSH port",
+    "sshPassword": "SSH password",
+    "sshPassphrase": "Key passphrase",
+    "sshKnownHosts": "known_hosts file",
+    "sshKeyPath": "Private key file",
+    "sshHost": "SSH host",
+    "newTitle": "New connection",
+    "namePlaceholder": "My database",
+    "file": "Database file",
+    "editTitle": "Edit connection",
+    "driver": "Database type",
+    "defaultSchema": "Default schema",
+    "showAllDatabases": "Show all databases",
+    "showAllDatabasesHint": "Lists the server's databases in the sidebar.",
+    "defaultDatabase": "Default database",
+    "pasteUrl": "Fill in the fields from a connection URL on the clipboard",
+    "copyUrl": "Copy as a URL, without the password",
+    "clipboardNotUrl": "The clipboard doesn't hold a connection URL BarSQL can read",
     "turso": "Turso / libSQL",
     "clickhouse": "ClickHouse",
     "sqlserver": "SQL Server",
@@ -120,10 +158,22 @@
     "driverNotInBuild": "{{driver}} is not available in this build."
   },
   "results": {
+    "planFullScan": "Full scan",
+    "planFullScanHint": "Reads every row of the table. An index on the columns it filters by may let it skip most of them",
     "messages": "Messages",
     "messagesCount": "{{count}} message",
     "messagesCount_other": "{{count}} messages",
     "copyMessages": "Copy all messages",
+    "messagesMatched_one": "{{matched}} of {{count}} message",
+    "messagesMatched_other": "{{matched}} of {{count}} messages",
+    "messagesWarnings_one": "{{count}} warning",
+    "messagesWarnings_other": "{{count}} warnings",
+    "filterMessages": "Filter messages",
+    "filterAll": "All",
+    "filterWarnings": "Warnings",
+    "filterNotices": "Notices",
+    "filterInfo": "Info",
+    "noMessagesMatch": "No message matches the filter",
     "outcomeRows": "{{count}} row",
     "outcomeRows_other": "{{count}} rows",
     "outcomeAffected": "{{count}} row affected",
@@ -145,8 +195,9 @@
     "copyMessage": "Copy message",
     "metaRows_one": "{{count}} row · {{ms}} ms",
     "metaRows_other": "{{count}} rows · {{ms}} ms",
-    "metaRowsShort_one": "{{ms}} ms · {{count}} row",
-    "metaRowsShort_other": "{{ms}} ms · {{count}} rows",
+    "metaAffected_one": "{{count}} row affected · {{ms}} ms",
+    "metaAffected_other": "{{count}} rows affected · {{ms}} ms",
+    "metaDone": "Done · {{ms}} ms",
     "copyAs": "Copy as {{format}}",
     "planShowQuiet_one": "Show 1 more (0 or false)",
     "planShowQuiet_other": "Show {{count}} more (0 or false)",
@@ -158,6 +209,17 @@
     "discardConfirm": "Discard and run"
   },
   "sidebar": {
+    "schemaFailed": "Could not load the schema",
+    "connectFailed": "Could not connect to {{name}}",
+    "newDatabase": "New database…",
+    "databaseInUse": "\"{{tab}}\" has unfinished work on this database.",
+    "databaseOptions": "Database options",
+    "databases": "Databases",
+    "databaseDefault": "default",
+    "showSystemDatabases": "System databases",
+    "filterDatabases": "Filter databases",
+    "databaseNoAccess": "no access",
+    "connectToListDatabases": "Connect to see databases",
     "newTable": "New table…",
     "editStructure": "Edit structure…",
     "viewStructure": "View structure",
@@ -181,7 +243,14 @@
       "identity": "auto-generated",
       "computed": "computed",
       "values": "values: {{values}}"
-    }
+    },
+    "personal": "Personal",
+    "sharedFolders": "Shared folders for this connection",
+    "addSharedFolder": "Add shared folder…",
+    "pickSharedFolder": "Select a folder of SQL files",
+    "openFolder": "Open folder",
+    "removeFromConnection": "Remove from this connection",
+    "moveQueryTo": "Move to"
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",
@@ -208,6 +277,12 @@
     "arrayError": "This doesn't read as an array any more."
   },
   "jsonViewer": {
+    "referencedBy": "Referenced by",
+    "fields": "Fields",
+    "json": "JSON",
+    "copyValue": "Click to copy",
+    "noFieldMatch": "No column or value matches the filter",
+    "allNull": "Every column is NULL",
     "filterPlaceholder": "Filter keys and values",
     "noMatch": "// No key or value matches the filter",
     "row": "Row {{number}}",
@@ -242,6 +317,7 @@
     "showAllColumns": "Show all columns"
   },
   "tableView": {
+    "clearFilter": "Clear filter",
     "structure": "Structure",
     "markRows": "Mark {{count}} row for delete",
     "markRows_other": "Mark {{count}} rows for delete",
@@ -263,7 +339,8 @@
   "shortcuts": {
     "items": {
       "runSelection": "Run selection or statement",
-      "commandPalette": "Command palette"
+      "commandPalette": "Command palette",
+      "saveQueryAs": "Save query as"
     }
   },
   "tabs": {
@@ -303,6 +380,10 @@
     "exportStopped_other": "Export stopped - {{fileName}} holds only the first {{count}} rows"
   },
   "menu": {
+    "quickSearch": "Quick search",
+    "reopenClosedTab": "Reopen closed tab",
+    "closeTab": "Close tab",
+    "newTab": "New tab",
     "editTableStructure": "Edit table structure",
     "newTable": "New table",
     "toggleSidebar": "Sidebar",
@@ -312,7 +393,7 @@
     "cut": "Cut",
     "copy": "Copy",
     "paste": "Paste",
-    "selectAll": "Select All",
+    "selectAll": "Select all",
     "services": "Services",
     "hideApp": "Hide BarSQL",
     "hideOthers": "Hide Others",
@@ -323,7 +404,9 @@
     "zoom": "Zoom",
     "bringAllToFront": "Bring All to Front",
     "stripedRows": "Striped rows",
-    "commandPalette": "Command Palette…"
+    "typeColors": "Color values by type",
+    "enterAcceptsSuggestions": "Accept suggestions with Enter",
+    "commandPalette": "Command palette…"
   },
   "errors": {
     "pathNotText": "Can't use {{path}}: its path isn't valid UTF-8. Rename it and try again.",
@@ -339,7 +422,10 @@
     "historyNotSaved": "Query history could not be saved: {{error}}. Recent won't list new queries until saving works again.",
     "code": "Code {{code}}",
     "useName": "Use {{name}}",
-    "didYouMean": "Did you mean {{name}}?"
+    "didYouMean": "Did you mean {{name}}?",
+    "bug": "BarSQL hit a bug. The details are in crash.log in the data folder.",
+    "moveQueryFailed": "Could not move query",
+    "addFolderFailed": "Could not add folder"
   },
   "goToLine": { "title": "Go to line", "label": "Line, or line:column", "go": "Go" },
   "status": {
@@ -356,12 +442,60 @@
     "readOnly": "Read-only",
     "protected": "Asks before changes",
     "extensions": "{{count}} extension",
-    "extensions_other": "{{count}} extensions"
+    "extensions_other": "{{count}} extensions",
+    "showSidebar": "Show sidebar",
+    "hideSidebar": "Hide sidebar",
+    "showJsonViewer": "Show JSON viewer",
+    "hideJsonViewer": "Hide JSON viewer",
+    "aiRead": "AI access",
+    "aiWrite": "AI can write",
+    "aiReadHint": "AI apps can query this database over MCP",
+    "aiWriteHint": "AI apps can query and change this database over MCP",
+    "update": {
+      "available": "Update to {{version}}",
+      "downloading": "Updating {{percent}}%",
+      "busy": "Updating…",
+      "ready": "Restart to update",
+      "failed": "Update failed"
+    },
+    "details": {
+      "latency": "Round trip {{ms}} ms when it connected",
+      "database": "Database {{database}} · Schema {{schema}}",
+      "databaseOnly": "Database {{database}}",
+      "ssh": "Through SSH {{address}}",
+      "tls": "TLS: {{mode}}"
+    }
   },
   "theme": {
     "dark": "Dark",
     "light": "Light",
-    "system": "Match system"
+    "system": "Match system",
+    "laterDark": "{{name}} will show when your system switches to dark mode",
+    "laterLight": "{{name}} will show when your system switches to light mode",
+    "darkThemes": "Dark theme",
+    "lightThemes": "Light theme",
+    "select": "Select theme…",
+    "search": "Search themes…",
+    "customize": "Customize current theme…",
+    "openFolder": "Open themes folder",
+    "customName": "{{name}} (custom)",
+    "customNameN": "{{name}} (custom {{n}})",
+    "customizeFailed": "Couldn't save a copy of the theme: {{error}}",
+    "openFile": "Open file",
+    "problems": {
+      "unreadable": "couldn't be read: {{error}}",
+      "notJson": "line {{line}}, column {{column}}: {{error}}",
+      "tooBig": "is over 1 MB, so it was skipped",
+      "noThemes": "has no themes",
+      "missingName": "a theme has no name",
+      "missingMode": "{{theme}} needs \"mode\": \"dark\" or \"light\"",
+      "builtInName": "{{theme}} is a built-in theme's name",
+      "duplicateName": "{{theme}} is already used by another theme",
+      "badValue": "{{theme}}: {{key}} isn't valid",
+      "unknownKey": "{{theme}}: {{key}} isn't a theme key",
+      "more": "and {{count}} more problem",
+      "more_other": "and {{count}} more problems"
+    }
   },
   "commandPalette": {
     "placeholder": "Type a command…",
@@ -373,6 +507,8 @@
     "description": "Each value goes into the query as SQL, so put text in quotes: 'Ann'. An empty value runs as NULL."
   },
   "import": {
+    "runRows": "Import {{rows}} row",
+    "runRows_other": "Import {{rows}} rows",
     "notUtf8": "This file isn't UTF-8 text, so characters it can't read will import as �. Save it as UTF-8 and choose it again.",
     "fileRows_one": "{{rows}} row",
     "fileRows_other": "{{rows}} rows",
@@ -414,8 +550,6 @@
     "rowsBy": "Rows by {{label}}",
     "valuesBy": "{{values}} by {{label}}",
     "nothingToCombine": "Each label has one row, so there's nothing to combine",
-    "rowCount_one": "{{count}} row",
-    "rowCount_other": "{{count}} rows",
     "cappedTop": "the largest {{shown}} of {{total}} labels",
     "cappedFirst": "the first {{shown}} of {{total}} labels",
     "cappedRows": "first {{count}} rows",
@@ -453,6 +587,11 @@
     }
   },
   "erDiagram": {
+    "exportSvg": "Save as SVG",
+    "tables": "{{count}} table",
+    "tables_other": "{{count}} tables",
+    "foreignKeys": "{{count}} foreign key",
+    "foreignKeys_other": "{{count}} foreign keys",
     "menu": "ER diagram",
     "title": "ER diagram · {{schema}}",
     "loading": "Loading tables…",
@@ -462,14 +601,20 @@
     "search": "Find a table",
     "matches": "{{index}} of {{count}}",
     "noMatches": "No table matches",
-    "keysOnly": "Keys only",
     "keysOnlyTooltip": "Show only the key columns",
     "zoomIn": "Zoom in",
     "zoomOut": "Zoom out",
     "zoomReset": "Back to 100%",
-    "fit": "Fit",
     "fitTooltip": "Show the whole diagram",
     "open": "Open table"
+  },
+  "schemaChange": {
+    "createDatabase": "New database",
+    "renameDatabase": "Rename database",
+    "dropDatabase": "Drop database",
+    "dropDatabaseDescription": "Delete \"{{name}}\" and all its data? This cannot be undone.",
+    "name": "Name",
+    "created": "Created \"{{name}}\""
   },
   "schemaDiff": {
     "menu": "Compare schema…",
@@ -576,7 +721,7 @@
     "foreignKeys": "Foreign keys",
     "checks": "Checks",
     "loadFailed": "Couldn't load the table's structure",
-    "retry": "Try Again",
+    "retry": "Try again",
     "name": "Name",
     "type": "Type",
     "nullable": "Nullable",
@@ -594,5 +739,23 @@
       "autoIncrement": "Auto-increment",
       "seeded": "Identity ({{seed}}, {{increment}})"
     }
+  },
+  "quickSearch": {
+    "title": "Quick search",
+    "groupTabs": "Open tabs",
+    "groupTables": "Tables",
+    "groupSaved": "Saved queries",
+    "groupConnections": "Connections",
+    "navigate": "Navigate",
+    "open": "Open",
+    "close": "Close"
+  },
+  "uiZoom": {
+    "label": "UI zoom"
+  },
+  "dialog": {
+    "saveTo": "Save to",
+    "saveToFile": "Creates {{file}}",
+    "deleteSharedDescription": "Delete {{file}} from disk? Editor tabs linked to it stay open but are no longer synced."
   }
 }

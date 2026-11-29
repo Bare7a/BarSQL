@@ -17,11 +17,12 @@ mod tabs;
 pub mod update;
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-use barsql_core::{ConnectionConfig, QueryError};
+use barsql_core::{ConnectionConfig, QueryError, scope};
 use barsql_db::Engine;
 use barsql_storage::Stores;
 
@@ -31,7 +32,7 @@ pub use barsql_io::{CsvOptions, ImportPreview};
 pub use barsql_storage::{
     AlgebraRef, ConnectionFolder, DiagramRef, EditorSession, EditorTab, HISTORY_LIMIT, StructureRef, TableViewRef,
 };
-pub use edits::{ApplyError, ResultEdits, ResultTable};
+pub use edits::{ApplyError, ResultEdits, ResultTable, traced_beside_run, traced_select};
 pub use events::{
     AppEvent, ImportDone, ImportEvent, ImportHandle, ImportProgress, RunEvent, RunHandle, RunResult, Unsaved,
 };
@@ -57,6 +58,7 @@ pub struct BarApp {
 }
 
 struct Inner {
+    data_dir: PathBuf,
     stores: Stores,
     runtime: tokio::runtime::Handle,
     engines: Mutex<HashMap<String, PooledEngine>>,
@@ -74,6 +76,7 @@ struct Inner {
 struct PooledEngine {
     engine: Engine,
     fingerprint: String,
+    last_used: Instant,
 }
 
 impl BarApp {
@@ -90,6 +93,7 @@ impl BarApp {
         install_default_provider();
         let app = Self {
             inner: Arc::new(Inner {
+                data_dir: data_dir.to_path_buf(),
                 stores: Stores::open(data_dir)?,
                 runtime,
                 engines: Mutex::new(HashMap::new()),
@@ -115,13 +119,19 @@ impl BarApp {
             loop {
                 tick.tick().await;
                 let Some(inner) = inner.upgrade() else { return };
-                BarApp { inner }.release_idle_tabs(tabs::TAB_IDLE_TIMEOUT);
+                let app = BarApp { inner };
+                app.release_idle_tabs(tabs::TAB_IDLE_TIMEOUT);
+                app.close_idle_databases(tabs::TAB_IDLE_TIMEOUT).await;
             }
         });
     }
 
     pub fn runtime(&self) -> &tokio::runtime::Handle {
         &self.inner.runtime
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.inner.data_dir
     }
 
     pub fn events(&self) -> async_channel::Receiver<AppEvent> {
@@ -132,14 +142,12 @@ impl BarApp {
         let _ = self.inner.events.0.try_send(event);
     }
 
-    // Every connect and run goes through here, so MCP mode's limits can't be bypassed.
+    // Every connect and run goes through here, so MCP mode's limits can't be bypassed. An assistant reaches another
+    // database only where the connection lists them all.
     pub(crate) fn config(&self, connection_id: &str) -> Result<ConnectionConfig, QueryError> {
-        let cfg = self
-            .inner
-            .stores
-            .connections
-            .get(connection_id)
-            .filter(|cfg| cfg.mcp || !self.inner.mcp)
+        let connections = &self.inner.stores.connections;
+        let cfg = scope::resolve_with(connection_id, |id| connections.get(id))
+            .filter(|cfg| !self.inner.mcp || cfg.mcp && (cfg.scoped_database().is_none() || cfg.shows_all_databases()))
             .ok_or_else(|| QueryError::message("connection not found"))?;
         Ok(if self.inner.mcp { for_mcp(cfg) } else { cfg })
     }

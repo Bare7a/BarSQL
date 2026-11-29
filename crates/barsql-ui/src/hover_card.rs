@@ -255,14 +255,21 @@ impl HoverCard {
                         .flex_1()
                         .min_w_0()
                         .gap(m.badge_gap)
-                        .when(row.pk, |el| el.child(form::badge(style.pk.clone(), style.primary)))
-                        .when(row.fk, |el| el.child(form::badge(style.fk.clone(), style.warning)))
+                        .when(row.pk, |el| el.child(form::badge(style.pk.clone(), style.warning)))
+                        .when(row.fk, |el| el.child(form::badge(style.fk.clone(), style.primary)))
                         .children(row.note.clone().map(|note| {
                             div().min_w_0().truncate().text_size(m.small).text_color(style.muted).child(note)
                         })),
                 )
             })
             .into_any_element()
+    }
+}
+
+#[cfg(feature = "snapshot")]
+impl HoverCard {
+    pub(crate) fn showing(&self) -> bool {
+        self.card.is_some()
     }
 }
 
@@ -385,7 +392,7 @@ fn named_card(span: Range<usize>, subject: HoverSubject, labels: &SqlLabels, lan
         }
         HoverSubject::Schema { name } => {
             let tables =
-                schema::get(cx, language.connection_id()).and_then(|entry| entry.tables(&name)).map(<[_]>::len);
+                schema::get(cx, &language.connection_id()).and_then(|entry| entry.tables(&name)).map(<[_]>::len);
             let count = tables.map(|n| t_count(cx, "editor.sql.tablesCount", n as i64, &[]));
             (header(Lucide::FolderOpen, name, labels.schema.clone(), count), Vec::new())
         }
@@ -696,7 +703,6 @@ impl Render for HoverCard {
                     .border_1()
                     .border_color(border)
                     .rounded(RADIUS)
-                    .shadow_md()
                     .font_family(theme.mono_font_family.clone())
                     .text_size(m.size)
                     .text_color(theme.foreground)
@@ -736,7 +742,7 @@ fn dismissal(card: WeakEntity<HoverCard>, keep_open: Bounds<Pixels>, inside: Bou
             });
             window.on_mouse_event({
                 let card = card.clone();
-                move |event: &ScrollWheelEvent, phase, _, cx| {
+                move |event: &ScrollEvent, phase, _, cx| {
                     if phase.capture() && !inside.contains(&event.position) {
                         hide(&card, cx);
                     }

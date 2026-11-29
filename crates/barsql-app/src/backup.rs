@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use barsql_core::QueryError;
-use barsql_db::{Cancel, Cell, ScriptEvent};
+use barsql_db::{Cancel, Cell, ScriptEvent, join_error};
 use barsql_sql::ddl::terminate_statement;
 use barsql_sql::table_ref;
 
@@ -56,10 +56,6 @@ impl Output {
 }
 
 fn io_error(error: std::io::Error) -> QueryError {
-    QueryError::message(error.to_string())
-}
-
-fn join_error(error: tokio::task::JoinError) -> QueryError {
     QueryError::message(error.to_string())
 }
 
@@ -173,7 +169,7 @@ impl BarApp {
         let written = async {
             // A line break in the name would end the SQL comment.
             let name = table_ref(&engine.driver(), &req.schema, &req.table).replace(['\r', '\n'], " ");
-            let now = jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S %:z");
+            let now = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S %:z");
             out.text.push_str(&format!("-- BarSQL backup of {name}\n-- {now}\n\n"));
             let separator = query.batch_separator;
             push_statements(&mut out.text, &query.prologue, separator);

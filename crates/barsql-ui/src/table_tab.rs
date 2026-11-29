@@ -3,28 +3,32 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use barsql_app::{EditorTab, RunEvent, TableViewRef};
-use barsql_core::{ConnectionConfig, Row, RowDelete, RowUpdate, TableDataRequest};
+use barsql_core::schema::primary_keys;
+use barsql_core::{ColumnInfo, ConnectionConfig, Row, RowDelete, RowUpdate, TableDataRequest};
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::input::Enter;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{InputEvent, InputMode, InputState};
+use gpui_kit::component::input::{EditorMode, EditorState, InputEvent};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::cell_viewer;
 use crate::completion::{self, Completion};
 use crate::dialogs;
+use crate::filter_syntax;
 use crate::form::{self, ToolButton};
 use crate::grid::{self, Choices, Grid, GridEvent, RowRef, TableOverlay};
 use crate::i18n::{I18n, count, t, t_count, t_with};
 use crate::results::ShownError;
 use crate::schema;
+use crate::spinner::ProgressLine;
 use crate::sql_language::FilterCompletion;
 use crate::state;
 use crate::table_edits::{Keys, Outcome, OwnedCell, Staging, changes_row, foreign_key_filter, key_row};
 use crate::toast;
-use crate::tokens::{ICON_SM, TEXT_SM};
+use crate::tokens::{ICON_SM, STRIP, TEXT_SM};
 
 // Next page loads on scroll.
 const PAGE_SIZE: usize = 100;
@@ -52,8 +56,8 @@ pub struct TableTab {
     pub connection: ConnectionConfig,
     pub schema: String,
     pub table: String,
-    filter: Entity<InputState>,
-    completion: Entity<Completion<InputMode>>,
+    filter: Entity<EditorState>,
+    completion: Entity<Completion<EditorMode>>,
     applied_filter: String,
     order_by: Option<String>,
     order_desc: bool,
@@ -67,6 +71,7 @@ pub struct TableTab {
     total: Total,
     replace: bool,
     loaded: bool,
+    shown: bool,
     loading: Option<Task<()>>,
     applying: bool,
     error: Option<ShownError>,
@@ -81,10 +86,20 @@ impl EventEmitter<TableTabEvent> for TableTab {}
 impl TableTab {
     pub fn new(tab: EditorTab, connection: ConnectionConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let view = tab.table_view.unwrap_or_default();
+        // A one-line SQL editor, since only code editors color their text.
         let filter = cx.new(|cx| {
-            InputState::new(window, cx)
+            let mut state = EditorState::new(window, cx)
+                .language("sql")
+                .line_number(false)
+                .folding(false)
+                .soft_wrap(false)
+                .searchable(false)
+                .scroll_beyond_last_line(Some(0))
                 .placeholder(t(cx, "tableView.filterPlaceholder"))
-                .default_value(view.filter.clone())
+                .default_value(view.filter.clone());
+            state.set_highlighter_factory(filter_syntax::factory(connection.driver.clone()), cx);
+            state.set_scrollbar_renderer(Some(Rc::new(|_, _, _| div().into_any_element())));
+            state
         });
         let completion = cx.new(|cx| Completion::new(filter.clone(), None, window, cx).sized(TEXT_SM, rems(1.385)));
         let dialect = connection.driver.dialect();
@@ -95,7 +110,11 @@ impl TableTab {
         });
         let subscriptions = vec![
             cx.subscribe_in(&filter, window, |this, filter, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { .. } => this.apply_filter(window, cx),
+                // A paste joins its lines itself. This catches the rest, like a duplicated line.
+                InputEvent::Change if filter.read(cx).value().contains(['\n', '\r']) => {
+                    let joined = form::one_line(&filter.read(cx).value());
+                    filter.update(cx, |state, cx| state.set_value(joined, window, cx));
+                }
                 // Emptying the filter shows every row again, like the schema search does.
                 InputEvent::Change if filter.read(cx).value().is_empty() && !this.applied_filter.is_empty() => {
                     this.apply_filter(window, cx)
@@ -130,6 +149,7 @@ impl TableTab {
             total: Total::Unknown,
             replace: true,
             loaded: false,
+            shown: false,
             loading: None,
             applying: false,
             error: None,
@@ -139,12 +159,11 @@ impl TableTab {
         };
         // Like a query tab, so the sidebar tree fills when the app starts on a table view.
         schema::ensure_loaded(&this.connection.id, this.connection.driver.clone(), cx);
-        this.load_columns(cx);
         this.fetch(0, true, window, cx);
         this
     }
 
-    pub(crate) fn completion(&self) -> Entity<Completion<InputMode>> {
+    pub(crate) fn completion(&self) -> Entity<Completion<EditorMode>> {
         self.completion.clone()
     }
 
@@ -168,7 +187,7 @@ impl TableTab {
         (self.staging.edit_count(), self.staging.delete_count())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "snapshot"))]
     pub(crate) fn applied_filter(&self) -> &str {
         &self.applied_filter
     }
@@ -304,32 +323,22 @@ impl TableTab {
         !self.connection.read_only && !self.primary_keys.is_empty()
     }
 
-    // The catalog's word on each column: where its foreign key leads, and the values it takes from a list.
-    fn load_columns(&mut self, cx: &mut Context<Self>) {
-        let load = schema::columns(&self.connection.id, &self.schema, &self.table, cx);
-        cx.spawn(async move |this, cx| {
-            let Ok(columns) = load.await else { return };
-            this.update(cx, |this, cx| {
-                this.foreign = columns
-                    .iter()
-                    .filter(|c| c.is_foreign && !c.foreign_table.is_empty())
-                    .map(|c| (c.name.clone(), (c.foreign_table.clone(), c.foreign_column.clone())))
-                    .collect();
-                this.choices = columns
-                    .iter()
-                    .filter(|c| !c.enum_values.is_empty())
-                    .map(|c| {
-                        (
-                            c.name.clone(),
-                            Choices { values: c.enum_values.clone().into(), nullable: c.is_nullable, open: false },
-                        )
-                    })
-                    .collect();
-                this.sync_overlay(cx);
+    // The catalog's word on each column, which comes with every page: its primary key, where its foreign key leads,
+    // and the values it takes from a list.
+    fn take_catalog(&mut self, catalog: &[ColumnInfo]) {
+        self.primary_keys = primary_keys(catalog);
+        self.foreign = catalog
+            .iter()
+            .filter(|c| c.is_foreign && !c.foreign_table.is_empty())
+            .map(|c| (c.name.clone(), (c.foreign_table.clone(), c.foreign_column.clone())))
+            .collect();
+        self.choices = catalog
+            .iter()
+            .filter(|c| !c.enum_values.is_empty())
+            .map(|c| {
+                (c.name.clone(), Choices { values: c.enum_values.clone().into(), nullable: c.is_nullable, open: false })
             })
-            .ok();
-        })
-        .detach();
+            .collect();
     }
 
     fn request(&self, offset: usize) -> TableDataRequest {
@@ -379,7 +388,7 @@ impl TableTab {
 
     fn apply_event(&mut self, event: RunEvent, cx: &mut Context<Self>) {
         match event {
-            RunEvent::Meta { columns, .. } => {
+            RunEvent::Meta { columns, catalog, .. } => {
                 let completion = FilterCompletion {
                     columns: columns.iter().map(|c| (c.name.clone(), c.type_name.clone())).collect(),
                     driver: self.connection.driver.clone(),
@@ -393,19 +402,19 @@ impl TableTab {
                     }
                 }
                 self.loaded = true;
+                self.take_catalog(&catalog);
+                self.sync_overlay(cx);
             }
             RunEvent::Rows { chunk, .. } => {
                 self.page_rows += chunk.rows();
+                self.shown |= chunk.rows() > 0;
                 self.grid.update(cx, |grid, cx| grid.push(chunk, cx));
             }
-            RunEvent::Result(result) => match result.error {
-                Some(error) => self.error = Some(ShownError::new(error, cx)),
-                None => {
-                    if let Some(summary) = result.summary {
-                        self.primary_keys = summary.primary_keys;
-                    }
+            RunEvent::Result(result) => {
+                if let Some(error) = result.error {
+                    self.error = Some(ShownError::new(error, cx));
                 }
-            },
+            }
             // Pages are the app's own SQL, which says nothing worth showing.
             RunEvent::Messages { .. } => {}
             RunEvent::Done { error: Some(error), .. } => self.error = Some(ShownError::new(error, cx)),
@@ -416,6 +425,7 @@ impl TableTab {
 
     fn finish_fetch(&mut self, cx: &mut Context<Self>) {
         self.loading = None;
+        self.shown |= self.loaded;
         self.applying = false;
         self.has_more = self.page_rows >= PAGE_SIZE;
         self.keys = Keys::new(self.grid.read(cx).set(), &self.primary_keys);
@@ -604,28 +614,17 @@ impl TableTab {
         }
     }
 
-    // SQLite leaves the column empty for a reference to the primary key, so look it up on the target.
     fn open_foreign_key(&mut self, row: usize, column: usize, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.grid.read(cx);
         let Some(name) = state.set().columns.get(column).map(|c| c.name.clone()) else { return };
         let Some((table, target)) = self.foreign.get(&name).cloned() else { return };
-        let value = state.shown(row, column);
-        let driver = self.connection.driver.clone();
+        let value = OwnedCell::new(state.shown(row, column));
         let schema = self.schema.clone();
-        if !target.is_empty() {
-            let filter = foreign_key_filter(&target, value, &driver);
-            cx.emit(TableTabEvent::OpenTable { schema, table, filter });
-            return;
-        }
-        let value = OwnedCell::new(value);
-        let load = schema::columns(&self.connection.id, &schema, &table, cx);
+        let filter = referenced_row(&self.connection, &schema, &table, &target, value, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let key = load.await.ok().and_then(|columns| columns.iter().find(|c| c.is_primary).map(|c| c.name.clone()));
-            this.update(cx, |_, cx| match key {
-                Some(key) => {
-                    let filter = foreign_key_filter(&key, value.cell(), &driver);
-                    cx.emit(TableTabEvent::OpenTable { schema, table, filter });
-                }
+            let filter = filter.await;
+            this.update(cx, |_, cx| match filter {
+                Some(filter) => cx.emit(TableTabEvent::OpenTable { schema, table, filter }),
                 None => toast::error(t(cx, "tableView.foreignKeyUnresolved"), cx),
             })
             .ok();
@@ -721,20 +720,29 @@ impl TableTab {
     fn filter_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         h_flex()
-            .h(rems(3.077))
+            .h(STRIP)
             .flex_none()
             .px(rems(0.769))
             .gap(rems(0.615))
             .border_b_1()
             .border_color(theme.border)
-            .child(Icon::new(Lucide::Funnel).size(ICON_SM).text_color(theme.muted_foreground))
             .child(
-                completion::handlers(div(), &self.completion)
+                completion::handlers(div().id("table-filter"), &self.completion)
                     .when(self.completion.read(cx).is_open(cx), |el| el.key_context(completion::OPEN_CONTEXT))
                     .flex_1()
                     .min_w_0()
                     .debug_selector(|| "table-filter".into())
-                    .child(form::filter_input(&self.filter, window, cx).cleanable(true))
+                    // Any Enter applies the filter here. Left to the editor, the key would also type a newline.
+                    .capture_action(cx.listener(|this, _: &Enter, window, cx| {
+                        cx.stop_propagation();
+                        this.apply_filter(window, cx);
+                    }))
+                    .child(
+                        form::filter_editor(&self.filter, Icon::new(Lucide::Funnel), window, cx)
+                            .when(!self.filter.read(cx).value().is_empty(), |frame| {
+                                frame.child(self.clear_filter_button(cx))
+                            }),
+                    )
                     .child(self.completion.clone()),
             )
             .child(
@@ -744,6 +752,23 @@ impl TableTab {
                     .disabled(self.loading.is_some())
                     .on_click(cx.listener(|this, _, window, cx| this.apply_filter(window, cx))),
             )
+    }
+
+    // As GPUI Kit's input draws its clear button.
+    fn clear_filter_button(&self, cx: &mut Context<Self>) -> Button {
+        Button::new("table-filter-clear")
+            .debug_selector(|| "table-filter-clear".into())
+            .icon(Icon::new(IconName::Close))
+            .accessibility_label(t(cx, "tableView.clearFilter"))
+            .text()
+            .xsmall()
+            .tab_stop(false)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.filter.update(cx, |state, cx| {
+                    state.clean(window, cx);
+                    state.focus_handle(cx).focus(window, cx);
+                })
+            }))
     }
 
     fn footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -756,7 +781,8 @@ impl TableTab {
         h_flex()
             .flex_none()
             .justify_between()
-            .px(rems(0.923))
+            // Its buttons line up with the filter bar's field and button at the top.
+            .px(rems(0.769))
             .py(rems(0.615))
             .gap(rems(0.923))
             .border_t_1()
@@ -767,7 +793,7 @@ impl TableTab {
                     .child(
                         Button::new("table-reset")
                             .debug_selector(|| "table-reset".into())
-                            .tool_label(t(cx, "tableView.reset"))
+                            .tool_label(t(cx, "structure.revert"))
                             .disabled(!pending || busy)
                             .on_click(cx.listener(|this, _, window, cx| this.reset(window, cx))),
                     )
@@ -855,9 +881,16 @@ impl TableTab {
         if let Some(error) = &self.error {
             return error.card(None, None, cx).into_any_element();
         }
-        if !self.loaded {
-            let key = if self.loading.is_some() { "tableView.loading" } else { "results.noResults" };
-            return div().p_4().text_color(cx.theme().muted_foreground).child(t(cx, key)).into_any_element();
+        // The first page shows once its rows are in, as a query's results do.
+        if !self.shown && self.loading.is_some() {
+            return div().size_full().relative().child(ProgressLine).into_any_element();
+        }
+        if !self.shown {
+            return div()
+                .size_full()
+                .flex()
+                .child(form::empty_state(None, t(cx, "results.noResults"), cx).m_auto())
+                .into_any_element();
         }
         let mut meta = self.rows_label(cx).to_string();
         if matches!(self.total, Total::Counting { .. }) {
@@ -888,7 +921,7 @@ impl TableTab {
         });
         v_flex()
             .size_full()
-            .child(grid::toolbar(&self.grid, meta.into(), count_link, None, true, cx))
+            .child(grid::toolbar(&self.grid, meta.into(), count_link, None, true, grid::CountAlign::UnderFilter, cx))
             .child(div().flex_1().min_h_0().child(self.grid.clone()))
             .into_any_element()
     }
@@ -903,6 +936,28 @@ impl Render for TableTab {
             .child(self.filter_bar(window, cx))
             .child(div().flex_1().min_h_0().child(self.body(cx)))
             .child(self.footer(cx))
+    }
+}
+
+// The filter that finds the row `value` points at in `table`, by its `column`. SQLite leaves the column empty for a
+// reference to the primary key, so that is looked up on the target. None when it has none.
+pub(crate) fn referenced_row(
+    connection: &ConnectionConfig,
+    schema: &str,
+    table: &str,
+    column: &str,
+    value: OwnedCell,
+    cx: &mut App,
+) -> impl Future<Output = Option<String>> + use<> {
+    let driver = connection.driver.clone();
+    let load = column.is_empty().then(|| schema::columns(&connection.id, schema, table, cx));
+    let column = column.to_string();
+    async move {
+        let column = match load {
+            Some(load) => load.await.ok()?.iter().find(|c| c.is_primary)?.name.clone(),
+            None => column,
+        };
+        Some(foreign_key_filter(&column, value.cell(), &driver))
     }
 }
 

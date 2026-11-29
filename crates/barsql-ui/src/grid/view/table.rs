@@ -16,8 +16,15 @@ const LOAD_MORE_ROWS: f32 = 4.;
 impl Grid {
     // Turns on table-view mode. Also called to refresh the staged edits.
     pub fn set_overlay(&mut self, overlay: TableOverlay, cx: &mut Context<Self>) {
+        // The row viewer marks key columns and shows staged values, so either changing publishes the row again.
+        let republish = self.overlay.as_ref().is_none_or(|old| {
+            old.primary != overlay.primary || old.foreign != overlay.foreign || old.staged != overlay.staged
+        });
         self.overlay = Some(overlay);
         self.forget_aggregate();
+        if republish {
+            cx.emit(GridEvent::FocusedRowChanged);
+        }
         cx.notify();
     }
 
@@ -77,9 +84,8 @@ impl Grid {
         }
     }
 
-    // A staged value wins over the loaded one.
     pub fn shown(&self, row: usize, column: usize) -> Cell<'_> {
-        copy::shown(&self.set, self.overlay.as_ref().map(|overlay| &overlay.staged), row, column)
+        copy::shown(&self.set, self.overlay.as_ref().map(|overlay| &overlay.staged), row, column, self.dialect)
     }
 
     pub fn is_deleted(&self, row: usize) -> bool {
@@ -128,11 +134,13 @@ impl Grid {
             && columns.iter().zip(self.set.columns.iter()).all(|(a, b)| a.name == b.name);
         let count = columns.len();
         self.set = ResultSet::new(columns);
+        self.replaced += 1;
         self.order = RowOrder::identity(0);
         self.ordered_for = (SortState::default(), 0);
         self.sorting = None;
         self.selection.clear();
         self.editing = None;
+        self.numbered = 0;
         if !same {
             self.hidden.clear();
             self.columns = (0..count).collect();
@@ -142,6 +150,8 @@ impl Grid {
             self.sampled = None;
             self.selection = Default::default();
         }
+        // The old focus is gone, even if no rows come to take its place.
+        self.publish(cx);
         cx.notify();
     }
 
@@ -156,6 +166,7 @@ impl Grid {
         }
         let (focus, col) = (self.selection.focus_row.and_then(moved), self.selection.focus_col);
         self.set = set;
+        self.replaced += 1;
         // No row count matches it, so the order is worked out again for the new values.
         self.ordered_for = (SortState::default(), usize::MAX);
         self.sorting = None;
@@ -170,10 +181,13 @@ impl Grid {
         cx.notify();
     }
 
-    // Changes the overlay in place, for a change to a few of a large result's rows.
-    pub fn patch_overlay(&mut self, patch: impl FnOnce(&mut TableOverlay), cx: &mut Context<Self>) {
+    // Changes the overlay in place, for a change to a few of a large result's rows. `patch` says whether a staged
+    // value changed, which the row viewer shows.
+    pub fn patch_overlay(&mut self, patch: impl FnOnce(&mut TableOverlay) -> bool, cx: &mut Context<Self>) {
         if let Some(overlay) = self.overlay.as_mut() {
-            patch(overlay);
+            if patch(overlay) {
+                cx.emit(GridEvent::FocusedRowChanged);
+            }
             self.forget_aggregate();
             cx.notify();
         }
@@ -184,6 +198,7 @@ impl Grid {
         self.overlay = None;
         self.editing = None;
         self.forget_aggregate();
+        cx.emit(GridEvent::FocusedRowChanged);
         cx.notify();
     }
 
@@ -223,8 +238,9 @@ impl Grid {
         }
     }
 
+    // A query result that takes no edits only carries its table's keys, so the keys go on as from a plain result.
     pub(super) fn table_event(&mut self, event: GridEvent, cx: &mut Context<Self>) {
-        if self.overlay.is_none() {
+        if self.overlay.as_ref().is_none_or(|overlay| overlay.local && !overlay.editable) {
             cx.propagate();
             return;
         }
@@ -321,6 +337,10 @@ impl Grid {
 
     pub(super) fn start_edit(&mut self, row: usize, column: usize, window: &mut Window, cx: &mut Context<Self>) {
         let held = self.shown(row, column).display().map(str::to_string);
+        // GPUI Kit's one-line input drops line breaks and tabs, so text holding one is edited in the viewer.
+        if held.as_deref().is_some_and(|text| text.contains(['\n', '\r', '\t'])) {
+            return cx.emit(GridEvent::EditInViewer { row, column });
+        }
         let picker = self
             .overlay
             .as_ref()
@@ -413,10 +433,8 @@ impl Grid {
         let col = self.columns.iter().position(|&c| c == editing.column)?;
         let m = &self.metrics;
         let scroll = self.scroll.position();
-        let origin = point(
-            m.gutter_width + self.col_x[col] - scroll.x,
-            m.header_height + m.row_height * display as f32 - scroll.y,
-        );
+        let origin =
+            point(m.gutter_width + self.col_x[col] - scroll.x, self.row_top(display) - self.scroll.grid().top());
         let size = size(self.col_x[col + 1] - self.col_x[col], m.row_height);
         Some((editing.input.clone(), Bounds::new(origin, size)))
     }

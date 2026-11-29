@@ -1,17 +1,19 @@
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-use barsql_app::{ApplyError, ResultTable, RunEvent};
-use barsql_core::{ConnectionConfig, DriverType, QueryError, ResultSummary, SqlDialect};
+use barsql_app::{ApplyError, ResultTable, RunEvent, traced_beside_run, traced_select};
+use barsql_core::{ConnectionConfig, DriverType, MessageLevel, QueryError, ResultSummary, SqlDialect};
 use barsql_db::{Cancel, ResultSet};
 use barsql_io::EXPORT_FORMATS;
-use barsql_sql::QueryPlan;
 use barsql_sql::lang::{self, UnknownKind, closest, find_name, unknown_name};
+use barsql_sql::{QueryPlan, first_keyword, strip_leading_comments};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, Selectable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -20,18 +22,23 @@ use crate::chart_view::ChartView;
 use crate::dialogs;
 use crate::form::{self, ToolButton};
 use crate::grid::{self, Grid, GridEvent, RowRef};
-use crate::i18n::{I18n, format_number, t, t_count, t_with};
+use crate::i18n::{self, I18n, format_number, t, t_count, t_with};
 use crate::list_nav::LIST_INSET;
 use crate::message_log::{self, Heading, Line, MessageLog};
 use crate::plan_view::PlanView;
-use crate::result_edits::ResultEditor;
+use crate::result_edits::{self, ResultEditor};
 use crate::schema::{self, ColumnsLoad};
 use crate::scrollbars::{HoverScrollbar as _, system_bar};
 use crate::shortcuts;
+use crate::spinner::Spinner;
 use crate::state;
-use crate::table_edits::Outcome;
+use crate::table_edits::{Outcome, OwnedCell};
+use crate::table_tab::referenced_row;
 use crate::toast;
-use crate::tokens::{ICON_SM, ICON_XS, TEXT_MD, TEXT_SM, TEXT_XS};
+use crate::tokens::{ICON_SM, ICON_XS, STRIP, TEXT_MD, TEXT_SM, TEXT_XS, TOP_BAR};
+
+// How long a result's rows wait for its keys before they show without them.
+const KEYS_WAIT: Duration = Duration::from_secs(3);
 
 // A cancelled run shows only a message, without error details.
 #[derive(Debug, Clone)]
@@ -59,7 +66,8 @@ impl ShownError {
         if error.cancelled {
             return Self { message: t(cx, "dialog.queryCancelled"), info: None, fix: None, scroll };
         }
-        Self { message: error.message.clone().into(), info: Some(error), fix: None, scroll }
+        let message = if error.bug { t(cx, "errors.bug") } else { error.message.clone().into() };
+        Self { message, info: Some(error), fix: None, scroll }
     }
 
     // Centred in the pane. `action` sits next to the copy button, and `fix` next to the hint.
@@ -100,12 +108,13 @@ impl ShownError {
         // Labelled, so a bare `1` doesn't read as a count.
         let code = info.filter(|i| !i.code.is_empty()).map(|i| t_with(cx, "errors.code", &[("code", &i.code)]));
         let quiet = [category.map(SharedString::from), code].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        // Server text is mono, the app's own messages aren't.
         let message = div()
             .id("error-message")
             .max_h(rems(16.))
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .font_family(theme.mono_font_family.clone())
+            .when(info.is_some_and(|info| !info.bug), |el| el.font_family(theme.mono_font_family.clone()))
             .text_color(theme.foreground)
             .child(SharedString::from(headline.to_string()));
         let card = form::alert(danger)
@@ -184,21 +193,26 @@ struct ResultSetView {
     charting: bool,
     _subscriptions: Vec<Subscription>,
     streaming: bool,
+    rows_in: bool,
     summary: Option<ResultSummary>,
     plan: Option<Entity<PlanView>>,
     error: Option<ShownError>,
     statement: Option<String>,
-    // Set once the rows turn out to be one table's, primary key included.
+    // Set once the rows turn out to be one table's, for its keys.
+    table: Option<ResultTable>,
+    // Also needs the whole primary key and a writable connection.
     editor: Option<ResultEditor>,
     // Rows that may be one table's, looked up once the result shows: most of a long script's never do.
     lookup_due: bool,
-    _resolving: Option<Lookup>,
+    resolving: Option<Lookup>,
 }
 
 // Cancelled when its result goes, so the lookup leaves the tab's queue instead of holding up the next run.
 struct Lookup {
     _task: Task<()>,
     cancel: Cancel,
+    // While set, the rows wait for their keys so the icons don't pop in after them, KEYS_WAIT at most.
+    hold: Option<Task<()>>,
 }
 
 impl Drop for Lookup {
@@ -208,6 +222,22 @@ impl Drop for Lookup {
 }
 
 impl ResultSetView {
+    // An error or a plan takes the grid's place, and what was traced of its rows goes with it.
+    fn drop_grid(&mut self) {
+        self.grid = None;
+        self._subscriptions.clear();
+        (self.lookup_due, self.resolving, self.table, self.editor) = (false, None, None, None);
+    }
+
+    fn awaits_keys(&self) -> bool {
+        self.resolving.as_ref().is_some_and(|lookup| lookup.hold.is_some())
+    }
+
+    // A grid shows with its rows and their keys, never as headers alone.
+    fn grid_waits(&self) -> bool {
+        self.awaits_keys() || self.streaming && !self.rows_in
+    }
+
     fn rows(&self, cx: &App) -> usize {
         self.grid.as_ref().map_or(0, |grid| grid.read(cx).set().rows())
     }
@@ -217,22 +247,44 @@ impl ResultSetView {
         self.grid.is_none() && self.plan.is_none() && self.error.is_none()
     }
 
-    // Row count for a grid, affected rows otherwise, and no badge for errors or plans.
+    // Row count for a grid, affected rows for a write, and no badge for errors, plans or DDL.
     fn count(&self, cx: &App) -> Option<i64> {
         if self.error.is_some() || self.plan.is_some() {
             return None;
         }
         let summary = self.summary.as_ref();
-        Some(match self.grid {
-            Some(_) => summary.map_or(self.rows(cx) as i64, |s| s.row_count),
-            None => summary.map_or(0, |s| s.affected_rows),
-        })
+        match self.grid {
+            Some(_) => Some(summary.map_or(self.rows(cx) as i64, |s| s.row_count)),
+            None => {
+                let affected = summary.map_or(0, |s| s.affected_rows);
+                (affected != 0 || self.statement.as_deref().is_some_and(counts_rows)).then_some(affected)
+            }
+        }
     }
 }
 
 fn statement_tooltip(statement: &str) -> SharedString {
-    let line = statement.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = code_of(statement).split_whitespace().collect::<Vec<_>>().join(" ");
     line.chars().take(120).collect::<String>().into()
+}
+
+// Leading comments would fill a preview, so it starts at the code unless there's none.
+fn code_of(statement: &str) -> &str {
+    let code = strip_leading_comments(statement);
+    if code.trim().is_empty() { statement } else { code }
+}
+
+// Servers report 0 affected rows for DDL too, so only these show a count.
+fn counts_rows(statement: &str) -> bool {
+    matches!(
+        first_keyword(code_of(statement)).as_str(),
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY" | "REPLACE" | "LOAD" | "WITH" | "SELECT"
+    )
+}
+
+// t_count, with the count grouped as the language writes numbers.
+fn counted(cx: &App, key: &str, n: usize, vars: &[(&str, &str)]) -> String {
+    t_count(cx, key, n as i64, vars).replace(&n.to_string(), &i18n::count(cx, n))
 }
 
 // Grids and plans get separate numbers, like Result 1, Plan 1, Result 2. A failed EXPLAIN has no plan, so
@@ -260,6 +312,9 @@ pub enum ResultsEvent {
     FocusedRowChanged,
     // Edits to a result's rows ran on the tab's session, which may hold a transaction.
     EditsApplied { failed: bool },
+    // A foreign key's jump to the row it references.
+    OpenTable { schema: String, table: String, filter: String },
+    Stop,
 }
 
 #[cfg(test)]
@@ -282,11 +337,21 @@ pub struct ResultsPanel {
     tab_id: String,
     // The Messages tab is showing, in place of the active result.
     messages_open: bool,
+    // A tab was picked during this run, so its end leaves the choice alone.
+    picked: bool,
     messages: MessageLog,
+    message_filter: Option<Entity<InputState>>,
+    _message_filter_subscriptions: Vec<Subscription>,
     tab_scroll: ScrollHandle,
+    running: Option<Instant>,
 }
 
 impl ResultsPanel {
+    pub fn set_running(&mut self, started: Option<Instant>, cx: &mut Context<Self>) {
+        self.running = started;
+        cx.notify();
+    }
+
     pub fn set_dialect(&mut self, dialect: Option<SqlDialect>) {
         self.dialect = dialect;
     }
@@ -295,12 +360,14 @@ impl ResultsPanel {
     // Anything else leaves the overlays as they are.
     pub fn set_connection(&mut self, connection: ConnectionConfig, cx: &mut Context<Self>) {
         if self.connection.as_ref().is_some_and(|old| old.fingerprint() != connection.fingerprint()) {
+            let shown = self.shown_grid().cloned();
             for set in &mut self.sets {
-                (set.lookup_due, set._resolving) = (false, None);
-                if let (Some(_), Some(grid)) = (set.editor.take(), &set.grid) {
+                (set.lookup_due, set.resolving, set.editor) = (false, None, None);
+                if let (Some(_), Some(grid)) = (set.table.take(), &set.grid) {
                     grid.update(cx, |grid, cx| grid.clear_overlay(cx));
                 }
             }
+            self.shown_changed(shown, cx);
         }
         self.connection = Some(connection);
     }
@@ -372,35 +439,38 @@ impl ResultsPanel {
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.sets.clear();
-        self.active = 0;
-        self.forget_messages();
+        self.forget_run();
         cx.emit(ResultsEvent::FocusedRowChanged);
         cx.notify();
     }
 
     fn show(&mut self, set: ResultSetView, cx: &mut Context<Self>) {
         self.sets = vec![set];
-        self.active = 0;
-        self.forget_messages();
+        self.forget_run();
         cx.emit(ResultsEvent::FocusedRowChanged);
         cx.notify();
     }
 
-    fn forget_messages(&mut self) {
-        self.messages = MessageLog::default();
+    // The message filter stays for the next run, as its field still shows it.
+    fn forget_run(&mut self) {
+        self.active = 0;
+        self.messages = self.messages.fresh();
         self.messages_open = false;
+        self.picked = false;
     }
 
     pub(crate) fn select_result(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.active = ix;
-        self.resolve_editor(ix, cx);
+        self.resolve_table(ix, cx);
         self.messages_open = false;
+        self.picked = true;
         cx.emit(ResultsEvent::FocusedRowChanged);
         cx.notify();
     }
 
     pub(crate) fn open_messages(&mut self, cx: &mut Context<Self>) {
         self.messages_open = true;
+        self.picked = true;
         cx.emit(ResultsEvent::FocusedRowChanged);
         cx.notify();
     }
@@ -409,9 +479,9 @@ impl ResultsPanel {
         self.shown_grid()?.read(cx).focused_row()
     }
 
-    // The active result's grid, unless the Messages tab covers it.
-    fn shown_grid(&self) -> Option<&Entity<Grid>> {
-        self.sets.get(self.active).filter(|_| !self.messages_open)?.grid.as_ref()
+    // The active result's grid, unless the Messages tab covers it or its rows wait for their keys.
+    pub(crate) fn shown_grid(&self) -> Option<&Entity<Grid>> {
+        self.sets.get(self.active).filter(|set| !self.messages_open && !set.grid_waits())?.grid.as_ref()
     }
 
     fn is_active(&self, grid: &Entity<Grid>) -> bool {
@@ -433,6 +503,12 @@ impl ResultsPanel {
         self.show(ResultSetView { plan: Some(plan), ..Default::default() }, cx);
     }
 
+    // A batch's later results carry its whole text too, and only its first can be traced.
+    fn first_of_statement(&self, index: usize, statement: &str) -> bool {
+        let before = index.checked_sub(1).and_then(|prev| self.sets.get(prev));
+        before.and_then(|set| set.statement.as_deref()) != Some(statement)
+    }
+
     fn slot(&mut self, index: usize) -> &mut ResultSetView {
         if self.sets.len() <= index {
             self.sets.resize_with(index + 1, Default::default);
@@ -446,7 +522,7 @@ impl ResultsPanel {
         let mut failed = None;
         let before = self.shown_grid().cloned();
         match event {
-            RunEvent::Meta { result_index, columns, .. } => {
+            RunEvent::Meta { result_index, columns, statement, .. } => {
                 let dialect = self.dialect;
                 let grid = cx.new(|cx| {
                     let mut grid = Grid::new(columns, cx);
@@ -455,15 +531,25 @@ impl ResultsPanel {
                 });
                 let subscriptions =
                     vec![cx.observe(&grid, |_, _, cx| cx.notify()), cx.subscribe_in(&grid, window, Self::grid_event)];
+                let first = self.first_of_statement(result_index, &statement);
                 *self.slot(result_index) = ResultSetView {
                     grid: Some(grid),
                     _subscriptions: subscriptions,
                     streaming: true,
+                    statement: Some(statement),
+                    lookup_due: first,
                     ..Default::default()
                 };
+                // While the rows stream, so their keys can show with them.
+                if result_index == self.active {
+                    self.resolve_table(result_index, cx);
+                }
             }
             RunEvent::Rows { result_index, chunk } => {
-                if let Some(grid) = self.sets.get(result_index).filter(|s| s.streaming).and_then(|s| s.grid.clone()) {
+                if let Some(set) = self.sets.get_mut(result_index).filter(|s| s.streaming)
+                    && let Some(grid) = set.grid.clone()
+                {
+                    set.rows_in |= chunk.rows() > 0;
                     grid.update(cx, |grid, cx| grid.push(chunk, cx));
                 }
             }
@@ -487,23 +573,17 @@ impl ResultsPanel {
                 }
                 let shown = error.map(|error| ShownError::new(error, cx));
                 let plan = result.plan.map(|plan| cx.new(|cx| PlanView::new(plan, cx)));
-                // A batch's later results carry its whole text too, and only its first can be traced.
-                let before = result.result_index.checked_sub(1).and_then(|prev| self.sets.get(prev));
-                let first = before.and_then(|set| set.statement.as_deref()) != Some(result.statement.as_str());
-                let (index, rows) = (result.result_index, first && shown.is_none() && plan.is_none());
-                let set = self.slot(result.result_index);
+                let index = result.result_index;
+                let set = self.slot(index);
                 set.streaming = false;
                 set.statement = Some(result.statement);
-                set.lookup_due = rows;
                 if let Some(error) = shown {
-                    set.grid = None;
-                    set._subscriptions.clear();
+                    set.drop_grid();
                     set.error = Some(error);
                 } else {
                     failed = Some(false);
                     if let Some(plan) = plan {
-                        set.grid = None;
-                        set._subscriptions.clear();
+                        set.drop_grid();
                         set.plan = Some(plan);
                     } else {
                         set.summary = result.summary;
@@ -512,8 +592,10 @@ impl ResultsPanel {
                 if self.active >= self.sets.len() {
                     self.active = 0;
                 }
+                // All its rows are in, so a table found while they streamed can take edits.
+                self.sync_overlay(index, cx);
                 if index == self.active {
-                    self.resolve_editor(index, cx);
+                    self.resolve_table(index, cx);
                 }
             }
             // A batch-level failure, like no session, replaces every result.
@@ -522,17 +604,20 @@ impl ResultsPanel {
                 self.sets = vec![ResultSetView { error: Some(error), ..Default::default() }];
                 self.active = 0;
             }
-            // A run that only said something opens on what it said, like a DO block's notices.
-            RunEvent::Done { .. } => {
+            // A run that only said something opens on what it said, like a DO block's notices. One that starts with
+            // setup, like DDL, opens on its first result with more to show than an outcome, or else its last.
+            RunEvent::Done { .. } if !self.picked => {
                 if self.messages.has_raised() && self.sets.iter().all(ResultSetView::is_plain) {
                     self.messages_open = true;
+                } else if self.sets.get(self.active).is_some_and(ResultSetView::is_plain) {
+                    let ix = self.sets.iter().position(|set| !set.is_plain()).unwrap_or(self.sets.len() - 1);
+                    self.active = ix;
+                    self.resolve_table(ix, cx);
                 }
             }
+            RunEvent::Done { .. } => {}
         }
-        if self.shown_grid().cloned() != before {
-            cx.emit(ResultsEvent::FocusedRowChanged);
-        }
-        cx.notify();
+        self.shown_changed(before, cx);
         failed
     }
 
@@ -587,7 +672,11 @@ impl ResultsPanel {
     }
 
     pub(crate) fn active_grid(&self) -> Option<Entity<Grid>> {
-        self.sets.get(self.active)?.grid.clone()
+        self.sets.get(self.active).filter(|set| !set.grid_waits())?.grid.clone()
+    }
+
+    pub(crate) fn awaits_keys(&self) -> bool {
+        self.sets.get(self.active).is_some_and(ResultSetView::awaits_keys)
     }
 
     #[cfg(any(test, feature = "snapshot"))]
@@ -622,7 +711,7 @@ impl ResultsPanel {
                 };
                 let badge = set.count(cx).map(|count| {
                     let color = if active { theme.primary } else { theme.muted_foreground };
-                    form::badge(format_number(count as f64, 0, &lang), color).ml(rems(0.462))
+                    form::badge(format_number(count as f64, 0, &lang), color)
                 });
                 let tooltip = set.statement.as_deref().map(statement_tooltip).filter(|tip| !tip.is_empty());
                 h_flex()
@@ -630,9 +719,9 @@ impl ResultsPanel {
                     .debug_selector(move || format!("result-tab-{ix}"))
                     .relative()
                     .flex_none()
+                    .h_full()
                     .gap(rems(0.462))
-                    .pt(rems(0.462))
-                    .pb(rems(0.615))
+                    .pb(rems(0.154))
                     .px(rems(0.769))
                     .border_r_1()
                     .border_color(theme.border)
@@ -641,14 +730,9 @@ impl ResultsPanel {
                     .text_color(color)
                     .cursor_pointer()
                     .when(!failed, |el| el.hover(|style| style.text_color(theme.foreground)))
-                    .child(
-                        h_flex()
-                            .when(set.plan.is_some(), |el| {
-                                el.child(Icon::new(Lucide::Route).size(ICON_XS).opacity(0.75))
-                            })
-                            .child(t_with(cx, key, &[("n", &n.to_string())]))
-                            .children(badge),
-                    )
+                    .when(set.plan.is_some(), |el| el.child(Icon::new(Lucide::Route).size(ICON_XS).opacity(0.75)))
+                    .child(t_with(cx, key, &[("n", &n.to_string())]))
+                    .children(badge)
                     .when(failed, |el| el.child(Icon::new(Lucide::CircleAlert).size(ICON_XS)))
                     .when(active, |el| {
                         let underline = if failed { theme.danger } else { theme.primary };
@@ -682,10 +766,11 @@ impl ResultsPanel {
             .relative()
             .flex_none()
             .w_full()
+            .h(TOP_BAR)
             .child(
                 h_flex()
                     .id("result-tabs")
-                    .w_full()
+                    .size_full()
                     .border_b_1()
                     .border_color(theme.border)
                     .overflow_x_scroll()
@@ -713,9 +798,9 @@ impl ResultsPanel {
             .debug_selector(|| "result-tab-messages".into())
             .relative()
             .flex_none()
+            .h_full()
             .gap(rems(0.462))
-            .pt(rems(0.462))
-            .pb(rems(0.615))
+            .pb(rems(0.154))
             .px(rems(0.769))
             .border_r_1()
             .border_color(theme.border)
@@ -761,18 +846,32 @@ impl ResultsPanel {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let hover = cx.theme().sidebar_accent;
         range
             .filter_map(|ix| {
                 let line = self.messages.row(ix)?;
-                let heading = match line {
-                    Line::Result(index) => Some(self.heading(index, cx)),
-                    _ => None,
+                let (heading, opens) = match line {
+                    Line::Result(index) => (Some(self.heading(index, cx)), (index < self.sets.len()).then_some(index)),
+                    _ => (None, None),
                 };
                 let text = match &line {
                     Line::Text { text, .. } | Line::Labeled { text, .. } => Some(text.to_string()),
                     _ => None,
                 };
                 let row = message_log::render_row(ix, line, heading, self.messages.has_codes(), cx);
+                if let Some(index) = opens {
+                    return Some(
+                        div()
+                            .id(("message-heading", ix))
+                            .debug_selector(move || format!("message-heading-{ix}"))
+                            .w_full()
+                            .cursor_pointer()
+                            .hover(move |style| style.bg(hover))
+                            .child(row)
+                            .on_click(cx.listener(move |this, _, _, cx| this.select_result(index, cx)))
+                            .into_any_element(),
+                    );
+                }
                 let Some(text) = text else { return Some(row) };
                 let panel = cx.entity().downgrade();
                 Some(
@@ -864,13 +963,87 @@ impl ResultsPanel {
         }
     }
 
-    fn messages_view(&self, cx: &mut Context<Self>) -> AnyElement {
+    // Made when the tab first shows, as it needs a window.
+    fn message_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some(filter) = &self.message_filter {
+            return filter.clone();
+        }
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder(t(cx, "results.filterMessages")));
+        self._message_filter_subscriptions = vec![
+            cx.subscribe_in(&filter, window, |this, filter, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.messages.filter_by_text(&filter.read(cx).value());
+                    cx.notify();
+                }
+            }),
+            cx.observe_global_in::<I18n>(window, |this, window, cx| {
+                if let Some(filter) = this.message_filter.clone() {
+                    filter.update(cx, |state, cx| state.set_placeholder(t(cx, "results.filterMessages"), window, cx));
+                }
+            }),
+        ];
+        self.message_filter = Some(filter.clone());
+        filter
+    }
+
+    // A level's toggle shows once the log has two levels, or while it's picked.
+    fn level_toggles(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let picked = self.messages.level_filter();
+        if self.messages.level_kinds() < 2 && picked.is_none() {
+            return None;
+        }
+        let levels = [
+            (None, "message-level-all", "results.filterAll"),
+            (Some(MessageLevel::Warning), "message-level-warning", "results.filterWarnings"),
+            (Some(MessageLevel::Notice), "message-level-notice", "results.filterNotices"),
+            (Some(MessageLevel::Info), "message-level-info", "results.filterInfo"),
+        ];
+        let toggles = levels.into_iter().filter_map(|(level, id, key)| {
+            let n = level.map_or(self.messages.kept(), |level| self.messages.count(level));
+            (level.is_none() || n > 0 || level == picked).then(|| {
+                form::filter_toggle(id, format!("{} {}", t(cx, key), i18n::count(cx, n)), level == picked)
+                    .debug_selector(move || id.into())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.messages.filter_by_level(level);
+                        cx.notify();
+                    }))
+            })
+        });
+        Some(form::toggle_group().flex_none().children(toggles))
+    }
+
+    fn messages_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let filter = self.message_filter(window, cx);
         let theme = cx.theme().clone();
-        let lang = cx.global::<I18n>().lang().to_string();
-        let count = t_count(cx, "results.messagesCount", self.messages.total() as i64, &[]);
-        let count =
-            count.replace(&self.messages.total().to_string(), &format_number(self.messages.total() as f64, 0, &lang));
+        let total = self.messages.total();
+        let count = match self.messages.matched() {
+            Some(matched) => counted(cx, "results.messagesMatched", total, &[("matched", &i18n::count(cx, matched))]),
+            None => counted(cx, "results.messagesCount", total, &[]),
+        };
+        let warnings = self.messages.count(MessageLevel::Warning);
+        let warned = (warnings > 0 && self.messages.matched().is_none()).then(|| {
+            let text = counted(cx, "results.messagesWarnings", warnings, &[]);
+            div().text_color(theme.warning).child(format!(" · {text}"))
+        });
+        let strip = h_flex()
+            .flex_none()
+            .h(STRIP)
+            .px(rems(0.769))
+            .gap(rems(0.615))
+            .justify_between()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .debug_selector(|| "messages-filter".into())
+                    .flex_1()
+                    .min_w_0()
+                    .max_w(rems(24.))
+                    .child(form::search_input(&filter, window, cx).cleanable(true)),
+            )
+            .children(self.level_toggles(cx));
         let copy = cx.listener(|this, _, _, cx| this.copy_messages(cx));
+        // Its icon sits under the filter's, as a table view's row count does.
         let toolbar = h_flex()
             .flex_none()
             .px(rems(0.769))
@@ -881,7 +1054,22 @@ impl ResultsPanel {
             .border_color(theme.border)
             .text_size(TEXT_SM)
             .text_color(theme.muted_foreground)
-            .child(div().flex_1().min_w_0().truncate().child(count))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .pl(form::ICON_INSET)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(
+                        Icon::new(Lucide::MessageSquareText)
+                            .size(ICON_SM)
+                            .text_color(theme.muted_foreground)
+                            .mr(form::ICON_GAP),
+                    )
+                    .child(div().debug_selector(|| "messages-count".into()).child(count))
+                    .children(warned),
+            )
             .child(
                 Button::new("copy-messages")
                     .debug_selector(|| "copy-messages".into())
@@ -889,78 +1077,123 @@ impl ResultsPanel {
                     .tooltip(t(cx, "results.copyMessages"))
                     .on_click(copy),
             );
-        let scroll = self.messages.scroll.clone();
-        let list = uniform_list("messages", self.messages.rows(), cx.processor(Self::render_message_rows))
-            .debug_selector(|| "messages".into())
-            .track_scroll(&scroll)
-            .size_full()
-            .px(LIST_INSET)
-            .pb(LIST_INSET);
+        let area = div().relative().flex_1().min_h_0();
+        let body = match self.messages.rows() {
+            0 => area.child(form::empty_state(None, t(cx, "results.noMessagesMatch"), cx)).into_any_element(),
+            rows => {
+                let scroll = self.messages.scroll.clone();
+                let list = uniform_list("messages", rows, cx.processor(Self::render_message_rows))
+                    .debug_selector(|| "messages".into())
+                    .track_scroll(&scroll)
+                    .size_full()
+                    .pl(rems(0.769))
+                    .pr(LIST_INSET)
+                    .pb(LIST_INSET);
+                area.child(list).hover_scrollbar(&scroll, ScrollbarAxis::Vertical).into_any_element()
+            }
+        };
+        v_flex().size_full().child(strip).child(toolbar).child(body).into_any_element()
+    }
+
+    // Built like the grid's toolbar, with the icon where its row count's is, so switching tabs moves nothing.
+    fn header(&self, icon: Lucide, text: SharedString, cx: &App) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        h_flex()
+            .flex_none()
+            .px(rems(0.769))
+            .py(rems(0.462))
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .text_size(TEXT_SM)
+            .text_color(muted)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h(rems(form::TOOL_REM))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(Icon::new(icon).size(ICON_SM).text_color(muted).mr(form::ICON_GAP))
+                    .child(div().debug_selector(|| "results-outcome".into()).child(text)),
+            )
+    }
+
+    // What a result without rows did, over its statement. The app's own messages, like a typed BEGIN's, have none.
+    fn outcome(&self, set: &ResultSetView, summary: &ResultSummary, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let ms = summary.duration_ms.to_string();
+        let (icon, text) = match (set.count(cx), set.statement.as_deref()) {
+            (Some(count), _) => (Lucide::Rows3, t_count(cx, "results.metaAffected", count, &[("ms", &ms)])),
+            (None, Some(_)) => (Lucide::Check, t_with(cx, "results.metaDone", &[("ms", &ms)])),
+            (None, None) => (Lucide::Check, summary.message.clone().into()),
+        };
+        let statement = set.statement.as_deref().map(|statement| {
+            div()
+                .min_w_0()
+                .truncate()
+                .font_family(theme.mono_font_family.clone())
+                .text_size(TEXT_SM)
+                .text_color(theme.muted_foreground)
+                .child(statement_tooltip(statement))
+        });
         v_flex()
             .size_full()
-            .child(toolbar)
-            .child(div().relative().flex_1().min_h_0().child(list).hover_scrollbar(&scroll, ScrollbarAxis::Vertical))
+            .child(self.header(icon, text, cx))
+            .child(div().flex_1().min_h_0().flex().items_center().justify_center().p(rems(1.231)).children(statement))
             .into_any_element()
     }
 
-    fn header(&self, left: SharedString, right: Option<SharedString>, cx: &App) -> impl IntoElement {
-        h_flex()
-            .h(px(28.))
-            .flex_none()
-            .px_3()
-            .justify_between()
-            .text_size(TEXT_SM)
+    fn running_state(&self, started: Instant, cx: &mut Context<Self>) -> AnyElement {
+        let seconds = format!("{:.1}", started.elapsed().as_secs_f64());
+        v_flex()
+            .debug_selector(|| "results-running".into())
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap(rems(0.923))
+            .p(rems(1.231))
             .text_color(cx.theme().muted_foreground)
-            .gap_3()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(div().flex_1().min_w_0().truncate().child(left))
-            .children(right.map(|right| div().flex_none().child(right)))
+            .child(h_flex().gap(rems(0.462)).child(Spinner::new(ICON_SM)).child(t_with(
+                cx,
+                "app.statusRunning",
+                &[("seconds", &seconds)],
+            )))
+            .child(
+                Button::new("results-stop")
+                    .debug_selector(|| "results-stop".into())
+                    .tool(Icon::new(Lucide::Square), ICON_XS, t(cx, "editor.stop"))
+                    .tooltip(t(cx, "tooltip.stopQuery"))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ResultsEvent::Stop))),
+            )
+            .into_any_element()
     }
 
-    fn empty(&self, set: Option<&ResultSetView>, cx: &App) -> AnyElement {
-        let summary = set.and_then(|s| s.summary.as_ref());
-        // Nothing has run yet. Instead of a header saying so, the shortcuts that run something.
-        if summary.is_none() {
-            let hint = |id: &str, key: &str| (shortcuts::shown(id, cx), t(cx, key));
-            return v_flex()
-                .debug_selector(|| "results-empty".into())
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap(rems(0.923))
-                .p(rems(1.231))
-                .text_color(cx.theme().muted_foreground)
-                .child(t(cx, "results.runQueryHint"))
-                .child(form::shortcut_hints(
-                    [
-                        hint("runSelection", "shortcuts.items.runSelection"),
-                        hint("runAll", "shortcuts.items.runAll"),
-                        hint("explainQuery", "shortcuts.items.explainQuery"),
-                    ],
-                    cx,
-                ))
-                .into_any_element();
+    fn empty(&self, set: Option<&ResultSetView>, cx: &mut Context<Self>) -> AnyElement {
+        if let Some((set, summary)) = set.and_then(|set| Some((set, set.summary.as_ref()?))) {
+            return self.outcome(set, summary, cx);
         }
-        let message = summary.map(|s| s.message.clone()).filter(|m| !m.is_empty());
-        let meta = summary.map(|s| {
-            let count = if s.affected_rows != 0 { s.affected_rows } else { s.row_count };
-            t_count(cx, "results.metaRowsShort", count, &[("ms", &s.duration_ms.to_string())])
-        });
-        let title = message.clone().map_or_else(|| t(cx, "results.noResults"), SharedString::from);
-        let body = message.map_or_else(|| t(cx, "results.runQueryHint"), SharedString::from);
+        if let Some(started) = self.running {
+            return self.running_state(started, cx);
+        }
+        // Nothing has run yet. Instead of a header saying so, the shortcuts that run something.
+        let hint = |id: &str, key: &str| (shortcuts::shown(id, cx), t(cx, key));
         v_flex()
+            .debug_selector(|| "results-empty".into())
             .size_full()
-            .child(self.header(title, meta, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(body),
-            )
+            .items_center()
+            .justify_center()
+            .gap(rems(0.923))
+            .p(rems(1.231))
+            .text_color(cx.theme().muted_foreground)
+            .child(t(cx, "results.runQueryHint"))
+            .child(form::shortcut_hints(
+                [
+                    hint("runSelection", "shortcuts.items.runSelection"),
+                    hint("runAll", "shortcuts.items.runAll"),
+                    hint("explainQuery", "shortcuts.items.explainQuery"),
+                ],
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -986,8 +1219,7 @@ impl ResultsPanel {
             Button::new("use-meant-name")
                 .debug_selector(|| "use-meant-name".into())
                 .outline()
-                .xsmall()
-                .label(t_with(cx, "errors.useName", &[("name", &fix.meant)]))
+                .tool_label(t_with(cx, "errors.useName", &[("name", &fix.meant)]))
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(ResultsEvent::Fix(fix.clone()))))
         });
         error.card(jump_button, fix_button, cx).into_any_element()
@@ -1034,6 +1266,7 @@ impl ResultsPanel {
                 });
                 cell_viewer::open_editor(name, type_name, value, on_save, window, cx);
             }
+            GridEvent::OpenForeignKey { row, column } => self.open_foreign_key(grid, *row, *column, window, cx),
             _ => {}
         }
     }
@@ -1046,39 +1279,103 @@ impl ResultsPanel {
         self.connection.as_ref().is_some_and(|connection| !connection.read_only)
     }
 
-    fn resolve_editor(&mut self, index: usize, cx: &mut Context<Self>) {
-        let editing = |c: &ConnectionConfig| c.driver.capabilities().row_editing && !c.read_only;
-        let Some(connection) = self.connection.clone().filter(editing) else { return };
+    // On a read-only connection too, for the keys and foreign-key jumps.
+    fn resolve_table(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(connection) = self.connection.clone() else { return };
         let tab = self.tab_id.clone();
         let Some(set) = self.sets.get_mut(index).filter(|set| set.lookup_due) else { return };
         let (Some(grid), Some(statement)) = (set.grid.clone(), set.statement.clone()) else { return };
         set.lookup_due = false;
+        if traced_select(&connection.driver, &statement).is_none() {
+            return;
+        }
         let columns = grid.read(cx).set().columns.clone();
         let (bar, id, cancel) = (state::bar(cx), connection.id.clone(), Cancel::new());
         let lookup = state::spawn(cx, {
             let cancel = cancel.clone();
             async move { bar.result_table(&id, &tab, &statement, &columns, &cancel).await }
         });
+        let found = grid.clone();
         let task = cx.spawn(async move |this, cx| {
-            let Some(Ok(Some(table))) = lookup.await else { return };
-            let _ = this.update(cx, |this, cx| this.install_editor(index, &grid, table, cx));
+            let table = lookup.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(Ok(Some(table))) = table {
+                    this.install_table(index, &found, table, cx);
+                }
+                this.show_rows(index, &found, cx);
+            });
         });
-        set._resolving = Some(Lookup { _task: task, cancel });
+        // A lookup that must wait for the run to end would hold the rows for all of it.
+        let hold = traced_beside_run(&connection.driver).then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(KEYS_WAIT).await;
+                let _ = this.update(cx, |this, cx| this.show_rows(index, &grid, cx));
+            })
+        });
+        set.resolving = Some(Lookup { _task: task, cancel, hold });
     }
 
-    fn install_editor(&mut self, index: usize, grid: &Entity<Grid>, table: ResultTable, cx: &mut Context<Self>) {
+    fn show_rows(&mut self, index: usize, grid: &Entity<Grid>, cx: &mut Context<Self>) {
+        let shown = self.shown_grid().cloned();
+        let set = self.sets.get_mut(index).filter(|set| set.grid.as_ref() == Some(grid));
+        if set.and_then(|set| set.resolving.as_mut()).and_then(|lookup| lookup.hold.take()).is_some() {
+            self.shown_changed(shown, cx);
+        }
+    }
+
+    // The row viewer follows the grid that shows.
+    fn shown_changed(&self, before: Option<Entity<Grid>>, cx: &mut Context<Self>) {
+        if self.shown_grid().cloned() != before {
+            cx.emit(ResultsEvent::FocusedRowChanged);
+        }
+        cx.notify();
+    }
+
+    fn install_table(&mut self, index: usize, grid: &Entity<Grid>, table: ResultTable, cx: &mut Context<Self>) {
+        let writable = self.editable();
         let Some(set) = self.sets.get_mut(index).filter(|set| set.grid.as_ref() == Some(grid)) else { return };
-        set.editor = ResultEditor::new(table, grid.read(cx).set());
+        set.editor = writable.then(|| ResultEditor::new(table.clone(), grid.read(cx).set())).flatten();
+        set.table = Some(table);
         self.sync_overlay(index, cx);
     }
 
+    // Edits wait for the last row.
     fn sync_overlay(&mut self, index: usize, cx: &mut Context<Self>) {
         let editable = self.editable();
         let Some(set) = self.sets.get(index) else { return };
-        let (Some(grid), Some(editor)) = (&set.grid, &set.editor) else { return };
-        let overlay = editor.overlay(grid.read(cx).set(), editable && !editor.applying);
+        let (Some(grid), Some(table)) = (&set.grid, &set.table) else { return };
+        let rows = grid.read(cx).set();
+        let overlay = match &set.editor {
+            Some(editor) => editor.overlay(rows, editable && !editor.applying && !set.streaming),
+            None => result_edits::table_overlay(table, rows),
+        };
         grid.update(cx, |grid, cx| grid.set_overlay(overlay, cx));
         cx.notify();
+    }
+
+    fn open_foreign_key(
+        &mut self,
+        grid: &Entity<Grid>,
+        row: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(connection) = self.connection.clone() else { return };
+        let Some(table) = self.index_of(grid).and_then(|index| self.sets[index].table.as_ref()) else { return };
+        let Some(info) = result_edits::column_info(table, column) else { return };
+        let (schema, target) = (table.schema.clone(), info.foreign_table.clone());
+        let value = OwnedCell::new(grid.read(cx).shown(row, column));
+        let filter = referenced_row(&connection, &schema, &target, &info.foreign_column, value, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let filter = filter.await;
+            this.update(cx, |_, cx| match filter {
+                Some(filter) => cx.emit(ResultsEvent::OpenTable { schema, table: target, filter }),
+                None => toast::error(t(cx, "tableView.foreignKeyUnresolved"), cx),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn stage(
@@ -1087,7 +1384,9 @@ impl ResultsPanel {
         edit: impl FnOnce(&mut ResultEditor, &ResultSet) -> Outcome,
         cx: &mut Context<Self>,
     ) {
-        let Some(index) = self.index_of(grid).filter(|_| self.editable()) else { return };
+        let Some(index) = self.index_of(grid).filter(|&index| self.editable() && !self.sets[index].streaming) else {
+            return;
+        };
         let rows = grid.read(cx).set().clone();
         let Some(editor) = self.sets[index].editor.as_mut().filter(|editor| !editor.applying) else { return };
         if edit(editor, &rows) == Outcome::Ambiguous {
@@ -1189,17 +1488,13 @@ impl ResultsPanel {
         let theme = cx.theme();
         let (edits, deletes) = editor.counts();
         let busy = editor.applying;
-        h_flex()
+        let actions = h_flex()
             .flex_none()
-            .px(rems(0.923))
-            .py(rems(0.615))
             .gap(rems(0.462))
-            .border_t_1()
-            .border_color(theme.border)
             .child(
                 Button::new("result-revert")
                     .debug_selector(|| "result-revert".into())
-                    .tool_label(t(cx, "tableView.reset"))
+                    .tool_label(t(cx, "structure.revert"))
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, _, cx| this.revert_edits(cx))),
             )
@@ -1218,8 +1513,16 @@ impl ResultsPanel {
             .when(deletes > 0, |el| {
                 let text = t_with(cx, "tableView.pendingDeletes", &[("count", &deletes.to_string())]);
                 el.child(form::badge(text, theme.danger))
-            })
-            .child(div().flex_1())
+            });
+        h_flex()
+            .flex_none()
+            .justify_between()
+            .px(rems(0.769))
+            .py(rems(0.615))
+            .gap(rems(0.923))
+            .border_t_1()
+            .border_color(theme.border)
+            .child(actions)
             .child(div().min_w_0().truncate().text_size(TEXT_SM).text_color(theme.muted_foreground).child(t_with(
                 cx,
                 "results.editsTo",
@@ -1246,7 +1549,7 @@ impl ResultsPanel {
         let edit_bar = set.editor.as_ref().filter(|editor| editor.has_pending() || editor.applying);
         v_flex()
             .size_full()
-            .child(grid::toolbar(grid, meta, None, Some(toggle), !set.charting, cx))
+            .child(grid::toolbar(grid, meta, None, Some(toggle), !set.charting, grid::CountAlign::Edge, cx))
             .child(div().flex_1().min_h_0().child(body))
             .children(edit_bar.map(|editor| self.edit_bar(editor, cx)))
             .into_any_element()
@@ -1277,13 +1580,15 @@ impl ResultsPanel {
 impl EventEmitter<ResultsEvent> for ResultsPanel {}
 
 impl Render for ResultsPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.sets.get(self.active) {
-            _ if self.messages_open => self.messages_view(cx),
+            _ if self.messages_open => self.messages_view(window, cx),
             None => self.empty(None, cx),
             Some(set) => match (&set.error, &set.plan, &set.grid) {
                 (Some(error), ..) => self.error(error, set.statement.as_deref(), cx),
                 (None, Some(plan), _) => plan.clone().into_any_element(),
+                // As before any result, while the tab's progress line says more is coming.
+                (None, None, Some(_)) if set.grid_waits() => self.empty(None, cx),
                 (None, None, Some(grid)) => self.grid(set, grid, cx),
                 (None, None, None) => self.empty(Some(set), cx),
             },
@@ -1299,7 +1604,17 @@ impl Render for ResultsPanel {
 
 #[cfg(test)]
 mod label_tests {
-    use super::{ordinals, split_message};
+    use super::{counts_rows, ordinals, split_message, statement_tooltip};
+
+    #[test]
+    fn previews_start_at_the_code_and_only_writes_count_rows() {
+        assert_eq!(statement_tooltip("-- why\n/* more */\nALTER TABLE t\n  ADD c int"), "ALTER TABLE t ADD c int");
+        assert_eq!(statement_tooltip("-- only a note"), "-- only a note");
+        assert!(counts_rows("-- backfill\nUPDATE t SET a = 1"));
+        assert!(counts_rows("WITH gone AS (DELETE FROM t RETURNING *) SELECT 1"));
+        assert!(!counts_rows("ALTER TABLE t ADD c int"));
+        assert!(!counts_rows("DO $$ BEGIN END $$"));
+    }
 
     #[test]
     fn grids_and_plans_are_numbered_apart() {
@@ -1330,10 +1645,12 @@ mod messages_tests {
     use barsql_core::{MessageLevel, ResultSummary, ServerMessage};
     use barsql_db::{ChunkBuilder, ColumnMeta};
     use gpui_kit::component::Root;
-    use gpui_kit::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext};
+    use gpui_kit::{AppContext as _, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, px};
 
     use super::ResultsPanel;
+    use crate::form::{ICON_GAP, ICON_INSET};
     use crate::test_support::Env;
+    use crate::tokens::ICON_SM;
 
     pub(super) fn panel(cx: &mut TestAppContext) -> (Entity<ResultsPanel>, &mut VisualTestContext) {
         let mut panel = None;
@@ -1411,6 +1728,124 @@ mod messages_tests {
         );
     }
 
+    // A result's statement, its message and the message's detail and hint all start at one x.
+    #[gpui_kit::test]
+    fn message_texts_share_one_column(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let (panel, cx) = panel(cx);
+        let warning = ServerMessage {
+            level: MessageLevel::Warning,
+            code: "01000".into(),
+            text: "careful".into(),
+            detail: "why".into(),
+            hint: "look closer".into(),
+        };
+        let events = vec![
+            messages(0, vec![warning]),
+            done(0, "-- a note\nDO $$ BEGIN END $$", 0),
+            RunEvent::Done { result_count: 1, error: None },
+        ];
+        apply(&panel, events, cx);
+        let left = |selector: &'static str, cx: &mut VisualTestContext| {
+            cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is not drawn")).left()
+        };
+        let statement = left("message-statement-0", cx);
+        for selector in ["message-text-1", "message-text-2", "message-text-3"] {
+            assert_eq!(left(selector, cx), statement, "{selector}");
+        }
+    }
+
+    // A level's icon sits under the toolbar's, which sits under the filter's, and the count starts where level names do.
+    #[gpui_kit::test]
+    fn levels_line_up_under_the_filter(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let (panel, cx) = panel(cx);
+        let events = vec![
+            messages(0, vec![ServerMessage::new(MessageLevel::Notice, "hi")]),
+            done(0, "DO $$ BEGIN END $$", 0),
+            RunEvent::Done { result_count: 1, error: None },
+        ];
+        apply(&panel, events, cx);
+        let rem = cx.update(|window, _| window.rem_size());
+        let left = |selector: &'static str, cx: &mut VisualTestContext| {
+            cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is not drawn")).left()
+        };
+        // Layout rounds to whole pixels.
+        let near = |a: Pixels, b: Pixels| (a - b).abs() < px(0.5);
+        let icon = left("messages-filter", cx) + ICON_INSET.to_pixels(rem);
+        assert!(near(left("message-level-1", cx), icon));
+        assert!(near(left("messages-count", cx), icon + ICON_SM.to_pixels(rem) + ICON_GAP));
+        assert!(cx.debug_bounds("message-level-all").is_none(), "one level leaves nothing to pick");
+    }
+
+    #[gpui_kit::test]
+    fn the_filter_narrows_the_log_and_a_heading_opens_its_result(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let (panel, cx) = panel(cx);
+        let warning = ServerMessage {
+            level: MessageLevel::Warning,
+            code: "01000".into(),
+            text: "Slow path".into(),
+            hint: "Add an INDEX".into(),
+            ..Default::default()
+        };
+        let events = vec![
+            messages(0, vec![ServerMessage::new(MessageLevel::Notice, "skipping")]),
+            done(0, "ALTER TABLE t ADD c int", 0),
+            messages(1, vec![ServerMessage::new(MessageLevel::Notice, "checked"), warning]),
+            done(1, "DO $$ BEGIN END $$", 0),
+            RunEvent::Done { result_count: 2, error: None },
+        ];
+        apply(&panel, events, cx);
+        let texts = |cx: &mut VisualTestContext| {
+            panel.read_with(cx, |panel, _| {
+                panel.message_texts().into_iter().map(|(_, _, text)| text).collect::<Vec<_>>()
+            })
+        };
+        click("message-level-notice", cx);
+        assert_eq!(texts(cx), ["skipping", "checked"]);
+        click("message-level-all", cx);
+        click("messages-filter", cx);
+        cx.simulate_input("index");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(texts(cx), ["Slow path"], "its hint matched");
+
+        click("message-heading-0", cx);
+        assert_eq!(panel.read_with(cx, |panel, _| (panel.messages_shown(), panel.active)), (false, 1));
+
+        // The next run's log is filtered as this one was, as the field still says.
+        panel.update(cx, |panel, cx| panel.clear(cx));
+        let events = vec![
+            messages(0, vec![ServerMessage::new(MessageLevel::Notice, "no index used"), ServerMessage::default()]),
+            RunEvent::Done { result_count: 1, error: None },
+        ];
+        apply(&panel, events, cx);
+        assert_eq!(texts(cx), ["no index used"]);
+    }
+
+    // Until a result comes, a running tab says so in place of the hints, with a way to stop it.
+    #[gpui_kit::test]
+    fn a_run_without_results_yet_shows_it_runs(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let (panel, cx) = panel(cx);
+        let stopped = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = stopped.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&panel, move |_, event: &super::ResultsEvent, _| {
+                seen.set(seen.get() || matches!(event, super::ResultsEvent::Stop))
+            })
+            .detach()
+        });
+        panel.update(cx, |panel, cx| panel.set_running(Some(std::time::Instant::now()), cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("results-running").is_some() && cx.debug_bounds("results-empty").is_none());
+        click("results-stop", cx);
+        assert!(stopped.get());
+        apply(&panel, vec![done(0, "CREATE TABLE t (x int)", 0)], cx);
+        assert!(cx.debug_bounds("results-running").is_none() && cx.debug_bounds("results-outcome").is_some());
+    }
+
     #[gpui_kit::test]
     fn messages_wait_behind_rows_until_their_tab_is_picked(cx: &mut TestAppContext) {
         let _env = Env::new(cx);
@@ -1421,7 +1856,7 @@ mod messages_tests {
         rows.push_number(|s| s.push('1'));
         rows.end_row();
         let events = vec![
-            RunEvent::Meta { result_index: 0, columns, schema_name: String::new(), table_name: String::new() },
+            RunEvent::Meta { result_index: 0, columns, statement: "SELECT 1".into(), catalog: Default::default() },
             RunEvent::Rows { result_index: 0, chunk: Arc::new(rows.finish()) },
             done(0, "SELECT 1", 1),
             messages(0, vec![ServerMessage::new(MessageLevel::Warning, "1292: truncated")]),
@@ -1458,16 +1893,34 @@ mod messages_tests {
 
 #[cfg(test)]
 mod editor_tests {
+    use std::cell::RefCell;
+    use std::net::TcpListener;
+    use std::rc::Rc;
     use std::sync::Arc;
 
-    use barsql_app::{ResultTable, RunEvent};
-    use barsql_core::{ColumnInfo, ConnectionConfig, DriverType};
+    use barsql_app::{EditorTab, ResultTable, RunEvent, RunResult};
+    use barsql_core::{ColumnInfo, ConnectionConfig, DriverType, QueryError};
     use barsql_db::{ChunkBuilder, ColumnMeta};
-    use gpui_kit::TestAppContext;
+    use gpui_kit::assets::IconName as Lucide;
+    use gpui_kit::{TestAppContext, VisualTestContext};
 
-    use super::ResultsPanel;
     use super::messages_tests::{apply, done, panel};
-    use crate::test_support::Env;
+    use super::{ResultsEvent, ResultsPanel, ShownError};
+    use crate::grid::GridEvent;
+    use crate::i18n::I18n;
+    use crate::query_tab::{QueryTab, new_tab_id};
+    use crate::test_support::{Env, settle};
+
+    #[gpui_kit::test]
+    fn a_bug_reads_in_the_ui_language_and_keeps_the_panic_as_detail(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(I18n::new("de"));
+            let shown = ShownError::new(QueryError::from_panic(Box::new("boom")), cx);
+            let said = "In BarSQL ist ein interner Fehler aufgetreten. Details stehen in crash.log im Datenordner.";
+            assert_eq!(shown.message, said);
+            assert_eq!(shown.info.map(|info| info.detail), Some("boom".to_string()));
+        });
+    }
 
     // Result `index`: one row of (id, name).
     fn people(index: usize, statement: &str) -> Vec<RunEvent> {
@@ -1484,20 +1937,70 @@ mod editor_tests {
         rows.push_text(|s| s.push_str("ann"));
         rows.end_row();
         vec![
-            RunEvent::Meta { result_index: index, columns, schema_name: String::new(), table_name: String::new() },
+            RunEvent::Meta { result_index: index, columns, statement: statement.into(), catalog: Default::default() },
             RunEvent::Rows { result_index: index, chunk: Arc::new(rows.finish()) },
             done(index, statement, 1),
         ]
     }
 
+    // A script that starts with setup opens on its first result with rows, or on its last when none has any, unless
+    // a tab was picked while it ran.
+    #[gpui_kit::test]
+    fn a_script_opens_past_its_setup(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let (panel, cx) = panel(cx);
+        let active = |cx: &mut VisualTestContext| panel.read_with(cx, |panel, _| panel.active);
+        let script = || {
+            let mut events = vec![done(0, "CREATE TABLE people (id int, name text)", 0)];
+            events.extend(people(1, "SELECT id, name FROM people"));
+            events
+        };
+        let end = || RunEvent::Done { result_count: 2, error: None };
+        apply(&panel, script().into_iter().chain([end()]).collect(), cx);
+        assert_eq!(active(cx), 1);
+
+        panel.update(cx, |panel, cx| panel.clear(cx));
+        apply(&panel, script(), cx);
+        panel.update(cx, |panel, cx| panel.select_result(0, cx));
+        apply(&panel, vec![end()], cx);
+        assert_eq!(active(cx), 0, "the picked tab stays");
+
+        panel.update(cx, |panel, cx| panel.clear(cx));
+        let events = vec![done(0, "CREATE TABLE t (x int)", 0), done(1, "INSERT INTO t VALUES (1), (2)", 2), end()];
+        apply(&panel, events, cx);
+        assert_eq!(active(cx), 1);
+    }
+
+    // A grid shows with its first rows, or once its result ends without any, never as headers waiting for rows.
+    #[gpui_kit::test]
+    fn a_grid_shows_with_its_first_rows(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let (panel, cx) = panel(cx);
+        let shown = |cx: &mut VisualTestContext| panel.read_with(cx, |panel, _| panel.shown_grid().is_some());
+        let mut events = people(0, "SELECT id, name FROM people");
+        let rest = events.split_off(1);
+        apply(&panel, events, cx);
+        assert!(!shown(cx) && cx.debug_bounds("results-empty").is_some(), "its columns alone");
+        apply(&panel, rest, cx);
+        assert!(shown(cx));
+
+        panel.update(cx, |panel, cx| panel.clear(cx));
+        let statement = "SELECT id, name FROM people WHERE false";
+        let meta = people(0, statement).into_iter().next().expect("its columns");
+        apply(&panel, vec![meta], cx);
+        assert!(!shown(cx));
+        apply(&panel, vec![done(0, statement, 0)], cx);
+        assert!(shown(cx), "no rows, once that's sure");
+    }
+
     fn looked_up(panel: &ResultsPanel) -> Vec<bool> {
-        panel.sets.iter().map(|set| set._resolving.is_some()).collect()
+        panel.sets.iter().map(|set| set.resolving.is_some()).collect()
     }
 
     // A SQL Server batch's results all carry its text, and only the first can be traced from it. A result that isn't
     // shown waits until it is.
     #[gpui_kit::test]
-    fn only_a_statements_first_result_on_a_writable_connection_looks_up_its_table(cx: &mut TestAppContext) {
+    fn only_a_statements_first_result_looks_up_its_table(cx: &mut TestAppContext) {
         let _env = Env::new(cx);
         let (panel, cx) = panel(cx);
         let connection = ConnectionConfig { driver: DriverType::SqlServer, ..Default::default() };
@@ -1512,12 +2015,130 @@ mod editor_tests {
         });
         assert_eq!(panel.read_with(cx, |panel, _| looked_up(panel)), [true, false, true]);
 
+        // A read-only connection's rows get their keys too, and as they stream.
         panel.update(cx, |panel, cx| {
             panel.clear(cx);
             panel.set_connection(ConnectionConfig { read_only: true, ..connection }, cx);
         });
-        apply(&panel, people(0, "SELECT id, name FROM c"), cx);
-        assert_eq!(panel.read_with(cx, |panel, _| looked_up(panel)), [false], "its edits could never apply");
+        let mut streaming = people(0, "SELECT id, name FROM c");
+        streaming.pop();
+        apply(&panel, streaming, cx);
+        assert_eq!(panel.read_with(cx, |panel, _| looked_up(panel)), [true]);
+        let failed = RunResult {
+            statement: "SELECT id, name FROM c".into(),
+            error: Some(QueryError::message("lost")),
+            ..Default::default()
+        };
+        apply(&panel, vec![RunEvent::Result(Box::new(failed))], cx);
+        assert_eq!(panel.read_with(cx, |panel, _| looked_up(panel)), [false], "the error took the rows' place");
+    }
+
+    fn seed(env: &Env, sql: &str) {
+        for statement in sql.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            env.runtime.block_on(env.bar.execute_query(&env.connection.id, statement)).unwrap();
+        }
+    }
+
+    // `sql`'s events as a query tab gets them, up to its Result, and the rest.
+    fn run(env: &Env, tab: &str, sql: &str) -> (Vec<RunEvent>, Vec<RunEvent>) {
+        let mut events = env.runtime.block_on(async {
+            let handle = env.bar.execute_query_stream(&env.connection.id, tab, sql).await.unwrap();
+            let mut events = Vec::new();
+            while let Ok(event) = handle.events.recv().await {
+                events.push(event);
+            }
+            events
+        });
+        let result = events.iter().position(|event| matches!(event, RunEvent::Result(_))).expect("a result");
+        let rest = events.split_off(result);
+        (events, rest)
+    }
+
+    // SQLite's one connection is the run's until it ends, so the rows show at once and their keys follow. Edits wait for
+    // the last row. A foreign key's jump finds its row, through the target's primary key where SQLite leaves the
+    // referenced column out.
+    #[gpui_kit::test]
+    fn a_sqlite_results_rows_show_at_once_and_its_foreign_keys_jump(cx: &mut TestAppContext) {
+        let env = Env::new(cx);
+        seed(
+            &env,
+            "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE books (id INTEGER PRIMARY KEY, author_id INTEGER REFERENCES authors(id), editor INTEGER REFERENCES authors);
+             INSERT INTO authors VALUES (7, 'ann');
+             INSERT INTO books VALUES (1, 7, 7)",
+        );
+        let (panel, cx) = panel(cx);
+        panel.update(cx, |panel, cx| {
+            panel.set_connection(env.connection.clone(), cx);
+            panel.set_tab("results-tab".into());
+        });
+        let (streaming, rest) = run(&env, "results-tab", "SELECT * FROM books");
+        // Without a turn of the executor, so the lookup can't have answered yet.
+        for event in streaming {
+            panel.update_in(cx, |panel, window, cx| panel.apply(event, window, cx));
+        }
+        let grid = panel.read_with(cx, |panel, _| panel.shown_grid().cloned()).expect("its rows show at once");
+        settle(cx, |cx| cx.update(|_, cx| grid.read(cx).key_icons().iter().all(Option::is_some)));
+        let keys = vec![Some(Lucide::KeyRound), Some(Lucide::Link), Some(Lucide::Link)];
+        assert_eq!(cx.update(|_, cx| (grid.read(cx).key_icons(), grid.read(cx).rows_shown())), (keys, 1));
+        assert!(!cx.update(|_, cx| grid.read(cx).takes_edits()), "not while rows may still come");
+        apply(&panel, rest, cx);
+        assert!(cx.update(|_, cx| grid.read(cx).takes_edits()));
+
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let sink = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&panel, move |_, event: &ResultsEvent, _| {
+                if let ResultsEvent::OpenTable { schema, table, filter } = event {
+                    sink.borrow_mut().push(format!("{schema}.{table} {filter}"));
+                }
+            })
+            .detach()
+        });
+        for column in [1, 2] {
+            grid.update(cx, |_, cx| cx.emit(GridEvent::OpenForeignKey { row: 0, column }));
+        }
+        settle(cx, |_| opened.borrow().len() == 2);
+        assert_eq!(*opened.borrow(), ["main.authors id = 7", "main.authors id = 7"]);
+    }
+
+    // A lookup that fails doesn't hold the rows. One that doesn't come back holds them only so long, the tab's hints
+    // staying and its progress line running meanwhile. This server takes the connection and never answers.
+    #[gpui_kit::test]
+    fn rows_wait_for_their_keys_only_while_they_may_come(cx: &mut TestAppContext) {
+        let env = Env::new(cx);
+        let tab = EditorTab { id: new_tab_id(), connection_id: env.connection.id.clone(), ..Default::default() };
+        let connection = env.connection.clone();
+        let (tab, cx) = cx.add_window_view(|window, cx| QueryTab::new(tab, connection, window, cx));
+        let panel = cx.update(|_, cx| tab.read(cx).results());
+        let unsaved = ConnectionConfig { driver: DriverType::Postgres, ..Default::default() };
+        panel.update(cx, |panel, cx| panel.set_connection(unsaved, cx));
+        apply(&panel, people(0, "SELECT id, name FROM people"), cx);
+        settle(cx, |cx| panel.read_with(cx, |panel, _| panel.shown_grid().is_some()));
+
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = ConnectionConfig {
+            name: "Silent".into(),
+            driver: DriverType::Postgres,
+            host: "127.0.0.1".into(),
+            port: silent.local_addr().unwrap().port().into(),
+            database: "shop".into(),
+            username: "ann".into(),
+            ..Default::default()
+        };
+        let connection = env.runtime.block_on(env.bar.save_connection(config)).unwrap();
+        panel.update(cx, |panel, cx| {
+            panel.clear(cx);
+            panel.set_connection(connection, cx);
+        });
+        apply(&panel, people(0, "SELECT id, name FROM people"), cx);
+        assert!(panel.read_with(cx, |panel, _| panel.shown_grid().is_none()), "the keys may still come");
+        assert!(cx.debug_bounds("results-empty").is_some() && cx.debug_bounds("run-progress").is_some());
+        cx.executor().advance_clock(super::KEYS_WAIT);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(panel.read_with(cx, |panel, _| panel.shown_grid().is_some()));
+        assert!(cx.debug_bounds("run-progress").is_none());
     }
 
     // Edits staged against one server don't follow the tab to another, though a rename keeps them.
@@ -1534,7 +2155,7 @@ mod editor_tests {
                 .map(|name| ColumnInfo { name: name.into(), is_primary: name == "id", ..Default::default() })
                 .to_vec();
             let columns = vec![Some("id".into()), Some("name".into())];
-            panel.install_editor(
+            panel.install_table(
                 0,
                 &grid,
                 ResultTable { table: "people".into(), columns, catalog, ..Default::default() },

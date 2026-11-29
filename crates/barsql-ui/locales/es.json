@@ -29,6 +29,8 @@
     }
   },
   "app": {
+    "recentConnections": "Conexiones recientes",
+    "pickEngine": "O empieza con un motor",
     "queryTabWithConn": "Consulta {{num}} · {{conn}}",
     "statusRunning": "Ejecutando… {{seconds}} s",
     "statusStreaming_one": "Recibiendo… {{count}} fila · {{seconds}} s",
@@ -45,6 +47,8 @@
     "columnCount_other": "{{count}} columnas"
   },
   "editor": {
+    "moveToDatabase": "Cambiar de base de datos",
+    "databaseBusy": "Termina primero la transacción o los cambios",
     "sql": {
       "columnsCount_one": "{{count}} columna",
       "columnsCount_other": "{{count}} columnas",
@@ -75,9 +79,21 @@
     "contextFormat": "Formatear el SQL",
     "beginTxn": "Iniciar transacción",
     "beginTxnHint": "Las consultas de esta pestaña se ejecutan dentro de ella hasta que hagas commit o rollback",
-    "contextGoToDefinition": "Ir a la definición"
+    "contextGoToDefinition": "Ir a la definición",
+    "changedOnDisk": "El archivo de esta consulta cambió en el disco.",
+    "goneFromDisk": "El archivo de esta consulta se eliminó o se movió. Al guardar se vuelve a escribir.",
+    "reloadFromDisk": "Recargar",
+    "keepMine": "Conservar mis cambios",
+    "saveOptions": "Opciones de guardado",
+    "saveAs": "Guardar como…"
   },
   "connection": {
+    "showAllDatabases": "Mostrar todas las bases de datos",
+    "showAllDatabasesHint": "Muestra las bases de datos del servidor en la barra lateral.",
+    "defaultDatabase": "Base de datos predeterminada",
+    "pasteUrl": "Rellenar los campos con una URL de conexión del portapapeles",
+    "copyUrl": "Copiar como URL, sin la contraseña",
+    "clipboardNotUrl": "El portapapeles no contiene una URL de conexión que BarSQL pueda leer",
     "turso": "Turso / libSQL",
     "clickhouse": "ClickHouse",
     "sqlserver": "SQL Server",
@@ -120,10 +136,22 @@
     "extensionsRemove": "Quitar extensión"
   },
   "results": {
+    "planFullScan": "Escaneo completo",
+    "planFullScanHint": "Lee todas las filas de la tabla. Un índice en las columnas por las que filtra puede saltarse la mayoría",
     "messages": "Mensajes",
     "messagesCount": "{{count}} mensaje",
     "messagesCount_other": "{{count}} mensajes",
     "copyMessages": "Copiar todos los mensajes",
+    "messagesMatched_one": "{{matched}} de {{count}} mensaje",
+    "messagesMatched_other": "{{matched}} de {{count}} mensajes",
+    "messagesWarnings_one": "{{count}} advertencia",
+    "messagesWarnings_other": "{{count}} advertencias",
+    "filterMessages": "Filtrar mensajes",
+    "filterAll": "Todos",
+    "filterWarnings": "Advertencias",
+    "filterNotices": "Avisos",
+    "filterInfo": "Información",
+    "noMessagesMatch": "Ningún mensaje coincide con el filtro",
     "outcomeRows": "{{count}} fila",
     "outcomeRows_other": "{{count}} filas",
     "outcomeAffected": "{{count}} fila afectada",
@@ -145,8 +173,9 @@
     "copyMessage": "Copiar el mensaje",
     "metaRows_one": "{{count}} fila · {{ms}} ms",
     "metaRows_other": "{{count}} filas · {{ms}} ms",
-    "metaRowsShort_one": "{{ms}} ms · {{count}} fila",
-    "metaRowsShort_other": "{{ms}} ms · {{count}} filas",
+    "metaAffected_one": "{{count}} fila afectada · {{ms}} ms",
+    "metaAffected_other": "{{count}} filas afectadas · {{ms}} ms",
+    "metaDone": "Listo · {{ms}} ms",
     "copyAs": "Copiar como {{format}}",
     "planShowQuiet_one": "Mostrar 1 más (0 o false)",
     "planShowQuiet_other": "Mostrar {{count}} más (0 o false)",
@@ -158,6 +187,17 @@
     "discardConfirm": "Descartar y ejecutar"
   },
   "sidebar": {
+    "schemaFailed": "No se pudo cargar el esquema",
+    "connectFailed": "No se pudo conectar a {{name}}",
+    "newDatabase": "Nueva base de datos…",
+    "databaseInUse": "\"{{tab}}\" tiene trabajo sin terminar en esta base de datos.",
+    "databaseOptions": "Opciones de bases de datos",
+    "databases": "Bases de datos",
+    "databaseDefault": "predeterminada",
+    "showSystemDatabases": "Bases de datos del sistema",
+    "filterDatabases": "Filtrar bases de datos",
+    "databaseNoAccess": "sin acceso",
+    "connectToListDatabases": "Conéctate para verlas",
     "newTable": "Nueva tabla…",
     "editStructure": "Editar la estructura…",
     "viewStructure": "Ver la estructura",
@@ -181,7 +221,14 @@
       "identity": "generada automáticamente",
       "computed": "calculada",
       "values": "valores: {{values}}"
-    }
+    },
+    "personal": "Personales",
+    "sharedFolders": "Carpetas compartidas de esta conexión",
+    "addSharedFolder": "Añadir carpeta compartida…",
+    "pickSharedFolder": "Elige una carpeta de archivos SQL",
+    "openFolder": "Abrir carpeta",
+    "removeFromConnection": "Quitar de esta conexión",
+    "moveQueryTo": "Mover a"
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",
@@ -208,6 +255,12 @@
     "arrayError": "Esto ya no se interpreta como un array."
   },
   "jsonViewer": {
+    "referencedBy": "Referenciado por",
+    "fields": "Campos",
+    "json": "JSON",
+    "copyValue": "Haz clic para copiar",
+    "noFieldMatch": "Ninguna columna ni valor coincide con el filtro",
+    "allNull": "Todas las columnas son NULL",
     "filterPlaceholder": "Filtrar claves y valores",
     "noMatch": "// Ninguna clave ni valor coincide con el filtro",
     "row": "Fila {{number}}",
@@ -242,6 +295,7 @@
     "showAllColumns": "Mostrar todas las columnas"
   },
   "tableView": {
+    "clearFilter": "Borrar el filtro",
     "structure": "Estructura",
     "markRows": "Marcar {{count}} fila para eliminarla",
     "markRows_other": "Marcar {{count}} filas para eliminarlas",
@@ -263,7 +317,8 @@
   "shortcuts": {
     "items": {
       "runSelection": "Ejecutar la selección o la sentencia",
-      "commandPalette": "Paleta de comandos"
+      "commandPalette": "Paleta de comandos",
+      "saveQueryAs": "Guardar consulta como"
     }
   },
   "tabs": {
@@ -323,6 +378,8 @@
     "zoom": "Zoom",
     "bringAllToFront": "Traer todo al frente",
     "stripedRows": "Filas alternadas",
+    "typeColors": "Colorear valores por tipo",
+    "enterAcceptsSuggestions": "Aceptar sugerencias con Enter",
     "commandPalette": "Paleta de comandos…"
   },
   "errors": {
@@ -339,7 +396,10 @@
     "code": "Código {{code}}",
     "useName": "Usar {{name}}",
     "didYouMean": "¿Quisiste decir {{name}}?",
-    "pathNotText": "No se puede usar {{path}}: su ruta no es UTF-8 válido. Renómbralo e inténtalo de nuevo."
+    "bug": "BarSQL encontró un fallo interno. Los detalles están en crash.log, en la carpeta de datos.",
+    "pathNotText": "No se puede usar {{path}}: su ruta no es UTF-8 válido. Renómbralo e inténtalo de nuevo.",
+    "moveQueryFailed": "No se pudo mover la consulta",
+    "addFolderFailed": "No se pudo añadir la carpeta"
   },
   "goToLine": {
     "title": "Ir a la línea",
@@ -366,12 +426,60 @@
     "readOnly": "Solo lectura",
     "protected": "Pregunta antes de los cambios",
     "extensions": "{{count}} extensión",
-    "extensions_other": "{{count}} extensiones"
+    "extensions_other": "{{count}} extensiones",
+    "showSidebar": "Mostrar la barra lateral",
+    "hideSidebar": "Ocultar la barra lateral",
+    "showJsonViewer": "Mostrar el JSON Viewer",
+    "hideJsonViewer": "Ocultar el JSON Viewer",
+    "aiRead": "Acceso de IA",
+    "aiWrite": "La IA puede escribir",
+    "aiReadHint": "Las apps de IA pueden consultar esta base de datos por MCP",
+    "aiWriteHint": "Las apps de IA pueden consultar y cambiar esta base de datos por MCP",
+    "update": {
+      "available": "Actualizar a {{version}}",
+      "downloading": "Actualizando {{percent}} %",
+      "busy": "Actualizando…",
+      "ready": "Reinicia para actualizar",
+      "failed": "Falló la actualización"
+    },
+    "details": {
+      "latency": "Ida y vuelta de {{ms}} ms al conectar",
+      "database": "Base de datos {{database}} · Esquema {{schema}}",
+      "databaseOnly": "Base de datos {{database}}",
+      "ssh": "A través de SSH {{address}}",
+      "tls": "TLS: {{mode}}"
+    }
   },
   "theme": {
     "dark": "Oscuro",
     "light": "Claro",
-    "system": "Igual que el sistema"
+    "system": "Igual que el sistema",
+    "laterDark": "{{name}} se mostrará cuando tu sistema cambie al modo oscuro",
+    "laterLight": "{{name}} se mostrará cuando tu sistema cambie al modo claro",
+    "darkThemes": "Tema oscuro",
+    "lightThemes": "Tema claro",
+    "select": "Seleccionar tema…",
+    "search": "Buscar temas…",
+    "customize": "Personalizar el tema actual…",
+    "openFolder": "Abrir la carpeta de temas",
+    "customName": "{{name}} (personalizado)",
+    "customNameN": "{{name}} (personalizado {{n}})",
+    "customizeFailed": "No se pudo guardar una copia del tema: {{error}}",
+    "openFile": "Abrir archivo",
+    "problems": {
+      "unreadable": "no se pudo leer: {{error}}",
+      "notJson": "línea {{line}}, columna {{column}}: {{error}}",
+      "tooBig": "supera 1 MB, así que se omitió",
+      "noThemes": "no tiene temas",
+      "missingName": "un tema no tiene nombre",
+      "missingMode": "{{theme}} necesita \"mode\": \"dark\" o \"light\"",
+      "builtInName": "{{theme}} es el nombre de un tema integrado",
+      "duplicateName": "{{theme}} ya lo usa otro tema",
+      "badValue": "{{theme}}: {{key}} no es válido",
+      "unknownKey": "{{theme}}: {{key}} no es una clave de tema",
+      "more": "y {{count}} problema más",
+      "more_other": "y {{count}} problemas más"
+    }
   },
   "commandPalette": {
     "placeholder": "Escribe un comando…",
@@ -383,6 +491,8 @@
     "description": "Cada valor se incluye en la consulta como SQL, así que escribe el texto entre comillas: 'Ana'. Un valor vacío se ejecuta como NULL."
   },
   "import": {
+    "runRows": "Importar {{rows}} fila",
+    "runRows_other": "Importar {{rows}} filas",
     "notUtf8": "Este archivo no es texto UTF-8, así que los caracteres que no se puedan leer se importarán como �. Guárdalo como UTF-8 y vuelve a elegirlo.",
     "fileRows_one": "{{rows}} fila",
     "fileRows_other": "{{rows}} filas",
@@ -424,8 +534,6 @@
     "rowsBy": "Filas por {{label}}",
     "valuesBy": "{{values}} por {{label}}",
     "nothingToCombine": "Cada etiqueta tiene una fila, así que no hay nada que combinar",
-    "rowCount_one": "{{count}} fila",
-    "rowCount_other": "{{count}} filas",
     "cappedTop": "las {{shown}} mayores de {{total}} etiquetas",
     "cappedFirst": "las primeras {{shown}} de {{total}} etiquetas",
     "cappedRows": "primeras {{count}} filas",
@@ -463,6 +571,11 @@
     }
   },
   "erDiagram": {
+    "exportSvg": "Guardar como SVG",
+    "tables": "{{count}} tabla",
+    "tables_other": "{{count}} tablas",
+    "foreignKeys": "{{count}} clave foránea",
+    "foreignKeys_other": "{{count}} claves foráneas",
     "menu": "Diagrama ER",
     "title": "Diagrama ER · {{schema}}",
     "loading": "Cargando tablas…",
@@ -472,14 +585,20 @@
     "search": "Buscar una tabla",
     "matches": "{{index}} de {{count}}",
     "noMatches": "Ninguna tabla coincide",
-    "keysOnly": "Solo claves",
     "keysOnlyTooltip": "Mostrar solo las columnas clave",
     "zoomIn": "Acercar",
     "zoomOut": "Alejar",
     "zoomReset": "Volver al 100 %",
-    "fit": "Ajustar",
     "fitTooltip": "Mostrar todo el diagrama",
     "open": "Abrir la tabla"
+  },
+  "schemaChange": {
+    "createDatabase": "Nueva base de datos",
+    "renameDatabase": "Renombrar la base de datos",
+    "dropDatabase": "Eliminar la base de datos",
+    "dropDatabaseDescription": "¿Eliminar \"{{name}}\" y todos sus datos? Esta acción no se puede deshacer.",
+    "name": "Nombre",
+    "created": "Se creó \"{{name}}\""
   },
   "schemaDiff": {
     "menu": "Comparar esquema…",
@@ -604,5 +723,19 @@
       "autoIncrement": "Autoincremental",
       "seeded": "Identidad ({{seed}}, {{increment}})"
     }
+  },
+  "quickSearch": {
+    "groupTabs": "Pestañas abiertas",
+    "groupTables": "Tablas",
+    "groupSaved": "Consultas guardadas",
+    "groupConnections": "Conexiones",
+    "navigate": "Navegar",
+    "open": "Abrir",
+    "close": "Cerrar"
+  },
+  "dialog": {
+    "saveTo": "Guardar en",
+    "saveToFile": "Crea {{file}}",
+    "deleteSharedDescription": "¿Eliminar {{file}} del disco? Las pestañas del editor vinculadas siguen abiertas, pero dejan de sincronizarse."
   }
 }

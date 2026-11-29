@@ -10,40 +10,48 @@ use barsql_app::{
 };
 use barsql_core::capabilities::DefaultSchema;
 use barsql_core::config::path_parts;
-use barsql_core::{ConnectionConfig, SavedQuery};
+use barsql_core::{ConnectionConfig, DriverType, SavedQuery, scope};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{AppMenuBar, ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::component::scroll::Scrollbar;
-use gpui_kit::component::{ActiveTheme, Icon, IconName, Root, StyledExt, TitleBar, WindowExt, h_flex, v_flex};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Root, Sizable, StyledExt, TitleBar, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::actions::*;
 use crate::algebra_graph::{self, AlgebraEvent, AlgebraGraph};
-use crate::assets::LOGO;
+use crate::assets::{LOGO, engine_icon, vector_img};
+use crate::connections_panel::{connection_detail, parse_color};
 use crate::dialogs::{self, Confirm};
 use crate::er_diagram::{self, ErDiagram};
-use crate::grid::RowRef;
+use crate::form::LargeButton as _;
+use crate::grid::{Grid, GridEvent, RowRef};
 use crate::i18n::{I18n, t, t_count, t_with};
-use crate::json_panel::JsonPanel;
+use crate::json_panel::{JsonPanel, JsonPanelEvent, RowSource};
 use crate::query_tab::{QueryTab, QueryTabEvent, TxnState, new_tab_id};
 use crate::quick_search::{self, QuickSearchDialog, TabEntry, Target};
+use crate::relative_time::format_relative_time;
+use crate::schema_actions::{self, Applied, Change, Guard};
 use crate::schema_tree::{ActiveTable, TableChange};
 use crate::scrollbars;
 use crate::sidebar::{Sidebar, SidebarEvent};
 use crate::state::{self, set_setting, set_setting_bool, set_setting_json, setting_bool};
-use crate::status_bar::{self, StatusAction, StatusActions, StatusBarState, StatusConnection};
+use crate::status_bar::{self, AiAccess, StatusAction, StatusActions, StatusBarState, StatusConnection, server};
 use crate::structure_tab::{StructureTab, StructureTabEvent};
 use crate::table_tab::{TableTab, TableTabEvent};
 use crate::theme::ThemeChoice;
 use crate::toast;
-use crate::tokens::{ICON_2XS, ICON_XL, ICON_XS, RADIUS, RADIUS_LG, TEXT_LG, TEXT_MD, TEXT_SM};
+use crate::tokens::{
+    DOT_SM, ICON_MD, ICON_XL, ICON_XS, RADIUS, RADIUS_LG, TEXT_LG, TEXT_MD, TEXT_SM, TEXT_XS, TOP_BAR,
+};
 use crate::window_state::{self, WindowState};
 use crate::{
-    LaunchOptions, about_dialog, command_palette, connection_dialog, context_menu, file_dialogs, form, grid, schema,
-    screenshots, shortcuts, shortcuts_dialog, theme, tips_dialog, title_bar, update_dialog,
+    LaunchOptions, about_dialog, command_palette, connection_dialog, context_menu, file_dialogs, form, grid,
+    saved_queries, schema, screenshots, shortcuts, shortcuts_dialog, theme, theme_files, theme_picker, tips_dialog,
+    title_bar, update_dialog,
 };
 
 const SIDEBAR_OPEN_KEY: &str = "barsql-sidebar-open";
@@ -52,7 +60,10 @@ const SIDEBAR_WIDTH_KEY: &str = "barsql-sidebar-w";
 const JSON_WIDTH_KEY: &str = "barsql-json-w";
 const SIDEBAR_WIDTHS: (f32, f32, f32) = (280., 200., 520.);
 const JSON_WIDTHS: (f32, f32, f32) = (320., 220., 640.);
+// Below this the JSON viewer steps aside until the window widens again.
+const CENTER_MIN: f32 = 400.;
 const CLOSED_TABS_LIMIT: usize = 10;
+const RECENT_CONNECTIONS: usize = 5;
 const SESSION_SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
 
 #[derive(Clone, PartialEq)]
@@ -171,9 +182,18 @@ impl TabView {
         }
     }
 
+    fn shown_grid(&self, cx: &App) -> Option<Entity<Grid>> {
+        match self {
+            Self::Query(tab) => tab.read(cx).shown_grid(cx),
+            Self::Table(tab) => Some(tab.read(cx).grid()),
+            Self::Diagram(_) | Self::Algebra(_) | Self::Structure(_) => None,
+        }
+    }
+
     fn icon(&self, cx: &App) -> Lucide {
         match self {
             Self::Query(tab) if tab.read(cx).saved_query_id().is_empty() => Lucide::File,
+            Self::Query(tab) if saved_queries::folder_of(tab.read(cx).saved_query_id()).is_some() => Lucide::Users,
             Self::Query(_) => Lucide::Bookmark,
             Self::Table(tab) => {
                 let tab = tab.read(cx);
@@ -238,8 +258,8 @@ impl Render for TabDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         div()
-            .px_2()
-            .py_1()
+            .px(rems(0.462))
+            .py(rems(0.231))
             .rounded(RADIUS)
             .border_1()
             .border_color(theme.border)
@@ -281,20 +301,26 @@ pub struct Workspace {
     quit_dialog: Option<WeakFocusHandle>,
     // Tabs holding changes that closing them would lose.
     drafts: HashSet<EntityId>,
+    // Redraws the status bar's update chip as a download moves, with its dialog closed.
+    update_watch: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
     _app_events: Task<()>,
 }
 
 pub fn open(options: LaunchOptions, cx: &mut App) {
-    // Screenshot runs start at 80% of the screen and leave the saved window state alone.
-    let track = options.snapshot.is_none() && options.screenshots.is_none();
+    // Screenshot runs start at 80% of the screen, hidden, and leave the saved window state alone.
+    let track = !options.unattended();
     let saved = if track { window_state::load(cx) } else { Some(WindowState::default()) };
+    let bounds = window_state::initial_bounds(saved.as_ref(), cx);
     let window_options = WindowOptions {
         titlebar: Some(TitlebarOptions { title: Some("BarSQL".into()), ..TitleBar::title_bar_options() }),
-        window_bounds: Some(window_state::initial_bounds(saved.as_ref(), cx)),
+        window_bounds: Some(bounds),
         window_min_size: Some(size(px(window_state::MIN_WIDTH as f32), px(window_state::MIN_HEIGHT as f32))),
         display_id: cx.primary_display().map(|display| display.id()),
         app_id: Some("BarSQL".into()),
+        // Unattended runs render offscreen, so their window never shows and nothing on screen reaches it.
+        show: track,
+        focus: track,
         ..TitleBar::window_options()
     };
     cx.spawn(async move |cx| {
@@ -302,6 +328,7 @@ pub fn open(options: LaunchOptions, cx: &mut App) {
         let mut after: Option<crate::snapshot::AfterRun> = None;
         let window = cx.open_window(window_options, |window, cx| {
             window.set_rem_size(px(theme::zoom(cx)));
+            window.set_background_appearance(theme::window_background(cx));
             let view = cx.new(|cx| Workspace::new(window, cx));
             if track {
                 view.update(cx, |workspace, cx| workspace.track_window(saved.clone(), window, cx));
@@ -441,6 +468,13 @@ pub fn open(options: LaunchOptions, cx: &mut App) {
             }
             cx.new(|cx| Root::new(view, window, cx))
         });
+        // On Windows GPUI maximises the window inside open_window, before it listens for resizes, so its layout would
+        // stay at the restore size.
+        if cfg!(target_os = "windows")
+            && let Ok(window) = window
+        {
+            let _ = window.update(cx, |_, window, cx| window.bounds_changed(cx));
+        }
         if track && let Ok(window) = window {
             let _ = window.update(cx, |root, window, cx| {
                 if let Some((file_path, name)) = state::bar(cx).take_pending_file()
@@ -458,19 +492,21 @@ pub fn open(options: LaunchOptions, cx: &mut App) {
             let _ = window.update(cx, |_, _, cx| update_dialog::check_on_startup(cx));
         }
         if let Ok(window) = window {
-            // macOS keeps a titled window inside the screen, so a screenshot larger than the screen goes
-            // borderless first.
-            if let Some((width, height)) = options.snapshot_size.filter(|_| !track) {
-                let _ = window.update(cx, |_, window, _| {
-                    window.toggle_simple_fullscreen();
-                    window.resize(size(px(width), px(height)));
-                });
+            // Windows applies a hidden window's initial bounds only once it shows, so unattended runs size it here.
+            if !track {
+                let target = options
+                    .snapshot_size
+                    .map_or(bounds.get_bounds().size, |(width, height)| size(px(width), px(height)));
+                let _ = window.update(cx, |_, window, _| window.resize(target));
             }
             if let Some(path) = options.snapshot {
                 crate::snapshot::schedule(window.into(), path, options.snapshot_run, after, cx);
             }
             if let Some(path) = options.screenshots {
                 screenshots::run(window, path, cx);
+            }
+            if let Some(path) = options.demo_video {
+                screenshots::record(window, path, cx);
             }
         }
     })
@@ -575,21 +611,23 @@ impl Workspace {
                 }
                 SidebarEvent::ConnectionsChanged(connections) => {
                     for open in &this.tabs {
-                        let id = open.view.connection(cx).id.clone();
-                        if let Some(connection) = connections.iter().find(|c| c.id == id).cloned() {
+                        if let Some(connection) = remapped(open.view.connection(cx), connections) {
                             open.view.set_connection(connection, cx);
                         }
                     }
                 }
-                SidebarEvent::SavedRenamed { id, name } => {
+                SidebarEvent::SavedRenamed { from, saved } => {
                     for tab in this.query_tabs() {
-                        if tab.read(cx).saved_query_id() == id {
-                            tab.update(cx, |tab, cx| tab.set_title(name.clone().into(), cx));
+                        if tab.read(cx).saved_query_id() == from {
+                            tab.update(cx, |tab, cx| tab.relink(saved, cx));
                         }
                     }
                 }
                 SidebarEvent::TableChanged { connection_id, schema, table, change } => {
                     this.table_changed(connection_id, schema, table, change, window, cx)
+                }
+                SidebarEvent::DatabaseChange { base, change } => {
+                    this.change_database(base.clone(), change.clone(), window, cx)
                 }
             }),
             // Quitting doesn't wait for the debounces.
@@ -603,7 +641,20 @@ impl Workspace {
             .into_iter()
             .chain([
                 cx.observe_global::<toast::Toasts>(|_, cx| cx.notify()),
+                cx.observe_global::<update_dialog::Flow>(|this, cx| {
+                    this.update_watch = update_dialog::flow(cx).map(|flow| cx.observe(&flow, |_, _, cx| cx.notify()));
+                    cx.notify();
+                }),
                 cx.observe_window_appearance(window, |_, window, cx| theme::follow_system(window, cx)),
+                cx.observe_window_activation(window, |_, window, cx| {
+                    if window.is_window_active() {
+                        theme_files::refresh(window, cx);
+                        saved_queries::rescan(cx);
+                    }
+                }),
+                cx.observe_global_in::<saved_queries::SavedQueries>(window, |this, window, cx| {
+                    this.follow_shared_files(window, cx)
+                }),
             ])
             .collect::<Vec<_>>();
         let events = state::bar(cx).events();
@@ -614,6 +665,25 @@ impl Workspace {
                 }
             }
         });
+        let json_panel = cx.new(|cx| JsonPanel::new(window, cx));
+        // The row viewer's foreign keys open their rows as the grid's own jump does.
+        let subscriptions = subscriptions
+            .into_iter()
+            .chain([cx.subscribe_in(&json_panel, window, |this, _, event: &JsonPanelEvent, window, cx| match event {
+                JsonPanelEvent::OpenForeignKey { row, column } => {
+                    if let Some(grid) = this.active_tab().and_then(|tab| tab.shown_grid(cx)) {
+                        let (row, column) = (*row, *column);
+                        grid.update(cx, |_, cx| cx.emit(GridEvent::OpenForeignKey { row, column }));
+                    }
+                }
+                JsonPanelEvent::OpenTable { schema, table, filter } => {
+                    if let Some(TabView::Table(tab)) = this.active_tab() {
+                        let connection = tab.read(cx).connection.clone();
+                        this.open_table(connection, schema.clone(), table.clone(), Some(filter.clone()), window, cx);
+                    }
+                }
+            })])
+            .collect();
         let mut this = Self {
             sidebar,
             menu_bar: (!cfg!(target_os = "macos") || screenshots::windows_title_bar(cx)).then(|| {
@@ -625,7 +695,7 @@ impl Workspace {
             sidebar_open: setting_bool(cx, SIDEBAR_OPEN_KEY, true),
             panels: cx.new(|_| ResizableState::default()),
             sidebar_width: panel_width(cx, SIDEBAR_WIDTH_KEY, SIDEBAR_WIDTHS),
-            json_panel: cx.new(|cx| JsonPanel::new(window, cx)),
+            json_panel,
             json_open: setting_bool(cx, JSON_OPEN_KEY, false),
             json_width: panel_width(cx, JSON_WIDTH_KEY, JSON_WIDTHS),
             window_state: None,
@@ -643,6 +713,7 @@ impl Workspace {
             save_task: Task::ready(()),
             quit_dialog: None,
             drafts: HashSet::new(),
+            update_watch: None,
             _subscriptions: subscriptions,
             _app_events: app_events,
         };
@@ -654,30 +725,13 @@ impl Workspace {
         let session = state::bar(cx).editor_session();
         self.saved = Some(session.clone());
         for (ix, tab) in session.tabs.into_iter().enumerate() {
-            match self.sidebar.read(cx).connection(&tab.connection_id).cloned() {
+            match self.sidebar.read(cx).connection(&tab.connection_id) {
                 Some(connection) => self.add_tab(tab, connection, window, cx),
                 None => self.kept.push((ix, tab)),
             }
         }
         let active = self.tabs.iter().position(|tab| tab.view.id(cx) == session.active_tab).unwrap_or(0);
         self.activate(active, window, cx);
-        if !self.tabs.is_empty() {
-            self.reveal_active_tab(window, cx);
-        }
-    }
-
-    // GPUI drops a scroll request made before the strip's first layout, so a restored session asks again
-    // once the strip has been laid out.
-    fn reveal_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tab_scroll.bounds().size.width > px(0.) {
-            self.tab_scroll.scroll_to_item(self.active);
-            cx.notify();
-            return;
-        }
-        let this = cx.weak_entity();
-        window.on_next_frame(move |window, cx| {
-            let _ = this.update(cx, |this, cx| this.reveal_active_tab(window, cx));
-        });
     }
 
     fn session(&self, cx: &App) -> EditorSession {
@@ -716,7 +770,9 @@ impl Workspace {
     fn track_window(&mut self, saved: Option<WindowState>, window: &mut Window, cx: &mut Context<Self>) {
         self.window_state = Some(saved.unwrap_or_default());
         let subscription = cx.observe_window_bounds(window, |this, window, cx| {
-            let last = this.window_state.clone().unwrap_or_default();
+            let Some(last) = this.window_state.clone() else {
+                return;
+            };
             let next = window_state::capture(&last, window, cx);
             if next == last {
                 return;
@@ -753,7 +809,8 @@ impl Workspace {
             self.sidebar_width = width;
             store(SIDEBAR_WIDTH_KEY, width);
         }
-        if self.json_open
+        // The JSON panel is in the group only while it's open and has room.
+        if sizes.len() == usize::from(self.sidebar_open) + 2
             && let Some(&width) = sizes.last()
         {
             self.json_width = width;
@@ -879,7 +936,7 @@ impl Workspace {
             let (workspace, connection_id, schema) = (cx.weak_entity(), connection.id.clone(), diagram.schema.clone());
             let on_open: er_diagram::OnOpen = Rc::new(move |table, window, cx| {
                 let _ = workspace.update(cx, |this, cx| {
-                    let Some(connection) = this.sidebar.read(cx).connection(&connection_id).cloned() else { return };
+                    let Some(connection) = this.sidebar.read(cx).connection(&connection_id) else { return };
                     this.open_table(connection, schema.clone(), table, None, window, cx);
                 });
             });
@@ -966,9 +1023,15 @@ impl Workspace {
                         this.sync_json_panel(window, cx);
                     }
                 }
-                QueryTabEvent::OpenTable { schema, table } => {
+                QueryTabEvent::OpenTable { schema, table, filter } => {
                     let connection = view.read(cx).connection.clone();
-                    this.open_table(connection, schema.clone(), table.clone(), None, window, cx);
+                    this.open_table(connection, schema.clone(), table.clone(), filter.clone(), window, cx);
+                }
+                QueryTabEvent::Moved => {
+                    if this.active_query() == Some(view) {
+                        let id = view.read(cx).connection.id.clone();
+                        this.sidebar.update(cx, |sidebar, cx| sidebar.set_selected(&id, cx));
+                    }
                 }
                 QueryTabEvent::OpenAlgebra { sql, offset } => {
                     let (connection, source) = (view.read(cx).connection.clone(), view.read(cx).id.clone());
@@ -1178,6 +1241,46 @@ impl Workspace {
         self.activate(self.tabs.len() - 1, window, cx);
     }
 
+    // New, Rename and Drop from the Databases list. A rename or drop closes that database's pool first, so it waits
+    // for any tab that would lose work by it.
+    fn change_database(&mut self, base: ConnectionConfig, change: Change, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        let guard = change.closes(&base).map(|pool| -> Guard {
+            let this = this.clone();
+            Rc::new(move |cx: &App| {
+                let busy = this.upgrade()?.read(cx).busy_tab(&pool, cx)?;
+                Some(t_with(cx, "sidebar.databaseInUse", &[("tab", busy.as_ref())]))
+            })
+        });
+        schema_actions::open_change(base, change, guard, window, cx, move |applied, cx| {
+            let _ = this.update(cx, |this, cx| this.database_changed(applied, cx));
+        });
+    }
+
+    fn busy_tab(&self, id: &str, cx: &App) -> Option<SharedString> {
+        let busy = |view: &TabView| view.holds_draft(cx) || view.query().is_some_and(|tab| !tab.read(cx).movable(cx));
+        self.tabs
+            .iter()
+            .find(|open| open.view.connection(cx).id == id && busy(&open.view))
+            .map(|open| open.view.title(cx))
+    }
+
+    // Tabs on a renamed database follow it. A dropped one's tabs stay, for the toolbar to move.
+    fn database_changed(&mut self, applied: &Applied, cx: &mut Context<Self>) {
+        if let Change::RenameDatabase { database } = &applied.change
+            && let Some(base) = self.sidebar.read(cx).connection(&applied.connection_id)
+        {
+            let (from, to) = (base.in_database(database).id, base.in_database(&applied.new_name));
+            for open in &self.tabs {
+                if open.view.connection(cx).id == from {
+                    open.view.set_connection(to.clone(), cx);
+                }
+            }
+            self.schedule_save(cx);
+        }
+        self.sidebar.update(cx, |sidebar, cx| sidebar.database_changed(applied, cx));
+    }
+
     fn table_changed(
         &mut self,
         connection_id: &str,
@@ -1240,7 +1343,7 @@ impl Workspace {
             .iter()
             .filter(|tab| {
                 let tab = tab.read(cx);
-                tab.connection.id == connection_id && tab.saved_query_id().is_empty()
+                scope::same_connection(&tab.connection.id, connection_id) && tab.saved_query_id().is_empty()
             })
             .count()
             + 1
@@ -1285,10 +1388,9 @@ impl Workspace {
     fn open_saved(&mut self, saved: SavedQuery, window: &mut Window, cx: &mut Context<Self>) {
         let fallback = self.active_tab().map(|tab| tab.connection(cx).id.clone());
         let sidebar = self.sidebar.read(cx);
-        let connection = [Some(saved.connection_id.clone()), sidebar.selected().map(|c| c.id.clone()), fallback]
-            .into_iter()
-            .flatten()
-            .find_map(|id| sidebar.connection(&id).cloned());
+        let preferred = [sidebar.selected().map(|c| c.id), fallback].into_iter().flatten().collect();
+        let order = saved_queries::open_order(&saved, saved_queries::folders(cx), preferred);
+        let connection = order.iter().find_map(|id| sidebar.connection(id));
         let Some(connection) = connection else { return };
         let query = |ix: usize| self.tabs[ix].view.query().map(|tab| tab.read(cx));
         let found = (0..self.tabs.len())
@@ -1326,6 +1428,17 @@ impl Workspace {
         }
     }
 
+    // Shared queries' files may have changed on disk. A forgotten folder's files aren't gone.
+    fn follow_shared_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for tab in self.query_tabs() {
+            let id = tab.read(cx).saved_query_id().to_string();
+            if saved_queries::folder_of(&id).is_some_and(|folder| saved_queries::folder(cx, folder).is_some()) {
+                let saved = saved_queries::get(cx, &id).cloned();
+                tab.update(cx, |tab, cx| tab.follow_file(saved.as_ref(), window, cx));
+            }
+        }
+    }
+
     fn open_query_tab_with(
         &mut self,
         connection: ConnectionConfig,
@@ -1349,7 +1462,7 @@ impl Workspace {
     // Into the active query tab, or with a table view or nothing open, into the connection's plain query tab.
     fn insert_into_editor(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_query().is_none()
-            && let Some(connection) = self.sidebar.read(cx).selected().cloned()
+            && let Some(connection) = self.sidebar.read(cx).selected()
         {
             let plain = self.tabs.iter().position(|tab| {
                 tab.view.query().is_some_and(|tab| {
@@ -1426,7 +1539,7 @@ impl Workspace {
                 }
             }
             Target::Table { connection_id, schema, table } => {
-                if let Some(connection) = self.sidebar.read(cx).connection(&connection_id).cloned() {
+                if let Some(connection) = self.sidebar.read(cx).connection(&connection_id) {
                     self.open_table(connection, schema, table, None, window, cx);
                 }
             }
@@ -1465,11 +1578,25 @@ impl Workspace {
     }
 
     fn sync_json_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A closed panel holds no row, so it asks nothing about one.
         if !self.json_open {
+            self.json_panel.update(cx, |panel, cx| panel.show(None, None, window, cx));
             return;
         }
         let row = self.active_tab().and_then(|tab| tab.focused_row(cx));
-        self.json_panel.update(cx, |panel, cx| panel.show(row, window, cx));
+        let source = match self.active_tab() {
+            Some(TabView::Table(tab)) => {
+                let tab = tab.read(cx);
+                Some(RowSource {
+                    connection_id: tab.connection.id.clone(),
+                    driver: tab.connection.driver.clone(),
+                    schema: tab.schema.clone(),
+                    table: tab.table.clone(),
+                })
+            }
+            _ => None,
+        };
+        self.json_panel.update(cx, |panel, cx| panel.show(row, source, window, cx));
     }
 
     fn toggle_json_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1530,8 +1657,11 @@ impl Workspace {
     }
 
     fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(connection) = self.closed.last().and_then(|tab| self.sidebar.read(cx).connection(&tab.connection_id))
+        else {
+            return;
+        };
         let Some(closed) = self.closed.pop() else { return };
-        let Some(connection) = self.sidebar.read(cx).connection(&closed.connection_id).cloned() else { return };
         self.add_tab(closed, connection, window, cx);
         self.activate(self.tabs.len() - 1, window, cx);
     }
@@ -1622,11 +1752,17 @@ impl Workspace {
     // AccessKit adapter, which resets the class of the content view while the Touch Bar observes it through KVO, and
     // AppKit aborts on the Touch Bar's next update.
     fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // On Windows and Linux the closed window takes this view with it before on_app_quit runs.
+        self.save_session(cx);
+        self.save_window_state(cx);
         let drafts = self.tabs.iter().any(|tab| tab.view.holds_draft(cx));
         if cfg!(target_os = "macos") || drafts || state::bar(cx).any_transaction_open() {
             self.quit(window, cx);
             return false;
         }
+        // GPUI reports the deactivation as a bounds change, and on Windows that comes after the window is destroyed,
+        // which then reads as not maximised.
+        self.window_state = None;
         true
     }
 
@@ -1758,30 +1894,31 @@ impl Workspace {
     fn empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let has_connections = self.sidebar.read(cx).has_connections();
-        let button =
-            |id: &'static str, label: SharedString| Button::new(id).debug_selector(move || id.into()).label(label);
+        let button = |id: &'static str| Button::new(id).debug_selector(move || id.into());
         let actions: Vec<Button> = match has_connections {
             false => vec![
-                button("welcome-new-connection", t(cx, "sidebar.newConnection"))
+                button("welcome-new-connection")
                     .primary()
-                    .icon(IconName::Plus)
+                    .large_with_icon(IconName::Plus, t(cx, "sidebar.newConnection"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.sidebar.update(cx, |sidebar, cx| sidebar.add_connection(window, cx))
                     })),
-                button("welcome-open-sqlite", t(cx, "app.openSqlite"))
-                    .icon(Icon::new(Lucide::Database))
+                button("welcome-open-sqlite")
+                    .large_with_icon(engine_icon(&DriverType::Sqlite), t(cx, "app.openSqlite"))
                     .on_click(cx.listener(|this, _, window, cx| this.pick_sqlite(window, cx))),
             ],
             true => {
                 let mut actions = vec![
-                    button("welcome-new-query", t(cx, "app.newQuery"))
+                    button("welcome-new-query")
                         .primary()
-                        .icon(IconName::Plus)
+                        .large_with_icon(IconName::Plus, t(cx, "app.newQuery"))
                         .on_click(cx.listener(|this, _, window, cx| this.welcome_query(window, cx))),
                 ];
                 if !self.closed.is_empty() {
                     actions.push(
-                        button("welcome-reopen", t(cx, "tabs.reopenClosed"))
+                        button("welcome-reopen")
+                            .large()
+                            .label(t(cx, "tabs.reopenClosed"))
                             .on_click(cx.listener(|this, _, window, cx| this.reopen_closed_tab(window, cx))),
                     );
                 }
@@ -1807,7 +1944,7 @@ impl Workspace {
                 v_flex()
                     .items_center()
                     .gap(rems(0.308))
-                    .child(img(LOGO).size(rems(4.308)).mb(rems(0.462)))
+                    .child(vector_img(LOGO, rems(4.308)).mb(rems(0.462)))
                     .child(div().text_size(TEXT_LG).font_semibold().child(t(cx, "app.emptyTitle")))
                     .child(div().text_color(theme.muted_foreground).child(t(cx, "about.tagline"))),
             )
@@ -1819,13 +1956,103 @@ impl Workspace {
                     )
                 },
             ))
+            .child(match has_connections {
+                true => self.welcome_recent(cx).into_any_element(),
+                false => self.welcome_engines(cx).into_any_element(),
+            })
             .child(form::shortcut_hints(hints, cx))
+    }
+
+    // By last query, newest first, then the rest in saved order.
+    fn welcome_recent(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let sidebar = self.sidebar.read(cx);
+        let last = state::bar(cx).last_runs();
+        let used = last.iter().filter_map(|(id, at)| sidebar.connection(id).map(|c| (c, Some(at.clone()))));
+        let unused = sidebar.connections().iter().filter(|c| !last.iter().any(|(id, _)| *id == c.id));
+        let recent: Vec<(ConnectionConfig, Option<String>, String)> = used
+            .chain(unused.map(|c| (c.clone(), None)))
+            .take(RECENT_CONNECTIONS)
+            .map(|(c, at)| {
+                let subtitle = connection_detail(&c, sidebar.connections(), sidebar.folders());
+                (c, at, subtitle)
+            })
+            .collect();
+        let (lang, now) = (cx.global::<I18n>().lang(), jiff::Timestamp::now().as_millisecond());
+        let rows = recent.into_iter().enumerate().map(|(ix, (connection, at, subtitle))| {
+            let color = parse_color(&connection.color).unwrap_or(theme.primary);
+            let when = at.map(|at| format_relative_time(&at, lang, now));
+            h_flex()
+                .id(("welcome-connection", ix))
+                .debug_selector(move || format!("welcome-connection-{ix}"))
+                .w_full()
+                .gap(rems(0.615))
+                .px(rems(0.769))
+                .py(rems(0.538))
+                .rounded(RADIUS)
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.secondary))
+                .child(engine_icon(&connection.driver).size(ICON_MD).text_color(color))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().truncate().text_color(theme.foreground).child(connection.name.clone()))
+                        .child(div().truncate().text_size(TEXT_XS).text_color(theme.muted_foreground).child(subtitle)),
+                )
+                .children(
+                    when.map(|when| {
+                        div().flex_none().text_size(TEXT_XS).text_color(theme.muted_foreground).child(when)
+                    }),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| this.open_query_tab(connection.clone(), window, cx)))
+                .test_support()
+        });
+        v_flex()
+            .w(rems(26.154))
+            .gap(rems(0.308))
+            .child(div().px(rems(0.769)).child(form::caption(t(cx, "app.recentConnections"), cx)))
+            .children(rows)
+    }
+
+    fn welcome_engines(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let engines = DriverType::KNOWN.into_iter().filter(|driver| driver.is_supported()).map(|driver| {
+            let name = connection_dialog::engine_name(&driver, cx);
+            let id = SharedString::from(format!("welcome-engine-{driver}"));
+            h_flex()
+                .id(id.clone())
+                .debug_selector(move || id.to_string())
+                .w(rems(11.538))
+                .gap(rems(0.615))
+                .px(rems(0.769))
+                .py(rems(0.615))
+                .rounded(RADIUS)
+                .border_1()
+                .border_color(theme.border)
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.secondary))
+                .child(engine_icon(&driver).size(ICON_MD).text_color(theme.muted_foreground))
+                .child(div().min_w_0().truncate().text_size(TEXT_SM).child(name))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let driver = driver.clone();
+                    this.sidebar.update(cx, |sidebar, cx| sidebar.add_connection_for(driver, window, cx))
+                }))
+                .test_support()
+        });
+        v_flex()
+            .w_full()
+            .max_w(rems(36.))
+            .items_center()
+            .gap(rems(0.615))
+            .child(form::caption(t(cx, "app.pickEngine"), cx))
+            .child(h_flex().w_full().flex_wrap().justify_center().gap(rems(0.615)).children(engines))
     }
 
     // A query tab on the selected connection, or the first one when none is picked yet.
     fn welcome_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let sidebar = self.sidebar.read(cx);
-        if let Some(connection) = sidebar.selected().or_else(|| sidebar.connections().first()).cloned() {
+        if let Some(connection) = sidebar.selected().or_else(|| sidebar.connections().first().cloned()) {
             self.open_query_tab(connection, window, cx);
         }
     }
@@ -1872,11 +2099,11 @@ impl Workspace {
                     let color = if active { theme.foreground } else { theme.muted_foreground };
                     div()
                         .debug_selector(move || format!("unsaved-tab-{ix}"))
-                        .size(ICON_2XS)
+                        .size(ICON_XS)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(div().size(rems(0.462)).rounded_full().bg(color))
+                        .child(div().size(DOT_SM).rounded_full().bg(color))
                         .into_any_element()
                 };
                 h_flex()
@@ -1899,18 +2126,45 @@ impl Workspace {
                     .when(active, |el| el.child(div().absolute().top_0().left_0().right_0().h(rems(0.154)).bg(color)))
                     .child(
                         div()
+                            .id(("editor-tab-icon", ix))
                             .flex_none()
                             .size(rems(1.077))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(Icon::new(open.view.icon(cx)).size(ICON_2XS).text_color(color)),
+                            .child(Icon::new(open.view.icon(cx)).size(ICON_XS).text_color(color))
+                            // A shared query's tab names the file it saves to.
+                            .when_some(
+                                open.view
+                                    .query()
+                                    .and_then(|tab| saved_queries::file_label(cx, tab.read(cx).saved_query_id())),
+                                |el, file| {
+                                    let file = SharedString::from(file);
+                                    el.tooltip(move |window, cx| Tooltip::new(file.clone()).build(window, cx))
+                                },
+                            ),
                     )
                     .when(read_only, |el| {
                         let lock = if active { theme.foreground.opacity(0.7) } else { theme.muted_foreground };
-                        el.child(Icon::new(Lucide::Lock).size(ICON_2XS).text_color(lock))
+                        el.child(Icon::new(Lucide::Lock).size(ICON_XS).text_color(lock))
                     })
-                    .child(div().max_w(rems(15.385)).truncate().child(open.view.title(cx)))
+                    // The title, as the tab's context menu hides the tab from test lookups.
+                    .child(
+                        div()
+                            .id(("editor-tab-title", ix))
+                            .max_w(rems(15.385))
+                            .truncate()
+                            .child(open.view.title(cx))
+                            .test_support(),
+                    )
+                    // A tab on another database of its connection names it.
+                    .children(open.view.connection(cx).scoped_database().map(|database| {
+                        div()
+                            .debug_selector(move || format!("tab-database-{ix}"))
+                            .max_w(rems(9.231))
+                            .truncate()
+                            .child(form::badge(database, color))
+                    }))
                     .child(
                         match open.pinned {
                             // A pinned tab shows its pin, which unpins it, in place of the close button.
@@ -1923,7 +2177,7 @@ impl Workspace {
                                 .opacity(if close_hovered || unsaved { 1. } else { 0.7 })
                                 .child(match unsaved {
                                     true => dot(),
-                                    false => Icon::new(Lucide::Pin).size(ICON_2XS).into_any_element(),
+                                    false => Icon::new(Lucide::Pin).size(ICON_XS).into_any_element(),
                                 })
                                 .on_click(cx.listener({
                                     let id = id.clone();
@@ -1942,7 +2196,7 @@ impl Workspace {
                                 .child(match unsaved {
                                     true => dot(),
                                     false => Icon::new(IconName::Close)
-                                        .size(ICON_2XS)
+                                        .size(ICON_XS)
                                         .when(close_hovered, |icon| icon.text_color(theme.danger))
                                         .into_any_element(),
                                 })
@@ -1999,12 +2253,13 @@ impl Workspace {
             .cursor_pointer()
             .hover(|style| style.bg(theme.secondary_hover).text_color(theme.foreground))
             .child(Icon::new(IconName::Plus).size(ICON_XS))
-            .on_click(cx.listener(|this, _, window, cx| this.new_tab(window, cx)));
+            .on_click(cx.listener(|this, _, window, cx| this.new_tab(window, cx)))
+            .test_support();
         div()
             .debug_selector(|| "tab-bar".into())
             .relative()
             .flex_none()
-            .h(rems(2.769))
+            .h(TOP_BAR)
             .bg(theme.tab_bar)
             .border_b_1()
             .border_color(theme.border)
@@ -2120,20 +2375,38 @@ impl Workspace {
     }
 
     fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(connection) = self.sidebar.read(cx).selected().cloned() {
+        if let Some(connection) = self.sidebar.read(cx).selected() {
             self.open_query_tab(connection, window, cx);
         }
     }
 
     pub(crate) fn status(&self, window: &Window, cx: &App) -> StatusBarState {
-        let named = |connection: &ConnectionConfig| StatusConnection {
-            name: connection.name.clone().into(),
-            engine: connection_dialog::engine_name(&connection.driver, cx),
-            connected: state::bar(cx).is_connected(&connection.id),
+        let named = |connection: &ConnectionConfig| {
+            let connected = state::bar(cx).is_connected(&connection.id);
+            let status = schema::get(cx, &connection.id).and_then(|cached| cached.status()).filter(|_| connected);
+            StatusConnection {
+                name: connection.label().into(),
+                engine: connection_dialog::engine_name(&connection.driver, cx),
+                connected,
+                product: status.and_then(|s| server::server_label(&connection.driver, &s.version)).map(Into::into),
+                details: {
+                    let latency = schema::get(cx, &connection.id).and_then(|c| c.latency_ms()).filter(|_| connected);
+                    server::details(connection, status)
+                        .into_iter()
+                        .chain(latency.map(server::Detail::Latency))
+                        .collect()
+                },
+            }
         };
         let Some(tab) = self.active_tab() else {
-            let connection = self.sidebar.read(cx).selected().map(named);
-            return StatusBarState { connection, ..Default::default() };
+            let connection = self.sidebar.read(cx).selected().as_ref().map(named);
+            return StatusBarState {
+                connection,
+                sidebar_open: self.sidebar_open,
+                json_open: self.json_open,
+                update: update_dialog::chip(cx),
+                ..Default::default()
+            };
         };
         let connection = tab.connection(cx);
         let live = match tab {
@@ -2160,10 +2433,17 @@ impl Workspace {
             read_only: connection.read_only,
             protected: connection.confirm_changes,
             extensions: connection.active_extensions().map(|path| path_parts(path).1.to_string()).collect(),
+            ai: connection.mcp.then_some(match connection.mcp_changes && !connection.read_only {
+                true => AiAccess::Write,
+                false => AiAccess::Read,
+            }),
             transaction,
             caret: query.filter(|_| grid.is_none()).map(|tab| tab.caret(cx)),
             aggregate: grid.and_then(|grid| grid.read(cx).aggregate()),
             live,
+            sidebar_open: self.sidebar_open,
+            json_open: self.json_open,
+            update: update_dialog::chip(cx),
             actions: StatusActions::default(),
         }
     }
@@ -2184,6 +2464,16 @@ impl Workspace {
             switch_connection: Some(on(Self::open_switcher)),
             edit_connection: self.active_tab().map(|_| on(Self::edit_tab_connection)),
             stop: query.filter(|tab| tab.read(cx).is_running()).map(|_| on(Self::stop_run)),
+            // As the View menu's items, so the check marks and the saved layout follow.
+            toggle_sidebar: Some(Rc::new(|window: &mut Window, cx: &mut App| {
+                window.dispatch_action(Box::new(ToggleSidebar), cx)
+            })),
+            toggle_json: Some(Rc::new(|window: &mut Window, cx: &mut App| {
+                window.dispatch_action(Box::new(ToggleJsonPanel), cx)
+            })),
+            open_update: Some(Rc::new(|window: &mut Window, cx: &mut App| {
+                update_dialog::reopen(window, cx);
+            })),
         }
     }
 
@@ -2383,16 +2673,22 @@ fn panel_width(cx: &App, key: &str, (default, min, max): (f32, f32, f32)) -> Pix
     window_state::stored_width(cx, key, default, min, max)
 }
 
-// Accepts `#rrggbb` only.
-fn parse_color(color: &str) -> Option<Hsla> {
-    let hex = color.strip_prefix('#')?;
-    (hex.len() == 6).then(|| u32::from_str_radix(hex, 16).ok()).flatten().map(|rgb_value| rgb(rgb_value).into())
+// A tab takes its connection's new settings. Where the connection lists every database, a tab stays on the
+// database it was on, even once another one becomes the connection's own.
+fn remapped(before: &ConnectionConfig, connections: &[ConnectionConfig]) -> Option<ConnectionConfig> {
+    match connections.iter().find(|c| c.id == before.id) {
+        Some(saved) if saved.shows_all_databases() => Some(saved.in_database(&before.default_database())),
+        Some(saved) => Some(saved.clone()),
+        None => scope::resolve(connections, &before.id),
+    }
 }
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let title = SharedString::from("BarSQL");
+        let sidebar = if self.sidebar_open { self.sidebar_width } else { px(0.) };
+        let json_shown = self.json_open && window.viewport_size().width - sidebar - self.json_width >= px(CENTER_MIN);
         let main = match self.active_tab() {
             Some(tab) => v_flex()
                 .size_full()
@@ -2418,6 +2714,17 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleJsonPanel, window, cx| this.toggle_json_panel(window, cx)))
             .on_action(cx.listener(|_, _: &ToggleGridStripes, window, cx| {
                 set_setting_bool(cx, grid::STRIPES_KEY, !setting_bool(cx, grid::STRIPES_KEY, false));
+                set_menus(cx);
+                window.refresh();
+            }))
+            .on_action(cx.listener(|_, _: &ToggleEnterAcceptsSuggestions, window, cx| {
+                let on = crate::completion::enter_accepts_suggestions(cx);
+                set_setting_bool(cx, crate::completion::ENTER_KEY, !on);
+                set_menus(cx);
+                window.refresh();
+            }))
+            .on_action(cx.listener(|_, _: &ToggleGridTypeColors, window, cx| {
+                set_setting_bool(cx, grid::TYPE_COLORS_KEY, !setting_bool(cx, grid::TYPE_COLORS_KEY, false));
                 set_menus(cx);
                 window.refresh();
             }))
@@ -2460,6 +2767,22 @@ impl Render for Workspace {
             .on_action(cx.listener(|_, _: &ThemeDark, window, cx| theme::set_choice(ThemeChoice::Dark, window, cx)))
             .on_action(cx.listener(|_, _: &ThemeLight, window, cx| theme::set_choice(ThemeChoice::Light, window, cx)))
             .on_action(cx.listener(|_, _: &ThemeSystem, window, cx| theme::set_choice(ThemeChoice::System, window, cx)))
+            .on_action(cx.listener(|_, action: &SetTheme, window, cx| theme::pick(&action.name, window, cx)))
+            .on_action(cx.listener(|_, _: &SelectTheme, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    theme_picker::open(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|_, _: &CustomizeTheme, window, cx| {
+                if let Err(error) = theme_files::customize(window, cx) {
+                    toast::error(t_with(cx, "theme.customizeFailed", &[("error", &error.to_string())]), cx);
+                }
+            }))
+            .on_action(cx.listener(|_, _: &OpenThemesFolder, _, cx| {
+                if let Err(error) = theme_files::open_folder(cx) {
+                    toast::error_in(theme_files::folder(cx).display().to_string(), error.to_string(), cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &LanguageEn, window, cx| this.set_language("en", window, cx)))
             .on_action(cx.listener(|this, _: &LanguageDe, window, cx| this.set_language("de", window, cx)))
             .on_action(cx.listener(|this, _: &LanguageBg, window, cx| this.set_language("bg", window, cx)))
@@ -2485,6 +2808,7 @@ impl Render for Workspace {
                         window.remove_window();
                     }
                 }),
+                window,
                 cx,
             ))
             .child(
@@ -2508,7 +2832,7 @@ impl Render for Workspace {
                             )
                         })
                         .child(resizable_panel().child(main))
-                        .when(self.json_open, |panels| {
+                        .when(json_shown, |panels| {
                             panels.child(
                                 resizable_panel()
                                     .size(self.json_width)
@@ -2521,11 +2845,13 @@ impl Render for Workspace {
             )
             .child(status_bar::render(
                 StatusBarState { actions: self.status_actions(cx), ..self.status(window, cx) },
+                window,
                 cx,
             ))
             .children(toast::render(window, cx))
             .child(self.drop_overlay(cx))
             .child(self.context_menu.clone())
+            .children(screenshots::overlay(window, cx))
     }
 }
 

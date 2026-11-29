@@ -1,7 +1,7 @@
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui_kit::component::input::{Enter, GoToDefinition, InputEvent, InputState, MoveDown, MoveUp};
-use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -12,14 +12,17 @@ use crate::editor_commands::{SelectAllOccurrences, ToggleComment};
 use crate::form;
 use crate::fuzzy::rank_candidate;
 use crate::i18n::t;
+use crate::modal::{self, AtTop as _};
 use crate::scrollbars::HoverScrollbar as _;
-use crate::tokens::{RADIUS_LG, RADIUS_SM, TEXT_BASE, TEXT_XS};
+use crate::tokens::{RADIUS_LG, TEXT_BASE, TEXT_XS};
 
 pub struct Command {
     pub label: String,
     pub action: Box<dyn Action>,
     // As the keymap has it where the palette was opened.
     pub shortcut: Option<String>,
+    // A word the row also answers to, shown where a shortcut would be.
+    pub tag: Option<String>,
 }
 
 // The menus' actions and the editor's, in menu order, labelled as the menus and the shortcuts list label them.
@@ -37,6 +40,7 @@ fn catalog(cx: &App) -> Vec<(String, Box<dyn Action>)> {
         (item("editor.contextGoToDefinition"), Box::new(GoToDefinition)),
         (item("editor.contextChangeAll"), Box::new(SelectAllOccurrences)),
         (item("shortcuts.items.saveQuery"), Box::new(SaveQuery)),
+        (item("shortcuts.items.saveQueryAs"), Box::new(SaveQueryAs)),
         (item("shortcuts.items.renameSavedQuery"), Box::new(RenameSavedQuery)),
         (item("editor.beginTxn"), Box::new(BeginTransaction)),
         (item("commandPalette.commitTxn"), Box::new(CommitTransaction)),
@@ -52,6 +56,8 @@ fn catalog(cx: &App) -> Vec<(String, Box<dyn Action>)> {
         (item("shortcuts.items.toggleSidebar"), Box::new(ToggleSidebar)),
         (item("shortcuts.items.toggleJsonPanel"), Box::new(ToggleJsonPanel)),
         (item("menu.stripedRows"), Box::new(ToggleGridStripes)),
+        (item("menu.typeColors"), Box::new(ToggleGridTypeColors)),
+        (item("menu.enterAcceptsSuggestions"), Box::new(ToggleEnterAcceptsSuggestions)),
         (item("shortcuts.items.toggleFullscreen"), Box::new(ToggleFullscreen)),
         (item("shortcuts.items.zoomIn"), Box::new(ZoomIn)),
         (item("shortcuts.items.zoomOut"), Box::new(ZoomOut)),
@@ -62,6 +68,9 @@ fn catalog(cx: &App) -> Vec<(String, Box<dyn Action>)> {
         (theme("theme.dark"), Box::new(ThemeDark)),
         (theme("theme.light"), Box::new(ThemeLight)),
         (theme("theme.system"), Box::new(ThemeSystem)),
+        (theme("theme.select"), Box::new(SelectTheme)),
+        (theme("theme.customize"), Box::new(CustomizeTheme)),
+        (theme("theme.openFolder"), Box::new(OpenThemesFolder)),
         (language("language.en"), Box::new(LanguageEn)),
         (language("language.de"), Box::new(LanguageDe)),
         (language("language.bg"), Box::new(LanguageBg)),
@@ -78,10 +87,10 @@ pub fn commands(focus: &FocusHandle, window: &Window, cx: &App) -> Vec<Command> 
         .into_iter()
         .filter(|(_, action)| window.is_action_available_in(action.as_ref(), focus))
         .map(|(label, action)| {
-            let shortcut = window.highest_precedence_binding_for_action_in(action.as_ref(), focus).map(|binding| {
-                binding.keystrokes().iter().map(|key| Kbd::format(key.as_keystroke())).collect::<Vec<_>>().join(" ")
-            });
-            Command { label, action, shortcut }
+            let shortcut = window
+                .highest_precedence_binding_for_action_in(action.as_ref(), focus)
+                .map(|binding| binding.keystrokes().iter().map(keystroke_label).collect::<Vec<_>>().join(" "));
+            Command { label, action, shortcut, tag: None }
         })
         .collect()
 }
@@ -92,7 +101,10 @@ pub fn rank(query: &str, commands: &[Command]) -> Vec<(usize, Vec<Range<usize>>)
     let mut matches: Vec<(usize, f64, Vec<Range<usize>>)> = commands
         .iter()
         .enumerate()
-        .filter_map(|(ix, command)| rank_candidate(&query, &command.label, &[]).map(|m| (ix, m.score, m.ranges)))
+        .filter_map(|(ix, command)| {
+            let tag = command.tag.as_deref().unwrap_or_default();
+            rank_candidate(&query, &command.label, &[tag]).map(|m| (ix, m.score, m.ranges))
+        })
         .collect();
     // Stable, so equal scores keep menu order.
     matches.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -105,32 +117,55 @@ fn byte_ranges(text: &str, ranges: &[Range<usize>]) -> Vec<Range<usize>> {
     ranges.iter().filter_map(|range| Some(*offsets.get(range.start)?..*offsets.get(range.end)?)).collect()
 }
 
+type OnCursor = Rc<dyn Fn(&Command, &mut Window, &mut App)>;
+type OnDismiss = Rc<dyn Fn(&mut Window, &mut App)>;
+
+// For a palette that previews its rows, like Select theme…
+#[derive(Clone, Default)]
+pub struct Hooks {
+    pub on_cursor: Option<OnCursor>,
+    pub on_dismiss: Option<OnDismiss>,
+}
+
 pub struct CommandPalette {
     input: Entity<InputState>,
     commands: Vec<Command>,
     items: Vec<(usize, Vec<Range<usize>>)>,
     active: usize,
+    // The row the list opened on, where an emptied query goes back to.
+    home: usize,
     scroll: ScrollHandle,
+    hooks: Hooks,
     _subscription: Subscription,
 }
 
 impl CommandPalette {
-    fn new(commands: Vec<Command>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(t(cx, "commandPalette.placeholder")));
-        let subscription = cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
+    fn new(
+        commands: Vec<Command>,
+        active: usize,
+        placeholder: SharedString,
+        hooks: Hooks,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let subscription = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::Change) {
                 let query = input.read(cx).value().to_string();
-                this.set_query(&query, cx);
+                this.set_query(&query, window, cx);
             }
         });
         let items = rank("", &commands);
-        Self { input, commands, items, active: 0, scroll: ScrollHandle::new(), _subscription: subscription }
+        let scroll = ScrollHandle::new();
+        scroll.scroll_to_item(active);
+        Self { input, commands, items, active, home: active, scroll, hooks, _subscription: subscription }
     }
 
-    fn set_query(&mut self, query: &str, cx: &mut Context<Self>) {
+    fn set_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.items = rank(query, &self.commands);
-        self.active = 0;
-        self.scroll.scroll_to_item(0);
+        self.active = if query.trim().is_empty() { self.home } else { 0 };
+        self.scroll.scroll_to_item(self.active);
+        self.cursor_moved(window, cx);
         cx.notify();
     }
 
@@ -139,18 +174,37 @@ impl CommandPalette {
         self.items.iter().map(|(ix, _)| self.commands[*ix].label.clone()).collect()
     }
 
+    #[cfg(test)]
+    pub fn placeholder(&self, cx: &App) -> SharedString {
+        self.input.read(cx).presentation().placeholder().clone()
+    }
+
+    #[cfg(test)]
+    pub fn active_label(&self) -> String {
+        self.items.get(self.active_ix()).map(|(ix, _)| self.commands[*ix].label.clone()).unwrap_or_default()
+    }
+
     fn active_ix(&self) -> usize {
         self.active.min(self.items.len().saturating_sub(1))
     }
 
-    fn step(&mut self, down: bool, cx: &mut Context<Self>) {
+    fn step(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.items.is_empty() {
             return;
         }
         let current = self.active_ix();
         self.active = if down { (current + 1).min(self.items.len() - 1) } else { current.saturating_sub(1) };
         self.scroll.scroll_to_item(self.active);
+        self.cursor_moved(window, cx);
         cx.notify();
+    }
+
+    // Keys and typing move the cursor; hovering only highlights, so the mouse doesn't flash previews.
+    fn cursor_moved(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(on_cursor), Some((ix, _))) = (&self.hooks.on_cursor, self.items.get(self.active_ix())) else {
+            return;
+        };
+        on_cursor(&self.commands[*ix], window, cx);
     }
 
     // Closing gives focus back to where the palette was opened from, which then takes the action.
@@ -172,9 +226,9 @@ impl CommandPalette {
         h_flex()
             .id(("command-palette-item", row))
             .debug_selector(move || format!("command-palette-item-{row}"))
+            .h(rems(modal::LAUNCHER_ROW_REM))
             .gap(rems(0.923))
             .px(rems(0.923))
-            .py(rems(0.462))
             .cursor_pointer()
             .when(active, |el| el.bg(theme.accent))
             .hover(|style| style.bg(theme.accent))
@@ -189,18 +243,12 @@ impl CommandPalette {
                 this.confirm(window, cx);
             }))
             .child(div().flex_1().min_w_0().truncate().text_size(TEXT_BASE).child(label))
+            // Key caps, as the app shows shortcuts everywhere. A tag is a word, so it's plain text.
             .when_some(command.shortcut.clone(), |el, shortcut| {
-                el.child(
-                    div()
-                        .flex_none()
-                        .px(rems(0.462))
-                        .rounded(RADIUS_SM)
-                        .border_1()
-                        .border_color(theme.border)
-                        .text_size(TEXT_XS)
-                        .text_color(theme.muted_foreground)
-                        .child(shortcut),
-                )
+                el.child(form::keys(&shortcut, cx).flex_none().text_size(TEXT_XS).text_color(theme.muted_foreground))
+            })
+            .when_some(command.tag.clone().filter(|_| command.shortcut.is_none()), |el, tag| {
+                el.child(div().flex_none().text_size(TEXT_XS).text_color(theme.muted_foreground).child(tag))
             })
     }
 }
@@ -212,12 +260,7 @@ impl Render for CommandPalette {
         let max_height = (rem * 32.308).min(window.viewport_size().height - rem * 16.923).max(px(0.));
         let active = self.active_ix();
         let list = if self.items.is_empty() {
-            div()
-                .px(rems(0.923))
-                .py(rems(1.077))
-                .text_color(theme.muted_foreground)
-                .child(t(cx, "quickSearch.noResults"))
-                .into_any_element()
+            form::empty_state(None, t(cx, "quickSearch.noResults"), cx).into_any_element()
         } else {
             let rows: Vec<_> = (0..self.items.len()).map(|row| self.row(row, row == active, cx)).collect();
             let list = v_flex()
@@ -230,13 +273,13 @@ impl Render for CommandPalette {
         };
         v_flex()
             .key_context("CommandPalette")
-            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
                 cx.stop_propagation();
-                this.step(false, cx);
+                this.step(false, window, cx);
             }))
-            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+            .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
                 cx.stop_propagation();
-                this.step(true, cx);
+                this.step(true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &Enter, window, cx| this.confirm(window, cx)))
             .child(
@@ -251,18 +294,38 @@ impl Render for CommandPalette {
 }
 
 pub fn open(commands: Vec<Command>, window: &mut Window, cx: &mut App) -> Entity<CommandPalette> {
-    let view = cx.new(|cx| CommandPalette::new(commands, window, cx));
+    let placeholder = t(cx, "commandPalette.placeholder");
+    open_with(commands, 0, placeholder, Hooks::default(), window, cx)
+}
+
+// Esc and a click outside close through `on_close`; a pick closes the dialog directly, which skips it.
+pub fn open_with(
+    commands: Vec<Command>,
+    active: usize,
+    placeholder: SharedString,
+    hooks: Hooks,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<CommandPalette> {
+    let on_dismiss = hooks.on_dismiss.clone();
+    let view = cx.new(|cx| CommandPalette::new(commands, active, placeholder, hooks, window, cx));
     let dialog = view.clone();
     window.open_dialog(cx, move |modal, window, cx| {
         let rem = window.rem_size();
+        let on_dismiss = on_dismiss.clone();
         modal
-            .w(rem * 46.154)
-            .margin_top(rem * 5.5)
+            .w(rem * modal::LAUNCHER_REM)
+            .at_top(rem * 5.5, window)
             .p_0()
             .bg(cx.theme().sidebar)
             .rounded(RADIUS_LG)
             .close_button(false)
             .on_ok(|_, _, _| false)
+            .on_close(move |_, window, cx| {
+                if let Some(on_dismiss) = &on_dismiss {
+                    on_dismiss(window, cx);
+                }
+            })
             .child(dialog.clone())
     });
     let input = view.read(cx).input.clone();
@@ -272,11 +335,24 @@ pub fn open(commands: Vec<Command>, window: &mut Window, cx: &mut App) -> Entity
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::TestAppContext;
+
     use super::{Command, rank};
     use crate::actions::NewTab;
+    use crate::test_support::{Env, assert_dialog_holds_its_row, dialog_row, in_root};
+    use crate::workspace::Workspace;
 
     fn command(label: &str) -> Command {
-        Command { label: label.into(), action: Box::new(NewTab), shortcut: None }
+        Command { label: label.into(), action: Box::new(NewTab), shortcut: None, tag: None }
+    }
+
+    #[test]
+    fn a_tag_finds_rows_whose_label_doesnt_say_it() {
+        let tagged = |label: &str, tag: &str| Command { tag: Some(tag.into()), ..command(label) };
+        let commands = [tagged("Nord", "Dark"), tagged("One Light", "Light"), tagged("One Dark", "Dark")];
+        let order = |query: &str| rank(query, &commands).into_iter().map(|(ix, _)| ix).collect::<Vec<_>>();
+        assert_eq!(order("dark"), [2, 0], "a label that says it comes first");
+        assert_eq!(order("light"), [1]);
     }
 
     #[test]
@@ -287,5 +363,20 @@ mod tests {
         assert_eq!(order("zoom"), [2]);
         assert_eq!(order("tsb"), [1], "initials match");
         assert!(order("xyz").is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn the_palette_keeps_its_place_when_nothing_matches(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let (workspace, cx) = in_root(cx, Workspace::new);
+        let palette = workspace.update_in(cx, |ws, window, cx| ws.open_command_palette(window, cx)).unwrap();
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            cx.simulate_scale_factor_change(scale);
+            let rows = ["", "nothing like this"].map(|query| {
+                palette.update_in(cx, |palette, window, cx| palette.set_query(query, window, cx));
+                dialog_row(scale, cx)
+            });
+            assert_dialog_holds_its_row(5.5, rows, scale, cx);
+        }
     }
 }

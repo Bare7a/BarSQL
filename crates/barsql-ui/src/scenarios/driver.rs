@@ -6,7 +6,7 @@ use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::{Root, Theme};
 use gpui_kit::{
     Action, AppContext as _, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
-    ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext, point, px,
+    ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px,
 };
 
 use crate::dialogs::{Alerted, Asked};
@@ -183,6 +183,21 @@ impl Driver<'_> {
     }
 
     pub fn context_menu_at(&mut self, position: Point<Pixels>, downs: usize) {
+        self.right_click(position);
+        self.keys(&format!("{}enter", "down ".repeat(downs + 1)));
+        self.pause();
+    }
+
+    // Counts up from the menu's last item, where a Drop sits whatever comes before it.
+    #[cfg(feature = "e2e")]
+    pub fn context_menu_from_end(&mut self, selector: &'static str, ups: usize) {
+        let position = self.center(selector);
+        self.right_click(position);
+        self.keys(&format!("{}enter", "up ".repeat(ups + 1)));
+        self.pause();
+    }
+
+    fn right_click(&mut self, position: Point<Pixels>) {
         let down = MouseDownEvent {
             button: MouseButton::Right,
             position,
@@ -193,13 +208,10 @@ impl Driver<'_> {
         self.cx.simulate_event(down);
         self.cx.run_until_parked();
         self.cx.update(|window, cx| window.draw(cx).clear(cx));
-        self.keys(&format!("{}enter", "down ".repeat(downs + 1)));
-        self.pause();
     }
 
     // Opens the submenu at item `downs` and picks its item `pick`. A submenu shows once its item is selected, and
     // takes the keys after Right focuses it, so each step draws first.
-    #[cfg(feature = "e2e")]
     pub fn context_submenu(&mut self, selector: &'static str, downs: usize, pick: usize) {
         let position = self.center(selector);
         self.context_submenu_at(position, downs, pick);
@@ -316,7 +328,7 @@ impl Driver<'_> {
 
     pub fn wait_idle(&mut self) {
         let tab = self.tab();
-        settle(self.cx, |cx| cx.update(|_, cx| !tab.read(cx).is_running()));
+        settle(self.cx, |cx| cx.update(|_, cx| tab.read(cx).idle(cx)));
     }
 
     pub fn run(&mut self, sql: &str) {
@@ -370,8 +382,17 @@ impl Driver<'_> {
         toasts.into_iter().filter(|(kind, _)| *kind == ToastKind::Error).map(|(_, text)| text).collect()
     }
 
+    pub fn info_toasts(&mut self) -> Vec<String> {
+        let toasts = self.cx.update(|_, cx| toast::messages(cx));
+        toasts.into_iter().filter(|(kind, _)| *kind == ToastKind::Info).map(|(_, text)| text).collect()
+    }
+
+    // A result picked from the tabs shows once its keys are known.
     pub fn grid(&mut self) -> Option<Entity<Grid>> {
         let results = self.results();
+        if self.cx.update(|_, cx| results.read(cx).awaits_keys()) {
+            settle(self.cx, |cx| cx.update(|_, cx| !results.read(cx).awaits_keys()));
+        }
         self.cx.update(|_, cx| results.read(cx).active_grid())
     }
 
@@ -394,7 +415,7 @@ impl Driver<'_> {
     // A mouse wheel or trackpad over `at`. Negative `dy` scrolls down.
     pub fn wheel(&mut self, at: Point<Pixels>, dy: Pixels) {
         self.draw();
-        self.cx.simulate_event(ScrollWheelEvent {
+        self.cx.simulate_event(ScrollEvent {
             position: at,
             delta: ScrollDelta::Pixels(point(px(0.), dy)),
             ..Default::default()
@@ -471,12 +492,12 @@ impl Driver<'_> {
         self.pause();
     }
 
-    // As `context_submenu`, for a button's menu.
+    // As `context_submenu`, for a button's menu ending in the submenu. Up reaches it past items that may be disabled.
     #[cfg(feature = "e2e")]
-    pub fn menu_submenu(&mut self, selector: &'static str, downs: usize, pick: usize) {
+    pub fn menu_last_submenu(&mut self, selector: &'static str, pick: usize) {
         self.click(selector);
         self.cx.update(|window, cx| window.draw(cx).clear(cx));
-        self.keys(&"down ".repeat(downs + 1));
+        self.keys("up");
         self.keys("right");
         self.keys(&format!("{}enter", "down ".repeat(pick)));
         self.pause();

@@ -29,6 +29,8 @@
     }
   },
   "app": {
+    "recentConnections": "Скорошни връзки",
+    "pickEngine": "Или започнете с база данни",
     "queryTabWithConn": "Заявка {{num}} · {{conn}}",
     "statusRunning": "Изпълнява се… {{seconds}} s",
     "statusStreaming_one": "Зареждане… {{count}} ред · {{seconds}} s",
@@ -45,6 +47,8 @@
     "columnCount_other": "{{count}} колони"
   },
   "editor": {
+    "moveToDatabase": "Смяна на базата данни",
+    "databaseBusy": "Първо приключете транзакцията или промените",
     "sql": {
       "columnsCount_one": "{{count}} колона",
       "columnsCount_other": "{{count}} колони",
@@ -75,9 +79,21 @@
     "contextFormat": "Форматирай SQL",
     "beginTxn": "Нова транзакция",
     "beginTxnHint": "Заявките в този раздел се изпълняват в нея, докато не я потвърдите или отмените",
-    "contextGoToDefinition": "Към дефиницията"
+    "contextGoToDefinition": "Към дефиницията",
+    "changedOnDisk": "Файлът на тази заявка е променен на диска.",
+    "goneFromDisk": "Файлът на тази заявка е изтрит или преместен. При запазване ще бъде записан отново.",
+    "reloadFromDisk": "Презареди",
+    "keepMine": "Запази моите промени",
+    "saveOptions": "Опции за запазване",
+    "saveAs": "Запази като…"
   },
   "connection": {
+    "showAllDatabases": "Показване на всички бази данни",
+    "showAllDatabasesHint": "Показва базите данни на сървъра в страничната лента.",
+    "defaultDatabase": "База данни по подразбиране",
+    "pasteUrl": "Попълване на полетата от URL адрес на връзка в клипборда",
+    "copyUrl": "Копиране като URL адрес, без паролата",
+    "clipboardNotUrl": "В клипборда няма URL адрес на връзка, който BarSQL може да прочете",
     "turso": "Turso / libSQL",
     "clickhouse": "ClickHouse",
     "sqlserver": "SQL Server",
@@ -120,10 +136,22 @@
     "driverNotInBuild": "{{driver}} не е наличен в тази версия."
   },
   "results": {
+    "planFullScan": "Пълно сканиране",
+    "planFullScanHint": "Чете всеки ред от таблицата. Индекс по филтрираните колони може да пропусне повечето от тях",
     "messages": "Съобщения",
     "messagesCount": "{{count}} съобщение",
     "messagesCount_other": "{{count}} съобщения",
     "copyMessages": "Копиране на всички съобщения",
+    "messagesMatched_one": "{{matched}} от {{count}} съобщение",
+    "messagesMatched_other": "{{matched}} от {{count}} съобщения",
+    "messagesWarnings_one": "{{count}} предупреждение",
+    "messagesWarnings_other": "{{count}} предупреждения",
+    "filterMessages": "Филтрирай съобщенията",
+    "filterAll": "Всички",
+    "filterWarnings": "Внимание",
+    "filterNotices": "Известия",
+    "filterInfo": "Инфо",
+    "noMessagesMatch": "Няма съобщения, отговарящи на филтъра",
     "outcomeRows": "{{count}} ред",
     "outcomeRows_other": "{{count}} реда",
     "outcomeAffected": "{{count}} засегнат ред",
@@ -145,8 +173,9 @@
     "copyMessage": "Копирай съобщението",
     "metaRows_one": "{{count}} ред · {{ms}} ms",
     "metaRows_other": "{{count}} реда · {{ms}} ms",
-    "metaRowsShort_one": "{{ms}} ms · {{count}} ред",
-    "metaRowsShort_other": "{{ms}} ms · {{count}} реда",
+    "metaAffected_one": "{{count}} засегнат ред · {{ms}} ms",
+    "metaAffected_other": "{{count}} засегнати реда · {{ms}} ms",
+    "metaDone": "Готово · {{ms}} ms",
     "copyAs": "Копирай като {{format}}",
     "planShowQuiet_one": "Покажи още 1 (0 или false)",
     "planShowQuiet_other": "Покажи още {{count}} (0 или false)",
@@ -158,6 +187,17 @@
     "discardConfirm": "Отхвърли и изпълни"
   },
   "sidebar": {
+    "schemaFailed": "Схемата не можа да се зареди",
+    "connectFailed": "Неуспешно свързване с {{name}}",
+    "newDatabase": "Нова база данни…",
+    "databaseInUse": "„{{tab}}“ има незавършена работа в тази база данни.",
+    "databaseOptions": "Опции за базите данни",
+    "databases": "Бази данни",
+    "databaseDefault": "по подразбиране",
+    "showSystemDatabases": "Системни бази данни",
+    "filterDatabases": "Филтриране на бази данни",
+    "databaseNoAccess": "без достъп",
+    "connectToListDatabases": "Свържете се, за да ги видите",
     "newTable": "Нова таблица…",
     "editStructure": "Редактиране на структурата…",
     "viewStructure": "Преглед на структурата",
@@ -181,7 +221,14 @@
       "identity": "генерира се автоматично",
       "computed": "изчислява се",
       "values": "стойности: {{values}}"
-    }
+    },
+    "personal": "Лични",
+    "sharedFolders": "Споделени папки за тази връзка",
+    "addSharedFolder": "Добави споделена папка…",
+    "pickSharedFolder": "Избери папка със SQL файлове",
+    "openFolder": "Отвори папката",
+    "removeFromConnection": "Премахни от тази връзка",
+    "moveQueryTo": "Премести в"
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",
@@ -208,6 +255,12 @@
     "arrayError": "Това вече не може да се прочете като масив."
   },
   "jsonViewer": {
+    "referencedBy": "Сочат към него",
+    "fields": "Полета",
+    "json": "JSON",
+    "copyValue": "Щракнете, за да копирате",
+    "noFieldMatch": "Няма колона или стойност, отговаряща на филтъра",
+    "allNull": "Всяка колона е NULL",
     "filterPlaceholder": "Филтрирай ключове и стойности",
     "noMatch": "// Няма ключ или стойност, отговарящи на филтъра",
     "row": "Ред {{number}}",
@@ -242,6 +295,7 @@
     "showAllColumns": "Покажи всички колони"
   },
   "tableView": {
+    "clearFilter": "Изчисти филтъра",
     "structure": "Структура",
     "markRows": "Маркирай {{count}} ред за изтриване",
     "markRows_other": "Маркирай {{count}} реда за изтриване",
@@ -263,7 +317,8 @@
   "shortcuts": {
     "items": {
       "runSelection": "Изпълни избраното или заявката",
-      "commandPalette": "Палитра с команди"
+      "commandPalette": "Палитра с команди",
+      "saveQueryAs": "Запази заявката като"
     }
   },
   "tabs": {
@@ -323,6 +378,8 @@
     "zoom": "Мащабирай",
     "bringAllToFront": "Изнеси всички отпред",
     "stripedRows": "Редове на ивици",
+    "typeColors": "Оцветяване на стойностите по тип",
+    "enterAcceptsSuggestions": "Приемане на предложенията с Enter",
     "commandPalette": "Палитра с команди…"
   },
   "errors": {
@@ -339,7 +396,10 @@
     "historyNotSaved": "Историята на заявките не можа да бъде запазена: {{error}}. Новите заявки няма да се появят в „Скорошни“, докато запазването не проработи.",
     "code": "Код {{code}}",
     "useName": "Използвай {{name}}",
-    "didYouMean": "Имахте предвид {{name}}?"
+    "didYouMean": "Имахте предвид {{name}}?",
+    "bug": "В BarSQL възникна вътрешна грешка. Подробностите са в crash.log в папката с данни.",
+    "moveQueryFailed": "Заявката не можа да бъде преместена",
+    "addFolderFailed": "Папката не можа да бъде добавена"
   },
   "goToLine": { "title": "Отиди на ред", "label": "Ред или ред:колона", "go": "Отиди" },
   "status": {
@@ -356,12 +416,60 @@
     "readOnly": "Само за четене",
     "protected": "Пита преди промени",
     "extensions": "{{count}} разширение",
-    "extensions_other": "{{count}} разширения"
+    "extensions_other": "{{count}} разширения",
+    "showSidebar": "Покажи страничната лента",
+    "hideSidebar": "Скрий страничната лента",
+    "showJsonViewer": "Покажи JSON прегледа",
+    "hideJsonViewer": "Скрий JSON прегледа",
+    "aiRead": "AI достъп",
+    "aiWrite": "AI може да пише",
+    "aiReadHint": "AI приложения могат да четат тази база през MCP",
+    "aiWriteHint": "AI приложения могат да четат и променят тази база през MCP",
+    "update": {
+      "available": "Актуализирай до {{version}}",
+      "downloading": "Актуализиране {{percent}}%",
+      "busy": "Актуализиране…",
+      "ready": "Рестартирай за актуализация",
+      "failed": "Актуализацията е неуспешна"
+    },
+    "details": {
+      "latency": "Време за отговор при свързване: {{ms}} ms",
+      "database": "База данни {{database}} · Схема {{schema}}",
+      "databaseOnly": "База данни {{database}}",
+      "ssh": "През SSH {{address}}",
+      "tls": "TLS: {{mode}}"
+    }
   },
   "theme": {
     "dark": "Тъмна",
     "light": "Светла",
-    "system": "Като системата"
+    "system": "Като системата",
+    "laterDark": "{{name}} ще се покаже, когато системата ви премине в тъмен режим",
+    "laterLight": "{{name}} ще се покаже, когато системата ви премине в светъл режим",
+    "darkThemes": "Тъмна тема",
+    "lightThemes": "Светла тема",
+    "select": "Избор на тема…",
+    "search": "Търсене на теми…",
+    "customize": "Персонализиране на текущата тема…",
+    "openFolder": "Отваряне на папката с теми",
+    "customName": "{{name}} (персонализирана)",
+    "customNameN": "{{name}} (персонализирана {{n}})",
+    "customizeFailed": "Копието на темата не можа да бъде запазено: {{error}}",
+    "openFile": "Отваряне на файла",
+    "problems": {
+      "unreadable": "не може да бъде прочетен: {{error}}",
+      "notJson": "ред {{line}}, колона {{column}}: {{error}}",
+      "tooBig": "е над 1 MB и беше пропуснат",
+      "noThemes": "не съдържа теми",
+      "missingName": "една от темите няма име",
+      "missingMode": "{{theme}} се нуждае от \"mode\": \"dark\" или \"light\"",
+      "builtInName": "{{theme}} е името на вградена тема",
+      "duplicateName": "{{theme}} вече се използва от друга тема",
+      "badValue": "{{theme}}: {{key}} е невалиден",
+      "unknownKey": "{{theme}}: {{key}} не е ключ на тема",
+      "more": "и още {{count}} проблем",
+      "more_other": "и още {{count}} проблема"
+    }
   },
   "commandPalette": {
     "placeholder": "Въведете команда…",
@@ -373,6 +481,8 @@
     "description": "Всяка стойност влиза в заявката като SQL, затова поставете текста в кавички: 'Ann'. Празна стойност се изпълнява като NULL."
   },
   "import": {
+    "runRows": "Импортиране на {{rows}} ред",
+    "runRows_other": "Импортиране на {{rows}} реда",
     "notUtf8": "Този файл не е UTF-8 текст, затова знаците, които не могат да се прочетат, ще се импортират като �. Запазете го като UTF-8 и го изберете отново.",
     "fileRows_one": "{{rows}} ред",
     "fileRows_other": "{{rows}} реда",
@@ -414,8 +524,6 @@
     "rowsBy": "Редове по {{label}}",
     "valuesBy": "{{values}} по {{label}}",
     "nothingToCombine": "Всеки етикет има само един ред, така че няма какво да се обединява",
-    "rowCount_one": "{{count}} ред",
-    "rowCount_other": "{{count}} реда",
     "cappedTop": "най-големите {{shown}} от {{total}} етикета",
     "cappedFirst": "първите {{shown}} от {{total}} етикета",
     "cappedRows": "първите {{count}} реда",
@@ -453,6 +561,11 @@
     }
   },
   "erDiagram": {
+    "exportSvg": "Запазване като SVG",
+    "tables": "{{count}} таблица",
+    "tables_other": "{{count}} таблици",
+    "foreignKeys": "{{count}} външен ключ",
+    "foreignKeys_other": "{{count}} външни ключа",
     "menu": "ER диаграма",
     "title": "ER диаграма · {{schema}}",
     "loading": "Зареждане на таблиците…",
@@ -462,14 +575,20 @@
     "search": "Намери таблица",
     "matches": "{{index}} от {{count}}",
     "noMatches": "Няма такава таблица",
-    "keysOnly": "Само ключове",
     "keysOnlyTooltip": "Покажи само ключовите колони",
     "zoomIn": "Увеличи",
     "zoomOut": "Намали",
     "zoomReset": "Обратно на 100%",
-    "fit": "Побери",
     "fitTooltip": "Покажи цялата диаграма",
     "open": "Отвори таблицата"
+  },
+  "schemaChange": {
+    "createDatabase": "Нова база данни",
+    "renameDatabase": "Преименуване на база данни",
+    "dropDatabase": "Изтриване на база данни",
+    "dropDatabaseDescription": "Изтриване на „{{name}}“ и всичките ѝ данни? Това не може да бъде отменено.",
+    "name": "Име",
+    "created": "„{{name}}“ е създадено"
   },
   "schemaDiff": {
     "menu": "Сравни схемата…",
@@ -594,5 +713,19 @@
       "autoIncrement": "Автоинкремент",
       "seeded": "Идентичност ({{seed}}, {{increment}})"
     }
+  },
+  "quickSearch": {
+    "groupTabs": "Отворени раздели",
+    "groupTables": "Таблици",
+    "groupSaved": "Запазени заявки",
+    "groupConnections": "Връзки",
+    "navigate": "Придвижване",
+    "open": "Отваряне",
+    "close": "Затваряне"
+  },
+  "dialog": {
+    "saveTo": "Запази в",
+    "saveToFile": "Създава {{file}}",
+    "deleteSharedDescription": "Изтрий {{file}} от диска? Свързаните табове остават отворени, но вече не се синхронизират."
   }
 }

@@ -17,14 +17,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::file_dialogs::{path_text, pick_import_file};
-use crate::form::{self, SelectMenu};
+use crate::form::{self, LargeButton as _, SelectMenu};
 use crate::i18n::{count, t, t_count, t_with};
 use crate::modal::{self, Modal};
 use crate::query_tab::new_tab_id;
 use crate::schema::Columns;
 use crate::scrollbars::HoverScrollbar as _;
 use crate::spinner::Spinner;
-use crate::tokens::{DIMMED, ICON_XS, RADIUS, TEXT_2XS, TEXT_BASE, TEXT_SM, TEXT_XS};
+use crate::tokens::{DIMMED, ICON_XS, RADIUS, TEXT_BASE, TEXT_SM, TEXT_XS};
 use crate::{schema, state};
 
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(200);
@@ -149,7 +149,6 @@ pub struct ImportDialog {
     error: Option<SharedString>,
     preview_task: Option<Task<()>>,
     on_imported: Rc<dyn Fn(&mut App)>,
-    scroll: ScrollHandle,
     errors_scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -208,7 +207,6 @@ impl ImportDialog {
             error: None,
             preview_task: None,
             on_imported,
-            scroll: ScrollHandle::new(),
             errors_scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         };
@@ -539,6 +537,7 @@ impl ImportDialog {
     fn apply(&mut self, event: ImportEvent, cx: &mut Context<Self>) {
         match event {
             ImportEvent::Progress(progress) => self.progress = Some(progress),
+            ImportEvent::Done(done) if done.bug => self.error = Some(t(cx, "errors.bug")),
             ImportEvent::Done(done) if !done.error.is_empty() => self.error = Some(done.error.into()),
             ImportEvent::Done(done) => {
                 if let Some(result) = &done.result
@@ -599,7 +598,7 @@ impl ImportDialog {
             ),
             Kind::Csv => (t_with(cx, "import.progressRows", &[("rows", &n(p.processed))]), p.bytes_read, p.total_bytes),
         };
-        form::progress(label, if max > 0 { value as f32 / max as f32 } else { 0. }, cx)
+        form::progress("import-progress", label, if max > 0 { value as f32 / max as f32 } else { 0. }, cx)
     }
 
     fn checkbox(
@@ -743,7 +742,8 @@ impl ImportDialog {
         let running = self.running.is_some();
         let mono = theme.mono_font_family.clone();
         let cell = || div().flex_1().min_w_0().px(rems(0.615)).py(rems(0.308));
-        let heading = |key: &str, cx: &App| cell().child(form::caption(t(cx, key), cx));
+        let heading =
+            |key: &str, cx: &App| cell().text_size(TEXT_XS).text_color(cx.theme().muted_foreground).child(t(cx, key));
         let header = h_flex()
             .bg(theme.secondary)
             .child(heading("import.sourceColumn", cx))
@@ -795,7 +795,7 @@ impl ImportDialog {
                         cell()
                             .truncate()
                             .font_family(mono.clone())
-                            .text_size(TEXT_2XS)
+                            .text_size(TEXT_XS)
                             .text_color(theme.muted_foreground)
                             .when(skipped, |el| el.opacity(DIMMED))
                             .child(sample),
@@ -820,9 +820,8 @@ impl ImportDialog {
                     .bg(theme.secondary)
                     .border_b_1()
                     .border_color(theme.border)
-                    .text_size(TEXT_SM)
-                    .child(t(cx, "import.columnsHeading"))
-                    .child(div().text_size(TEXT_2XS).text_color(theme.muted_foreground).child(meta)),
+                    .child(form::caption(t(cx, "import.columnsHeading"), cx))
+                    .child(div().text_size(TEXT_XS).text_color(theme.muted_foreground).child(meta)),
             )
             .when(preview.not_utf8, |el| {
                 el.child(
@@ -844,6 +843,16 @@ impl ImportDialog {
 
     fn footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.running.is_some();
+        // A counted CSV says how many rows the click will load.
+        let rows = self.preview.as_ref().filter(|preview| self.kind != Kind::Sql && preview.total_rows > 0);
+        let run_label = match (running, rows) {
+            (true, _) => t(cx, "import.running"),
+            (false, Some(preview)) => {
+                let rows = count(cx, preview.total_rows as usize);
+                t_count(cx, "import.runRows", preview.total_rows as i64, &[("rows", &rows)])
+            }
+            (false, None) => t(cx, "import.run"),
+        };
         modal::footer(cx)
             .child(
                 Button::new("import-dismiss")
@@ -857,7 +866,7 @@ impl ImportDialog {
                     .large()
                     .debug_selector(|| "import-run".into())
                     .primary()
-                    .label(t(cx, if running { "import.running" } else { "import.run" }))
+                    .label(run_label)
                     .disabled(!self.can_run(cx))
                     .on_click(cx.listener(|this, _, window, cx| this.run(window, cx))),
             )
@@ -896,7 +905,7 @@ impl ImportDialog {
             )
             .when(result.cancelled, |el| {
                 el.child(
-                    div().text_size(TEXT_2XS).text_color(theme.muted_foreground).child(t(cx, "import.cancelledNote")),
+                    div().text_size(TEXT_XS).text_color(theme.muted_foreground).child(t(cx, "import.cancelledNote")),
                 )
             })
             .when(!result.errors.is_empty(), |el| {
@@ -907,7 +916,7 @@ impl ImportDialog {
                     .track_scroll(&self.errors_scroll)
                     .pl(rems(1.231))
                     .font_family(theme.mono_font_family.clone())
-                    .text_size(TEXT_2XS)
+                    .text_size(TEXT_XS)
                     .text_color(theme.muted_foreground)
                     .children(result.errors.iter().map(|error| div().child(format!("• {error}"))));
                 el.child(div().relative().child(errors).hover_scrollbar(&self.errors_scroll, ScrollbarAxis::Vertical))
@@ -963,7 +972,7 @@ impl Render for ImportDialog {
         let path_field = div()
             .flex_1()
             .min_w_0()
-            .h(rems(2.308))
+            .h(rems(form::FIELD_REM))
             .flex()
             .items_center()
             .px(rems(0.769))
@@ -975,10 +984,9 @@ impl Render for ImportDialog {
             .text_color(if self.path.is_empty() { theme.muted_foreground } else { theme.foreground })
             .child(div().min_w_0().truncate().child(path));
         let file_row = h_flex().gap(rems(0.615)).child(path_field).child(
-            Button::new("import-browse")
+            form::field_button("import-browse")
                 .debug_selector(|| "import-browse".into())
-                .icon(Icon::new(Lucide::FolderOpen))
-                .label(t(cx, "common.browse"))
+                .large_with_icon(Icon::new(Lucide::FolderOpen), t(cx, "common.browse"))
                 .disabled(running)
                 .on_click(cx.listener(|this, _, window, cx| this.pick(window, cx))),
         );
@@ -1004,7 +1012,7 @@ impl Render for ImportDialog {
             .when(running, |el| el.child(self.progress_view(cx)))
             .when_some(self.error.clone(), |el, error| el.child(form::error(error, cx)))
             .when_some(self.result.clone(), |el, result| el.child(self.result_view(&result, cx)));
-        modal::scroll_content().child(modal::scroll_body(&self.scroll, body)).child(self.footer(cx))
+        modal::scroll_content().child(modal::scroll_body(body)).child(self.footer(cx))
     }
 }
 
@@ -1082,12 +1090,25 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
+    use barsql_app::{ImportDone, ImportEvent};
     use barsql_core::Value;
     use gpui_kit::component::Root;
     use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 
     use super::{ImportDialog, Kind, Target, fits, table_name_for};
+    use crate::i18n::I18n;
     use crate::test_support::{Env, settle};
+
+    #[gpui_kit::test]
+    fn an_import_that_hit_a_bug_says_so_in_the_ui_language(cx: &mut TestAppContext) {
+        let env = Env::new(cx);
+        cx.update(|cx| cx.set_global(I18n::new("de")));
+        let (view, cx) = open(&env, cx, Rc::new(Cell::new(0)));
+        let done = ImportDone { error: "BarSQL hit a bug.".into(), bug: true, ..Default::default() };
+        view.update(cx, |dialog, cx| dialog.apply(ImportEvent::Done(done), cx));
+        let said = "In BarSQL ist ein interner Fehler aufgetreten. Details stehen in crash.log im Datenordner.";
+        assert_eq!(view.read_with(cx, |dialog, _| dialog.error.clone()).as_deref(), Some(said));
+    }
 
     fn open<'a>(
         env: &Env,

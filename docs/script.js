@@ -1,149 +1,227 @@
 // A saved theme wins. Otherwise follow the system setting until the visitor picks one.
-(function () {
-  var root = document.documentElement;
-  var KEY = "barsql-theme";
+function setUpTheme() {
+  const root = document.documentElement;
+  // Each page's inline head script reads it before the first paint.
+  const KEY = "barsql-theme";
 
-  function chosen() {
+  const chosen = () => {
     try {
-      var theme = localStorage.getItem(KEY);
+      const theme = localStorage.getItem(KEY);
       return theme === "light" || theme === "dark" ? theme : null;
-    } catch (e) {
+    } catch {
       return null;
     }
-  }
+  };
 
-  document.getElementById("theme-toggle").addEventListener("click", function () {
-    var next = root.dataset.theme === "dark" ? "light" : "dark";
+  document.getElementById("theme-toggle").addEventListener("click", () => {
+    const next = root.dataset.theme === "dark" ? "light" : "dark";
     root.dataset.theme = next;
     try {
       localStorage.setItem(KEY, next);
-    } catch (e) {}
+    } catch {}
   });
 
-  if (window.matchMedia) {
-    window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", function (event) {
-      if (!chosen()) root.dataset.theme = event.matches ? "light" : "dark";
-    });
-  }
-})();
+  matchMedia("(prefers-color-scheme: light)").addEventListener("change", (event) => {
+    if (!chosen()) root.dataset.theme = event.matches ? "light" : "dark";
+  });
+}
 
-// Label the download button, highlight the download card and pick the modifier key for the visitor's OS.
-// Phones and tablets keep the generic button.
-(function () {
-  var ua = navigator.userAgent;
-  var platform = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "";
-  var mobile = /Android|iPhone|iPad|iPod/i.test(ua) || (/Mac/i.test(platform) && navigator.maxTouchPoints > 1);
-  var os = null;
-  if (!mobile) {
-    if (/Mac/i.test(platform) || /Macintosh/.test(ua)) os = "macos";
-    else if (/Win/i.test(platform) || /Windows/.test(ua)) os = "windows";
-    else if (/Linux|X11/i.test(platform + " " + ua)) os = "linux";
-  }
-  if (!os) return;
+function detectOS() {
+  const ua = navigator.userAgent;
+  const platform = navigator.userAgentData?.platform || navigator.platform || "";
+  const mobile = /Android|iPhone|iPad|iPod/i.test(ua) || (/Mac/i.test(platform) && navigator.maxTouchPoints > 1);
+  if (mobile) return null;
+  if (/Mac/i.test(platform) || /Macintosh/.test(ua)) return "macos";
+  if (/Win/i.test(platform) || /Windows/.test(ua)) return "windows";
+  if (/Linux|X11/i.test(`${platform} ${ua}`)) return "linux";
+  return null;
+}
 
-  var names = { windows: "Windows", macos: "macOS", linux: "Linux" };
-  document.getElementById("hero-download-label").textContent = "Download for " + names[os];
-  var card = document.getElementById("dl-" + os);
-  if (card) card.classList.add("dl-detected");
+// Chromium's user agent says x86_64 on every Linux, so its client hints come first.
+async function onArm() {
+  try {
+    const hints = await navigator.userAgentData?.getHighEntropyValues(["architecture"]);
+    if (hints) return hints.architecture === "arm";
+  } catch {}
+  return /aarch64|arm64/i.test(navigator.userAgent);
+}
+
+// Point the hero button at the visitor's own build, highlight its card and pick the modifier key.
+// Phones and tablets keep the generic button, which leads to every download, and pages without downloads skip this.
+async function pointDownloadAtVisitor() {
+  const os = detectOS();
+  const hero = document.getElementById("hero-download");
+  const card = os && document.getElementById(`dl-${os}`);
+  if (!hero || !card) return;
+
+  const names = { windows: "Windows", macos: "macOS", linux: "Linux" };
+  const main = card.querySelector(".dl-main");
+  const meta = document.getElementById("hero-download-meta");
+  const icon = hero.querySelector("svg");
+  hero.href = main.href;
+  icon.setAttribute("class", "logo");
+  icon.querySelector("use").setAttribute("href", `logos.svg#l-${os === "macos" ? "apple" : os}`);
+  document.getElementById("hero-download-label").textContent = `Download for ${names[os]}`;
+  meta.textContent = main.dataset.meta;
+  card.classList.add("dl-detected");
+  document.querySelector(`.cli-row[data-os="${os}"]`)?.classList.add("cli-detected");
 
   if (os === "macos") {
-    document.querySelectorAll("kbd[data-mod]").forEach(function (key) {
+    for (const key of document.querySelectorAll("kbd[data-mod]")) {
       key.textContent = "⌘";
       key.title = "Command";
-    });
+    }
   }
-})();
 
-// Lightbox with the full-size WebP screenshots. Arrow keys, swipes and the buttons move between them.
-(function () {
-  var box = document.getElementById("lightbox");
-  var img = box.querySelector("img");
-  var caption = box.querySelector(".lightbox-caption");
-  var count = box.querySelector(".lightbox-count");
-  var buttons = {
-    close: box.querySelector(".lightbox-close"),
-    prev: box.querySelector(".lightbox-prev"),
-    next: box.querySelector(".lightbox-next"),
-  };
-  var focusable = [buttons.close, buttons.prev, buttons.next];
-  var items = Array.prototype.map.call(document.querySelectorAll(".gallery .shot"), function (shot) {
-    return { id: shot.dataset.shot, caption: shot.dataset.caption, alt: shot.querySelector("img").alt };
+  const arm = os === "linux" && document.querySelector(".dl-arm");
+  if (arm && (await onArm())) {
+    hero.href = arm.href;
+    meta.textContent = arm.dataset.meta;
+  }
+}
+
+// The hero's screenshot swaps in the demo video on click, so none of it loads before.
+function setUpDemo() {
+  const button = document.getElementById("demo");
+  if (!button) return;
+  button.addEventListener("click", () => {
+    const video = document.createElement("video");
+    video.className = "demo-video";
+    video.src = button.dataset.video;
+    video.poster = button.querySelector("img").currentSrc;
+    video.width = 1920;
+    video.height = 1080;
+    video.controls = true;
+    video.autoplay = true;
+    video.playsInline = true;
+    video.setAttribute("aria-label", "BarSQL demo video");
+    button.replaceWith(video);
+    video.focus();
   });
-  var index = 0;
-  var opener = null;
-  var touchX = null;
+}
 
-  function source(item) {
-    return "screenshots/" + item.id + ".webp";
-  }
+// Lightbox with every screenshot on the page, full size and in order. Arrow keys, swipes and the buttons move between them.
+// The hero's screenshot too, though its click plays the demo.
+function setUpLightbox() {
+  const box = document.getElementById("lightbox");
+  if (!box) return;
+  const img = box.querySelector("img");
+  const caption = box.querySelector(".lightbox-caption");
+  const count = box.querySelector(".lightbox-count");
+  const closeButton = box.querySelector(".lightbox-close");
+  const prevButton = box.querySelector(".lightbox-prev");
+  const nextButton = box.querySelector(".lightbox-next");
+  const focusable = [closeButton, prevButton, nextButton];
+  const shots = [...document.querySelectorAll("[data-shot]")];
 
-  function show(at) {
+  const seen = new Set();
+  const items = shots
+    .filter((shot) => !seen.has(shot.dataset.shot) && seen.add(shot.dataset.shot))
+    .map((shot) => ({ id: shot.dataset.shot, caption: shot.dataset.caption, alt: shot.querySelector("img").alt }))
+    .sort((a, b) => a.id - b.id);
+
+  let index = 0;
+  let opener = null;
+  let touchX = null;
+
+  const source = (item) => `screenshots/${item.id}.webp`;
+
+  const show = (at) => {
     index = (at + items.length) % items.length;
-    var item = items[index];
+    const item = items[index];
     img.src = source(item);
     img.alt = item.alt;
     caption.textContent = item.caption;
-    count.textContent = index + 1 + " / " + items.length;
+    count.textContent = `${index + 1} / ${items.length}`;
     new Image().src = source(items[(index + 1) % items.length]);
-  }
+  };
 
-  function open(id, trigger) {
-    var at = 0;
-    for (var i = 0; i < items.length; i++) {
-      if (items[i].id === id) at = i;
-    }
+  const open = (id, trigger) => {
     opener = trigger;
-    show(at);
+    show(Math.max(0, items.findIndex((item) => item.id === id)));
     box.hidden = false;
     document.body.style.overflow = "hidden";
-    buttons.close.focus();
-  }
+    closeButton.focus();
+  };
 
-  function close() {
+  const close = () => {
     box.hidden = true;
     document.body.style.overflow = "";
-    if (opener) opener.focus();
+    opener?.focus();
+  };
+
+  for (const shot of document.querySelectorAll(".shot[data-shot]")) {
+    shot.addEventListener("click", () => open(shot.dataset.shot, shot));
   }
 
-  document.querySelectorAll(".shot").forEach(function (shot) {
-    shot.addEventListener("click", function () {
-      open(shot.dataset.shot, shot);
-    });
-  });
-
-  buttons.close.addEventListener("click", close);
-  buttons.prev.addEventListener("click", function (event) {
+  closeButton.addEventListener("click", close);
+  prevButton.addEventListener("click", (event) => {
     event.stopPropagation();
     show(index - 1);
   });
-  buttons.next.addEventListener("click", function (event) {
+  nextButton.addEventListener("click", (event) => {
     event.stopPropagation();
     show(index + 1);
   });
-  img.addEventListener("click", function (event) {
-    event.stopPropagation();
-  });
+  img.addEventListener("click", (event) => event.stopPropagation());
   box.addEventListener("click", close);
 
-  document.addEventListener("keydown", function (event) {
+  document.addEventListener("keydown", (event) => {
     if (box.hidden) return;
     if (event.key === "Escape") close();
     else if (event.key === "ArrowRight") show(index + 1);
     else if (event.key === "ArrowLeft") show(index - 1);
     else if (event.key === "Tab") {
-      var at = focusable.indexOf(document.activeElement);
+      const at = focusable.indexOf(document.activeElement);
       focusable[(at + (event.shiftKey ? -1 : 1) + focusable.length) % focusable.length].focus();
       event.preventDefault();
     }
   });
 
-  box.addEventListener("touchstart", function (event) {
+  box.addEventListener("touchstart", (event) => {
     touchX = event.touches[0].clientX;
   }, { passive: true });
-  box.addEventListener("touchend", function (event) {
+  box.addEventListener("touchend", (event) => {
     if (touchX === null) return;
-    var dx = event.changedTouches[0].clientX - touchX;
+    const dx = event.changedTouches[0].clientX - touchX;
     touchX = null;
     if (Math.abs(dx) > 50) show(index + (dx < 0 ? 1 : -1));
   });
-})();
+}
+
+// Without clipboard access, as on a plain http page, the command is selected to copy by hand.
+function setUpCopyButtons() {
+  const copyIcon = "icons.svg#i-copy";
+  const copyLabel = "Copy the command";
+  for (const cmd of document.querySelectorAll(".cli-cmd")) {
+    cmd.insertAdjacentHTML(
+      "beforeend",
+      `<button class="nav-icon cli-copy" type="button" aria-label="${copyLabel}"><svg class="icon" aria-hidden="true"><use href="${copyIcon}"/></svg></button>`,
+    );
+    const button = cmd.lastElementChild;
+    const icon = button.querySelector("use");
+    const code = cmd.querySelector("code");
+    let timer;
+    button.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(code.textContent);
+      } catch {
+        getSelection().selectAllChildren(code);
+        return;
+      }
+      icon.setAttribute("href", "icons.svg#i-check");
+      button.setAttribute("aria-label", "Copied");
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        icon.setAttribute("href", copyIcon);
+        button.setAttribute("aria-label", copyLabel);
+      }, 1500);
+    });
+  }
+}
+
+setUpTheme();
+pointDownloadAtVisitor();
+setUpCopyButtons();
+setUpDemo();
+setUpLightbox();

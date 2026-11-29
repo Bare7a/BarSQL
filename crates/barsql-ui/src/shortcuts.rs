@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use gpui_kit::{Action, App, DummyKeyboardMapper, Global, KeyBinding, KeyBindingContextPredicate, Keystroke};
+use gpui_kit::{Action, App, Global, KeyBinding, KeyBindingContextPredicate, Keystroke};
 use serde::{Deserialize, Serialize};
 
 use crate::actions::*;
@@ -70,6 +70,7 @@ impl ShortcutDef {
             "explainQuery" => Box::new(ExplainQuery),
             "explainAnalyze" => Box::new(ExplainAnalyze),
             "saveQuery" => Box::new(SaveQuery),
+            "saveQueryAs" => Box::new(SaveQueryAs),
             "renameSavedQuery" => Box::new(RenameSavedQuery),
             "newTab" => Box::new(NewTab),
             "closeTab" => Box::new(CloseTab),
@@ -112,7 +113,7 @@ const VIEW: Category = Category::View;
 const GLOBAL: Scope = Scope::Global;
 const EDITOR: Scope = Scope::Editor;
 
-pub const SHORTCUTS: [ShortcutDef; 21] = [
+pub const SHORTCUTS: [ShortcutDef; 22] = [
     def("quickSearch", TABS, GLOBAL, "p", CTRL),
     def("commandPalette", VIEW, GLOBAL, "p", CTRL_SHIFT),
     def("runSelection", QUERY, EDITOR, "Enter", CTRL),
@@ -121,6 +122,7 @@ pub const SHORTCUTS: [ShortcutDef; 21] = [
     // Not Ctrl+Alt, since Windows reports AltGr as Ctrl+Alt and German AltGr+E types the euro sign.
     def("explainAnalyze", QUERY, EDITOR, "a", CTRL_SHIFT),
     def("saveQuery", QUERY, EDITOR, "s", CTRL),
+    def("saveQueryAs", QUERY, EDITOR, "s", CTRL_SHIFT),
     def("renameSavedQuery", QUERY, EDITOR, "F2", NONE),
     def("newTab", TABS, GLOBAL, "t", CTRL),
     def("closeTab", TABS, GLOBAL, "w", CTRL),
@@ -132,8 +134,8 @@ pub const SHORTCUTS: [ShortcutDef; 21] = [
     def("zoomIn", VIEW, GLOBAL, "=", CTRL),
     def("zoomOut", VIEW, GLOBAL, "-", CTRL),
     def("resetZoom", VIEW, GLOBAL, "0", CTRL),
-    def("increaseEditorFontSize", VIEW, EDITOR, ".", CTRL_SHIFT),
-    def("decreaseEditorFontSize", VIEW, EDITOR, ",", CTRL_SHIFT),
+    def("increaseEditorFontSize", VIEW, GLOBAL, ".", CTRL_SHIFT),
+    def("decreaseEditorFontSize", VIEW, GLOBAL, ",", CTRL_SHIFT),
     def("toggleFullscreen", VIEW, GLOBAL, "F11", NONE),
 ];
 
@@ -382,16 +384,14 @@ pub fn keystrokes(binding: &Binding) -> Vec<String> {
     out
 }
 
-fn key_bindings(def: &ShortcutDef, binding: &Binding) -> Vec<KeyBinding> {
+fn key_bindings(def: &ShortcutDef, binding: &Binding, cx: &App) -> Vec<KeyBinding> {
     let context = match def.scope {
         Scope::Global => None,
         Scope::Editor => KeyBindingContextPredicate::parse(EDITOR_CONTEXT).ok().map(Rc::new),
     };
     keystrokes(binding)
         .iter()
-        .filter_map(|keys| {
-            KeyBinding::load(keys, def.action(), context.clone(), false, None, &DummyKeyboardMapper).ok()
-        })
+        .filter_map(|keys| KeyBinding::load(keys, def.action(), context.clone(), false, None, cx).ok())
         .collect()
 }
 
@@ -410,7 +410,7 @@ pub fn apply(cx: &mut App) {
     let base = cx.try_global::<BaseKeymap>().map(|base| base.0.clone()).unwrap_or_default();
     let overrides = read_overrides(cx);
     let shortcuts: Vec<KeyBinding> =
-        SHORTCUTS.iter().flat_map(|def| key_bindings(def, &effective_in(def, &overrides))).collect();
+        SHORTCUTS.iter().flat_map(|def| key_bindings(def, &effective_in(def, &overrides), cx)).collect();
     cx.clear_key_bindings();
     cx.bind_keys(base);
     cx.bind_keys(shortcuts);

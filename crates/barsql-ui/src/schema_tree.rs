@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::time::Duration;
 
+use barsql_core::capabilities::DefaultSchema;
 use barsql_core::{ColumnInfo, ConnectionConfig, DriverType, ObjectKind, ObjectRef, SqlDialect, TableInfo};
 use barsql_sql::alter::ConstraintKind;
 use barsql_sql::dml::preview_select;
@@ -9,16 +10,18 @@ use barsql_sql::lang::quoting::build_qualified_table;
 use barsql_sql::system_views::{ViewScope, views};
 use barsql_sql::{TypeFamily, display_type, type_family};
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::i18n::{I18n, count, t, t_count, t_with};
+use crate::form::{LargeButton as _, ToolButton as _};
+use crate::i18n::{I18n, bytes, count, t, t_count, t_with};
 use crate::list_nav::{self, BarClearance, LIST_INSET};
 use crate::schema::{self, Schemas};
 use crate::schema_actions::{self, Applied, Change};
@@ -37,10 +40,12 @@ const BROWSE_INSET: Rems = rems(0.308);
 const SCHEMA_EXPANDED_KEY: &str = "barsql-schema-expanded";
 const TABLES_EXPANDED_KEY: &str = "barsql-schema-tables-expanded";
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
-const ROW_HEIGHT_REM: f32 = 2.;
+pub(crate) const ROW_HEIGHT_REM: f32 = 2.;
 const INDENT_REM: f32 = 1.231;
 // A row's own inset, before its chevron.
-const ROW_PADDING: Rems = rems(0.462);
+pub(crate) const ROW_PADDING: Rems = rems(0.462);
+// Between a row's chevron, icon and name.
+pub(crate) const ROW_GAP: Rems = rems(0.308);
 // Enum values a column's tooltip lists before cutting off.
 const TIP_VALUES: usize = 12;
 const CONTEXT: &str = "SchemaTree";
@@ -132,6 +137,8 @@ struct TreeRow {
 // Each level loads on first expand. The whole tree is flattened into one virtualised list.
 pub struct SchemaTree {
     connection: Option<ConnectionConfig>,
+    // A MySQL or ClickHouse database picked from the Databases list: only its row shows.
+    only_schema: Option<String>,
     search: Entity<InputState>,
     needle: String,
     // Keyed `connection:schema` and `connection:schema:table`, and persisted.
@@ -180,6 +187,7 @@ impl SchemaTree {
         ];
         Self {
             connection: None,
+            only_schema: None,
             search,
             needle: String::new(),
             expanded_schemas: setting_json(cx, SCHEMA_EXPANDED_KEY),
@@ -203,6 +211,11 @@ impl SchemaTree {
 
     pub fn set_connection(&mut self, connection: Option<ConnectionConfig>, cx: &mut Context<Self>) {
         let same = self.connection.as_ref().map(|c| &c.id) == connection.as_ref().map(|c| &c.id);
+        self.only_schema = connection
+            .as_ref()
+            .filter(|c| c.shows_all_databases())
+            .filter(|c| c.driver.capabilities().default_schema == DefaultSchema::Database)
+            .map(|c| c.default_browse_schema());
         self.connection = connection;
         if !same {
             self.error = None;
@@ -240,11 +253,20 @@ impl SchemaTree {
         }
     }
 
-    // Toolbar import, into the connection's first schema.
+    // A database picked in the Databases list loads without a tab opening, as one would after Connect.
+    pub fn load_now(&mut self, cx: &mut Context<Self>) {
+        if let Some(conn) = self.connection.clone() {
+            self.load(&conn, false, cx);
+            self.schema_changed(cx);
+        }
+    }
+
+    // Toolbar import, into the connection's first schema, or the one database shown.
     pub fn import_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let schema = self.connection.as_ref().and_then(|c| {
+        let first = self.connection.as_ref().and_then(|c| {
             schema::get(cx, &c.id).and_then(|d| d.schemas()).and_then(|s| s.first()).map(|s| s.name.clone())
         });
+        let schema = self.only_schema.clone().or(first);
         self.import(schema.unwrap_or_default(), None, window, cx);
     }
 
@@ -342,7 +364,8 @@ impl SchemaTree {
         let searching = !self.needle.is_empty();
         let mut tables_to_load = Vec::new();
         let mut columns_to_load = Vec::new();
-        for sch in schemas {
+        let mut sizes_to_load = Vec::new();
+        for sch in schemas.iter().filter(|s| self.only_schema.as_ref().is_none_or(|only| *only == s.name)) {
             let key = format!("{}:{}", conn.id, sch.name);
             let open = self.expanded_schemas.get(&key) == Some(&true);
             let Some(tables) = data.tables(&sch.name) else {
@@ -351,6 +374,9 @@ impl SchemaTree {
                 }
                 continue;
             };
+            if open && !data.sizes_requested(&sch.name) {
+                sizes_to_load.push(sch.name.clone());
+            }
             for table in tables {
                 let schema_name = if table.schema.is_empty() { &sch.name } else { &table.schema };
                 let loaded = data.columns(schema_name, &table.name).is_some();
@@ -367,6 +393,9 @@ impl SchemaTree {
         }
         for name in tables_to_load {
             schema::load_tables(&conn.id, &name, cx);
+        }
+        for name in sizes_to_load {
+            schema::load_sizes(&conn.id, &name, cx);
         }
         for (schema_name, table) in columns_to_load {
             self.load_columns(&conn.id, &schema_name, &table, cx);
@@ -478,7 +507,7 @@ impl SchemaTree {
         let Some(data) = schema::get(cx, &conn.id) else { return rows };
         let Some(schemas) = data.schemas() else { return rows };
         let needle = self.needle.as_str();
-        for sch in schemas {
+        for sch in schemas.iter().filter(|s| self.only_schema.as_ref().is_none_or(|only| *only == s.name)) {
             let key = format!("{}:{}", conn.id, sch.name);
             let all = data.tables(&sch.name).unwrap_or_default();
             let loading = data.tables_loading(&sch.name);
@@ -668,7 +697,7 @@ impl SchemaTree {
     fn open_change(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
         let Some(connection) = self.connection.clone() else { return };
         let this = cx.entity().downgrade();
-        schema_actions::open_change(connection, change, window, cx, move |applied, cx| {
+        schema_actions::open_change(connection, change, None, window, cx, move |applied, cx| {
             let _ = this.update(cx, |tree, cx| tree.changed(applied, cx));
         });
     }
@@ -700,7 +729,10 @@ impl SchemaTree {
                 }
                 (schema, table, renamed.map_or(TableChange::Dropped, TableChange::Renamed))
             }
-            Change::Truncate { schema, table } => (schema, table, TableChange::Altered),
+            Change::Truncate { schema, table } => {
+                schema::forget_sizes(id, schema, cx);
+                (schema, table, TableChange::Altered)
+            }
             Change::RenameColumn { schema, table, .. } | Change::DropColumn { schema, table, .. } => {
                 self.forget_groups(id, schema, table, true, cx);
                 if !cascaded {
@@ -726,6 +758,8 @@ impl SchemaTree {
                 }
                 (&object.schema, &object.table, TableChange::Altered)
             }
+            // The Databases list makes these, and the sidebar catches up.
+            Change::CreateDatabase | Change::RenameDatabase { .. } | Change::DropDatabase { .. } => return,
         };
         cx.emit(SchemaTreeEvent::TableChanged {
             connection_id: id.to_string(),
@@ -1012,9 +1046,15 @@ impl SchemaTree {
                 .when(!foreign, |menu| {
                     menu.separator()
                         .when(is_table, |menu| {
-                            menu.item(Self::change_item(&this, "sidebar.truncate", truncate.clone(), writable, cx))
+                            menu.item(
+                                Self::change_item(&this, "sidebar.truncate", truncate.clone(), writable, cx)
+                                    .icon(crate::context_menu::danger_icon(Lucide::Eraser, cx)),
+                            )
                         })
-                        .item(Self::change_item(&this, "sidebar.drop", drop.clone(), writable, cx))
+                        .item(
+                            Self::change_item(&this, "sidebar.drop", drop.clone(), writable, cx)
+                                .icon(crate::context_menu::danger_icon(Lucide::Trash, cx)),
+                        )
                 })
         }
     }
@@ -1074,11 +1114,15 @@ impl SchemaTree {
             let (schema, table, column) = (schema.clone(), table.clone(), column.clone());
             let rename = Change::RenameColumn { schema: schema.clone(), table: table.clone(), column: column.clone() };
             let drop = Change::DropColumn { schema, table, column };
-            menu.separator()
-                .item(Self::change_item(&this, "sidebar.rename", rename, writable, cx))
-                .when(droppable, |menu| {
-                    menu.separator().item(Self::change_item(&this, "sidebar.drop", drop, writable, cx))
-                })
+            menu.separator().item(Self::change_item(&this, "sidebar.rename", rename, writable, cx)).when(
+                droppable,
+                |menu| {
+                    menu.separator().item(
+                        Self::change_item(&this, "sidebar.drop", drop, writable, cx)
+                            .icon(crate::context_menu::danger_icon(Lucide::Trash, cx)),
+                    )
+                },
+            )
         }
     }
 
@@ -1120,7 +1164,10 @@ impl SchemaTree {
             })
             .item(Self::copy_item(object.name.clone(), cx))
             .when_some(drop.clone(), |menu, drop| {
-                menu.separator().item(Self::change_item(&this, "sidebar.drop", drop, writable, cx))
+                menu.separator().item(
+                    Self::change_item(&this, "sidebar.drop", drop, writable, cx)
+                        .icon(crate::context_menu::danger_icon(Lucide::Trash, cx)),
+                )
             })
         }
     }
@@ -1274,7 +1321,7 @@ impl SchemaTree {
             .h(rems(ROW_HEIGHT_REM))
             .w_full()
             .px(ROW_PADDING)
-            .gap(rems(0.308))
+            .gap(ROW_GAP)
             .rounded(RADIUS)
             .text_size(TEXT_BASE)
             .overflow_hidden()
@@ -1308,12 +1355,7 @@ impl SchemaTree {
         let badge = |text: SharedString, color: Hsla| form::badge(text, color);
         let count = |text: String| div().flex_none().text_size(TEXT_2XS).text_color(muted).child(text);
         // A search marks what it matched in names and types, so the rows it keeps read as they do unsearched.
-        let highlight = HighlightStyle {
-            color: Some(theme.primary),
-            background_color: Some(theme.primary.opacity(TINT)),
-            font_weight: Some(FontWeight::MEDIUM),
-            ..Default::default()
-        };
+        let highlight = search_mark(theme.primary);
         let marked = |text: SharedString, needle: &str| {
             let ranges = match_ranges(&text, needle);
             StyledText::new(text).with_highlights(ranges.into_iter().map(|range| (range, highlight)))
@@ -1333,6 +1375,11 @@ impl SchemaTree {
                 }
                 RowKind::Table { schema, table, expanded, .. } => {
                     let (relation_icon, relation_badge) = relation_look(&ObjectKind::for_relation(&table.kind));
+                    let size = self
+                        .connection
+                        .as_ref()
+                        .and_then(|c| schema::get(cx, &c.id)?.size(&schema, &table.name)?.bytes)
+                        .map(|size| bytes(cx, size));
                     let active = self.active_table.as_ref().is_some_and(|active| {
                         self.connection.as_ref().is_some_and(|c| c.id == active.connection_id)
                             && active.schema == schema
@@ -1352,6 +1399,9 @@ impl SchemaTree {
                         }))
                         .child(div().flex_1().min_w_0().truncate().child(marked(name.clone().into(), &self.needle)))
                         .children(relation_badge.map(|key| badge(t(cx, key), theme.primary)))
+                        .children(
+                            size.map(|size| mono(div()).flex_none().text_size(TEXT_2XS).text_color(muted).child(size)),
+                        )
                         .when(active, |el| {
                             el.child(
                                 div()
@@ -1445,7 +1495,16 @@ impl SchemaTree {
         let guide_left = |level: usize| rems(INDENT_REM * level as f32 + ROW_PADDING.0 + ICON_SM.0 / 2.);
         let guides = (0..depth)
             .map(|level| div().absolute().top_0().bottom_0().left(guide_left(level)).w(px(1.)).bg(theme.border));
-        div().relative().w_full().pl(rems(INDENT_REM * depth as f32)).children(guides).child(element).into_any_element()
+        // Under the row's id too, as the row's context menu hides it from test lookups.
+        div()
+            .id(row.id)
+            .relative()
+            .w_full()
+            .pl(rems(INDENT_REM * depth as f32))
+            .children(guides)
+            .child(element)
+            .test_support()
+            .into_any_element()
     }
 
     // Sits over the row's end on a gradient that fades out the truncated name.
@@ -1507,7 +1566,8 @@ impl SchemaTree {
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.stop_propagation();
                         cx.emit(SchemaTreeEvent::Browse { schema: browse_schema.clone(), table: browse_table.clone() });
-                    })),
+                    }))
+                    .test_support(),
             )
     }
 
@@ -1516,8 +1576,8 @@ impl SchemaTree {
         let loading = self.connection.as_ref().is_some_and(|c| schema::get(cx, &c.id).is_some_and(|d| d.loading()));
         let field = div()
             .debug_selector(|| "schema-search".into())
-            .child(form::filter_input(&self.search, window, cx).cleanable(true).disabled(!enabled));
-        form::filter_bar(field, cx)
+            .child(form::search_input(&self.search, window, cx).cleanable(true).disabled(!enabled));
+        form::filter_bar(field)
             .child(
                 form::filter_button("refresh-schema", Icon::new(Lucide::RefreshCw))
                     .debug_selector(|| "refresh-schema".into())
@@ -1533,74 +1593,100 @@ impl SchemaTree {
         let (open, writable) = (self.has_open(), self.writable());
         let driver = self.connection.as_ref().map(|c| c.driver.clone()).unwrap_or_default();
         let server_views = views(&driver, ViewScope::Server).next().is_some();
-        form::filter_button("schema-options", Icon::new(Lucide::SlidersHorizontal))
-            .debug_selector(|| "schema-options".into())
-            .tooltip(t(cx, "sidebar.schemaOptions"))
-            .disabled(!enabled)
-            .dropdown_menu(move |menu: PopupMenu, window, cx| {
-                let (collapse, import, views_for) = (this.clone(), this.clone(), this.clone());
-                let driver = driver.clone();
-                menu.item(
-                    PopupMenuItem::new(t(cx, "sidebar.collapseAll"))
-                        .icon(Icon::new(Lucide::ChevronsDownUp))
-                        .disabled(!open)
-                        .on_click(move |_, _, cx| {
-                            let _ = collapse.update(cx, |tree, cx| tree.collapse_all(cx));
-                        }),
-                )
-                .separator()
-                .item(
-                    PopupMenuItem::new(t(cx, "sidebar.importData"))
-                        .icon(Icon::new(Lucide::Upload))
-                        .disabled(!writable)
-                        .on_click(move |_, window, cx| {
-                            let _ = import.update(cx, |tree, cx| tree.import_default(window, cx));
-                        }),
-                )
-                .when(server_views, |menu| {
-                    let label = t(cx, "sidebar.serverViews");
-                    menu.submenu_with_icon(Some(Icon::new(Lucide::Activity)), label, window, cx, move |menu, _, cx| {
-                        Self::view_items(menu, &views_for, &driver, None, cx)
-                    })
+        let button = form::options_button("schema-options", t(cx, "sidebar.schemaOptions")).disabled(!enabled);
+        form::sidebar_menu(button, move |menu, window, cx| {
+            let (collapse, import, views_for) = (this.clone(), this.clone(), this.clone());
+            let driver = driver.clone();
+            menu.item(
+                PopupMenuItem::new(t(cx, "sidebar.collapseAll"))
+                    .icon(Icon::new(Lucide::ChevronsDownUp))
+                    .disabled(!open)
+                    .on_click(move |_, _, cx| {
+                        let _ = collapse.update(cx, |tree, cx| tree.collapse_all(cx));
+                    }),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new(t(cx, "sidebar.importData"))
+                    .icon(Icon::new(Lucide::Upload))
+                    .disabled(!writable)
+                    .on_click(move |_, window, cx| {
+                        let _ = import.update(cx, |tree, cx| tree.import_default(window, cx));
+                    }),
+            )
+            .when(server_views, |menu| {
+                let label = t(cx, "sidebar.serverViews");
+                menu.submenu_with_icon(Some(Icon::new(Lucide::Activity)), label, window, cx, move |menu, _, cx| {
+                    Self::view_items(menu, &views_for, &driver, None, cx)
                 })
             })
+        })
     }
 
-    fn error_banner(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    // A failed connect names the connection and offers Connect again, in place of the Not connected page. A schema
+    // that failed to load keeps what the tree has under the card.
+    fn error_card(&self, conn: &ConnectionConfig, connected: bool, cx: &mut Context<Self>) -> Option<Div> {
         let error = self.error.clone()?;
         let theme = cx.theme();
+        let title = match connected {
+            true => t(cx, "sidebar.schemaFailed"),
+            false => t_with(cx, "sidebar.connectFailed", &[("name", &conn.name)]),
+        };
         let copy_text = error.clone();
-        Some(
-            form::alert(theme.danger)
-                .flex()
-                .flex_col()
-                .mx_2()
-                .mb_1()
-                .gap_1()
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .text_size(TEXT_XS)
-                        .child(Icon::new(Lucide::CircleAlert).size(ICON_XS).text_color(theme.danger))
-                        .child(div().flex_1().font_semibold().child(t(cx, "errors.generic")))
-                        .child(
-                            Button::new("copy-schema-error")
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(Lucide::Copy))
-                                .tooltip(t(cx, "common.copy"))
-                                .on_click(move |_, _, cx| {
-                                    Self::copy(copy_text.clone(), t(cx, "toast.copiedClipboard"), cx)
-                                }),
-                        ),
-                )
-                .child(div().text_size(TEXT_XS).text_color(theme.muted_foreground).child(error)),
-        )
+        let card = form::alert(theme.danger)
+            .debug_selector(|| "schema-error".into())
+            .flex()
+            .flex_col()
+            .mx(LIST_INSET)
+            .mb(rems(0.308))
+            .gap(rems(0.308))
+            .child(
+                h_flex()
+                    .gap(rems(0.462))
+                    .text_size(TEXT_XS)
+                    .child(Icon::new(Lucide::CircleAlert).size(ICON_XS).text_color(theme.danger))
+                    .child(div().flex_1().min_w_0().font_semibold().child(title))
+                    .child(
+                        Button::new("copy-schema-error")
+                            .ghost()
+                            .tool_icon(Icon::new(Lucide::Copy), ICON_XS)
+                            .tooltip(t(cx, "common.copy"))
+                            .on_click(move |_, _, cx| {
+                                Self::copy(copy_text.clone(), t(cx, "toast.copiedClipboard"), cx)
+                            }),
+                    ),
+            )
+            .child(div().text_size(TEXT_XS).text_color(theme.muted_foreground).child(unbroken_paths(&error)));
+        Some(card.when(!connected, |el| {
+            el.child(
+                h_flex().mt(rems(0.308)).child(
+                    Button::new("connect")
+                        .large_with_icon(Icon::new(Lucide::Plug), t(cx, "sidebar.connectButton"))
+                        .disabled(self.connecting)
+                        .on_click(cx.listener(|this, _, _, cx| this.connect(cx))),
+                ),
+            )
+        }))
     }
 
     fn message(&self, icon: Option<Lucide>, text: SharedString, cx: &App) -> Div {
         form::empty_state(icon.map(Icon::new), text, cx)
     }
+}
+
+// A line may break between a drive's colon and the backslash after it, which splits a path at "C:". A word joiner
+// there keeps the path whole.
+fn unbroken_paths(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let (mut before, mut last) = (None, None);
+    for c in text.chars() {
+        if c == '\\' && last == Some(':') && before.is_some_and(|d: char| d.is_ascii_alphabetic()) {
+            out.push('\u{2060}');
+        }
+        out.push(c);
+        (before, last) = (last, Some(c));
+    }
+    out
 }
 
 fn note(parent: &str, depth: usize, text: SharedString, spinner: bool) -> TreeRow {
@@ -1646,6 +1732,11 @@ fn column_tip(column: &ColumnInfo, cx: &App) -> Div {
                 .into_iter()
                 .map(|line| div().text_size(TEXT_XS).text_color(theme.muted_foreground).child(line)),
         )
+}
+
+// Color and tint only, as the suggestion list marks matches. A heavier weight inside a name reads as another font.
+fn search_mark(color: Hsla) -> HighlightStyle {
+    HighlightStyle { color: Some(color), background_color: Some(color.opacity(TINT)), ..Default::default() }
 }
 
 // Each place a search's needle shows up in `text`, as byte ranges of `text`. The needle comes lowercased, and a
@@ -1734,28 +1825,23 @@ impl Render for SchemaTree {
         let data = schema::get(cx, &conn.id);
         let loading = data.is_some_and(|d| d.loading());
         let schemas_empty = data.and_then(|d| d.schemas()).is_some_and(<[_]>::is_empty);
+        let connected = self.connected(cx);
         let body = if loading {
-            h_flex()
-                .px_3()
-                .py_2()
-                .gap_2()
-                .text_size(TEXT_SM)
-                .text_color(cx.theme().muted_foreground)
-                .child(Spinner::new(ICON_SM))
-                .child(t(cx, "sidebar.loadingSchemasTables"))
-                .into_any_element()
-        } else if !self.connected(cx) {
-            self.message(Some(Lucide::Plug), t(cx, "sidebar.notConnected"), cx)
-                .child(
-                    Button::new("connect")
-                        .primary()
-                        .small()
-                        .icon(Icon::new(Lucide::Plug))
-                        .label(t(cx, "sidebar.connectButton"))
-                        .disabled(self.connecting)
-                        .on_click(cx.listener(|this, _, _, cx| this.connect(cx))),
-                )
-                .into_any_element()
+            form::loading_state(t(cx, "sidebar.loadingSchemasTables"), cx).into_any_element()
+        } else if !connected {
+            match self.error_card(&conn, false, cx) {
+                Some(card) => card.into_any_element(),
+                None => self
+                    .message(Some(Lucide::Plug), t(cx, "sidebar.notConnected"), cx)
+                    .child(
+                        Button::new("connect")
+                            .primary()
+                            .large_with_icon(Icon::new(Lucide::Plug), t(cx, "sidebar.connectButton"))
+                            .disabled(self.connecting)
+                            .on_click(cx.listener(|this, _, _, cx| this.connect(cx))),
+                    )
+                    .into_any_element(),
+            }
         } else if schemas_empty && self.error.is_none() {
             self.message(None, t(cx, "sidebar.noSchemasRefresh"), cx).into_any_element()
         } else if self.rows.is_empty() && !self.needle.is_empty() {
@@ -1781,14 +1867,14 @@ impl Render for SchemaTree {
                         .px(LIST_INSET)
                         .pb(LIST_INSET),
                 )
-                .child(self.clearance.watch(self.scroll.clone()))
+                .on_prepaint(self.clearance.watch(self.scroll.clone()))
                 .hover_scrollbar(&self.scroll, ScrollbarAxis::Vertical)
                 .into_any_element()
         };
         v_flex()
             .size_full()
             .child(self.filter_bar(window, cx))
-            .children(self.error_banner(cx))
+            .children(connected.then(|| self.error_card(&conn, true, cx)).flatten())
             .child(div().flex_1().min_h_0().child(body))
     }
 }
@@ -1800,6 +1886,11 @@ fn scenario_id(id: &str, connection: Option<&ConnectionConfig>) -> String {
 
 #[cfg(any(test, feature = "snapshot"))]
 impl SchemaTree {
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn loading(&self) -> bool {
+        self.rows.iter().any(|row| matches!(row.kind, RowKind::Note { spinner: true, .. }))
+    }
+
     // Each row as (scenario id, label, extra), where extra is the kind, badge or count.
     pub(crate) fn listed(&self) -> Vec<(String, String, String)> {
         self.rows
@@ -1862,6 +1953,13 @@ impl SchemaTree {
 
     pub(crate) fn import_into(&mut self, schema: &str, table: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.import(schema.to_string(), Some(table.to_string()), window, cx);
+    }
+
+    // The element id of the row with this scenario id, such as `t:public.users`.
+    pub(crate) fn row_id(&self, scenario: &str) -> Option<SharedString> {
+        let connection = self.connection.as_ref();
+        let row = self.rows.iter().find(|row| scenario_id(&row.id, connection) == scenario)?;
+        Some(row.id.clone())
     }
 }
 

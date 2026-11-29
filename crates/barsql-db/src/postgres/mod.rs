@@ -156,7 +156,7 @@ fn notice_message(notice: &DbError) -> ServerMessage {
 impl PgEngine {
     pub async fn connect(options: PgConnectOptions) -> Result<Arc<Self>, QueryError> {
         let tls = TlsMode::postgres(&options.ssl_mode).map_err(QueryError::message)?;
-        let tunnel = options.ssh.clone().map(TunnelSlot::new);
+        let tunnel = options.ssh.clone().map(TunnelSlot::shared);
         let engine = Arc::new(Self {
             options,
             tls,
@@ -192,7 +192,7 @@ impl PgEngine {
             Some(conn) => conn,
             None => self.open_conn().await?,
         };
-        Ok(PgLease { engine: self.clone(), conn: Some(conn), _permit: permit, reusable: true })
+        Ok(PgLease { engine: self.clone(), conn: Some(conn), _permit: permit, reusable: true, broken: false })
     }
 
     pub async fn session(self: &Arc<Self>) -> Result<PgSession, QueryError> {
@@ -222,12 +222,11 @@ impl PgEngine {
                     match tls {
                         None => spawn_connection(config.connect_raw(stream, NoTls).await),
                         Some(tls) => {
-                            let connector =
+                            let Ok(connector) =
                                 MakeTlsConnect::<russh::ChannelStream<russh::client::Msg>>::make_tls_connect(
                                     &mut MakeRustlsConnect::new(tls),
                                     &self.options.host,
-                                )
-                                .map_err(|err| QueryError::message(err.to_string()))?;
+                                );
                             spawn_connection(config.connect_raw(stream, connector).await)
                         }
                     }
@@ -268,11 +267,11 @@ impl PgEngine {
                 match tls {
                     None => token.cancel_query_raw(stream, NoTls).await,
                     Some(tls) => {
-                        let connector = MakeTlsConnect::<russh::ChannelStream<russh::client::Msg>>::make_tls_connect(
-                            &mut MakeRustlsConnect::new(tls),
-                            &self.options.host,
-                        )
-                        .map_err(|err| QueryError::message(err.to_string()))?;
+                        let Ok(connector) =
+                            MakeTlsConnect::<russh::ChannelStream<russh::client::Msg>>::make_tls_connect(
+                                &mut MakeRustlsConnect::new(tls),
+                                &self.options.host,
+                            );
                         token.cancel_query_raw(stream, connector).await
                     }
                 }
@@ -314,6 +313,8 @@ pub(crate) struct PgLease {
     conn: Option<PgConn>,
     _permit: OwnedSemaphorePermit,
     pub(crate) reusable: bool,
+    // Still busy with a request nobody will read: a dropped catalog read, or a cancel that didn't settle.
+    pub(crate) broken: bool,
 }
 
 impl PgLease {
@@ -339,12 +340,20 @@ impl Drop for PgLease {
         let Some(conn) = self.conn.take() else {
             return;
         };
-        if self.reusable && !conn.client.is_closed() {
+        if self.reusable && !self.broken && !conn.client.is_closed() {
             let mut idle = self.engine.lock_idle();
             if idle.len() < MAX_IDLE {
                 idle.push(conn);
             }
         }
+    }
+}
+
+// A try_get error's text names only the column. Its source says what was wrong with the value.
+pub(crate) fn decode_error(err: &tokio_postgres::Error) -> QueryError {
+    match std::error::Error::source(err) {
+        Some(cause) => QueryError::message(format!("{err}: {cause}")),
+        None => pg_error(err),
     }
 }
 

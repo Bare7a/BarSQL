@@ -79,7 +79,7 @@ pub struct MyEngine {
 impl MyEngine {
     pub async fn connect(options: MyConnectOptions) -> Result<Arc<Self>, QueryError> {
         let forward = match &options.ssh {
-            Some(ssh) => Some(TunnelSlot::new(ssh.clone()).forward(&options.host, options.port).await?),
+            Some(ssh) => Some(TunnelSlot::shared(ssh.clone()).forward(&options.host, options.port).await?),
             None => None,
         };
         let (host, port) = match &forward {
@@ -278,7 +278,10 @@ impl MySession {
     }
 
     async fn read_time_zone(&mut self) {
-        if let Ok(Some(name)) = self.lease.conn.query_first::<String, _>("SELECT @@session.time_zone").await {
+        // A typed row panics on a NULL or non-text value, which a MySQL-compatible server may send.
+        if let Ok(Some(row)) = self.lease.conn.query_first::<Row, _>("SELECT @@session.time_zone").await
+            && let Some(name) = schema::text(&row, 0)
+        {
             self.time_zone = parse_time_zone(&name);
         }
     }
@@ -431,7 +434,7 @@ async fn stream_query(
                 .map(|c| ColumnMeta { name: c.name_str().into_owned(), type_name: type_name(c), origin: origin(c) })
                 .collect();
             let decoders: Vec<Decoder> = columns.iter().map(Decoder::for_column).collect();
-            emit(sink, ScriptEvent::Meta { result_index: index, columns: meta.clone() }).await;
+            emit(sink, ScriptEvent::Meta { result_index: index, columns: meta.clone(), statement: stmt.into() }).await;
             let mut builder = ChunkBuilder::new(meta.len(), batch_rows.min(1024));
             let mut rows = 0usize;
             let failed = loop {

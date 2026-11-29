@@ -1,12 +1,16 @@
 // Needs the compose databases. Start them with `cargo xtask e2e up`, then run
 // `cargo test -p barsql-ui --features e2e engines`.
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use barsql_core::{ConnectionConfig, DriverType};
+use barsql_core::capabilities::DefaultSchema;
+use barsql_core::{ConnectionConfig, DriverType, scope};
 use barsql_sql::plan::NOTE_NO_METRICS;
 use barsql_sql::quote_literal_in;
 use barsql_sql::system_views::{SystemView, ViewScope, views};
+use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::{Entity, Modifiers, TestAppContext};
 
 use super::driver::{Driver, open_with, selector};
@@ -15,6 +19,8 @@ use crate::cell_viewer::Opened;
 use crate::file_dialogs::Stub;
 use crate::grid::Grid;
 use crate::i18n::t;
+use crate::schema_actions::Change;
+use crate::status_bar::server::Detail;
 use crate::table_tab::TableTab;
 
 // In a table's menu, after Browse data, Edit structure, SELECT in new tab and Count rows.
@@ -323,7 +329,7 @@ fn server_views(cx: &mut TestAppContext, engine: Engine) {
     let mut app = open_on(cx, engine);
     app.connect();
     let (tabs, title) = (app.titles().len(), label(&mut app, first));
-    app.menu_submenu("schema-options", 2, 0);
+    app.menu_last_submenu("schema-options", 0);
     ran_in_new_tab(&mut app, tabs, &title);
 }
 
@@ -362,26 +368,54 @@ fn array_cells(cx: &mut TestAppContext, engine: Engine) {
     assert_eq!(app.cx.update(|_, cx| viewer.read(cx).shown(cx)), (Kind::Array, json.to_string()));
 }
 
-fn foreign_key(cx: &mut TestAppContext, engine: Engine) {
-    // ClickHouse parses FOREIGN KEY and keeps nothing of it.
-    if !engine.driver().capabilities().catalog.constraints {
-        return;
-    }
-    let mut app = open_on(cx, engine);
-    // Drops run newest first, so the child goes before the parent its key points at.
-    let (parent, child) = (temp(&app, "TABLE", "e2e_fk_parent"), temp(&app, "TABLE", "e2e_fk_child"));
+// Drops run newest first, so the child goes before the parent its key points at.
+fn parent_and_child(app: &Driver, prefix: &str) -> (String, String) {
+    let (parent, child) =
+        (temp(app, "TABLE", &format!("{prefix}_parent")), temp(app, "TABLE", &format!("{prefix}_child")));
     app.seed(&format!(
         "CREATE TABLE {parent} (id INTEGER PRIMARY KEY, name VARCHAR(50));
          INSERT INTO {parent} VALUES (1, 'Alice'), (2, 'Bob');
          CREATE TABLE {child} (id INTEGER PRIMARY KEY, parent_id INTEGER, FOREIGN KEY (parent_id) REFERENCES {parent} (id));
          INSERT INTO {child} VALUES (1, 2), (2, NULL)"
     ));
+    (parent, child)
+}
+
+// Where the key lookup runs beside the run, the rows show with their key icons from the first frame.
+fn keyed_rows(cx: &mut TestAppContext, engine: Engine) {
+    let driver = engine.driver();
+    if !driver.capabilities().row_editing || !barsql_app::traced_beside_run(&driver) {
+        return;
+    }
+    let mut app = open_on(cx, engine);
+    let (_, child) = parent_and_child(&app, "e2e_keyed");
+    app.connect();
+    let results = app.results();
+    let frames = Rc::new(RefCell::new(Vec::new()));
+    let sink = frames.clone();
+    app.cx.update(|_, cx| {
+        cx.observe(&results, move |results, cx| {
+            if let Some(grid) = results.read(cx).shown_grid() {
+                sink.borrow_mut().push(grid.read(cx).key_icons());
+            }
+        })
+        .detach()
+    });
+    app.run(&format!("SELECT * FROM {child}"));
+    assert_eq!(frames.borrow().first(), Some(&vec![Some(Lucide::KeyRound), Some(Lucide::Link)]));
+}
+
+fn foreign_key(cx: &mut TestAppContext, engine: Engine) {
+    // ClickHouse parses FOREIGN KEY and keeps nothing of it.
+    if !engine.driver().capabilities().catalog.constraints {
+        return;
+    }
+    let mut app = open_on(cx, engine);
+    let (parent, child) = parent_and_child(&app, "e2e_fk");
     app.connect();
     app.refresh_schema();
     browse(&mut app, &child);
     let grid = grid(&mut app);
-    // Where the key leads comes in a load of its own, after the rows.
-    app.settle(|cx| cx.update(|_, cx| grid.read(cx).jumps_at(0, 1)));
     let at = app.grid_point(&grid, |grid| grid.jump_point(0, 1));
     let buttons = app.cx.update(|_, cx| {
         let grid = grid.read(cx);
@@ -499,6 +533,172 @@ fn database_picker(cx: &mut TestAppContext, engine: Engine) {
     assert_eq!(app.cx.update(|_, cx| form.read(cx).database(cx)), config.database);
 }
 
+// The tree doesn't wait on the ping: the schemas land first, and the round trip shows in the status bar after them.
+fn round_trip(cx: &mut TestAppContext, engine: Engine) {
+    let mut app = open_on(cx, engine);
+    let id = app.connection.id.clone();
+    let timed_with_schemas = Rc::new(Cell::new(None));
+    let _watch = app.cx.update(|_, cx| {
+        let (id, timed_with_schemas) = (id.clone(), timed_with_schemas.clone());
+        cx.observe_global::<crate::schema::Schemas>(move |cx| {
+            if timed_with_schemas.get().is_none()
+                && let Some(entry) = crate::schema::get(cx, &id).filter(|entry| entry.schemas().is_some())
+            {
+                timed_with_schemas.set(Some(entry.latency_ms().is_some()));
+            }
+        })
+    });
+    app.connect();
+    app.wait_schema();
+    app.settle(|cx| cx.update(|_, cx| crate::schema::get(cx, &id).is_some_and(|entry| entry.latency_ms().is_some())));
+    assert_eq!(timed_with_schemas.get(), Some(false), "the schemas waited for the round trip");
+    let details = app.status_bar().connection.expect("a connection").details;
+    assert!(details.iter().any(|d| matches!(d, Detail::Latency(_))), "{details:?}");
+}
+
+// Made once and kept, as the app's end-to-end tests do.
+fn second_database(app: &Driver, engine: Engine) -> String {
+    let name = "barsql_test_b";
+    let sql = match engine {
+        Engine::Postgres => format!("CREATE DATABASE {name} TEMPLATE template0"),
+        Engine::SqlServer => format!("IF DB_ID(N'{name}') IS NULL CREATE DATABASE [{name}]"),
+        _ => format!("CREATE DATABASE IF NOT EXISTS {name}"),
+    };
+    if let Err(error) = app.env.runtime.block_on(app.env.bar.execute_query(&app.connection.id, &sql)) {
+        // Another suite made it first.
+        assert!(matches!(error.code.as_str(), "42P04" | "23505" | "1801"), "{sql}: {error:?}");
+    }
+    name.into()
+}
+
+fn current_database(engine: Engine) -> &'static str {
+    match engine.driver() {
+        DriverType::Postgres => "SELECT current_database()",
+        DriverType::SqlServer => "SELECT DB_NAME()",
+        DriverType::ClickHouse => "SELECT currentDatabase()",
+        _ => "SELECT DATABASE()",
+    }
+}
+
+// With every database listed: a click shows another database's tables without a tab, a double-click opens a tab
+// that runs there, and the toolbar moves that tab back to the connection's own database.
+fn databases_list(cx: &mut TestAppContext, engine: Engine) {
+    if !engine.driver().capabilities().all_databases {
+        return;
+    }
+    let config = ConnectionConfig { show_all_databases: true, ..engine.config() };
+    let mut app = open_with(cx, |env| env.runtime.block_on(env.bar.save_connection(config)).unwrap());
+    let second = second_database(&app, engine);
+    let scoped = scope::scoped_id(&app.connection.id, &second);
+    let name = unique("in_second");
+    let run_there = |app: &Driver, sql: String| {
+        app.env.runtime.block_on(app.env.bar.execute_query(&scoped, &sql)).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    };
+    run_there(&app, format!("CREATE TABLE {name} (id INTEGER PRIMARY KEY, name VARCHAR(50))"));
+    app.connect();
+    let pane = app.sidebar().read_with(app.cx, |sidebar, _| sidebar.database_pane());
+    app.settle(|cx| pane.read_with(cx, |pane, _| pane.listed().contains(&second)));
+    // A server with many databases lists it below the rows in view.
+    pane.update(app.cx, |pane, _| pane.reveal(&second));
+    app.cx.run_until_parked();
+    let tabs = app.titles().len();
+
+    app.click(selector(format!("database:{second}")));
+    let schema = match engine.driver().capabilities().default_schema {
+        DefaultSchema::Named(schema) => schema.to_string(),
+        DefaultSchema::Database => second.clone(),
+    };
+    tree_row(&mut app, &format!("t:{schema}.{name}"));
+    assert_eq!(app.titles().len(), tabs, "browsing opens no tab");
+
+    let at = app.bounds(selector(format!("database:{second}"))).expect("the row is drawn").center();
+    app.double_click_at(at);
+    assert_eq!(app.titles().len(), tabs + 1, "a double-click opens a tab");
+    app.run(current_database(engine));
+    assert_eq!(app.cell(0, 0), Some(second.clone()), "the tab runs on that database");
+
+    let own = engine.config().default_database();
+    let tab = app.tab();
+    tab.update(app.cx, |tab, cx| tab.move_to_database(&own, cx));
+    app.run(current_database(engine));
+    assert_eq!(app.cell(0, 0), Some(own), "the moved tab runs on the connection's own database");
+    run_there(&app, format!("DROP TABLE {name}"));
+}
+
+fn drop_database(engine: Engine, name: &str) -> String {
+    match engine {
+        Engine::SqlServer => format!("IF DB_ID(N'{name}') IS NOT NULL DROP DATABASE [{name}]"),
+        _ => format!("DROP DATABASE IF EXISTS {name}"),
+    }
+}
+
+// New, Rename and Drop from the Databases list, each through its dialog. A tab follows its database's rename, and
+// one in a transaction holds back the drop.
+fn database_changes(cx: &mut TestAppContext, engine: Engine) {
+    if !engine.driver().capabilities().all_databases {
+        return;
+    }
+    let config = ConnectionConfig { show_all_databases: true, ..engine.config() };
+    let mut app = open_with(cx, |env| env.runtime.block_on(env.bar.save_connection(config)).unwrap());
+    let (made, renamed) = (unique("made"), unique("renamed"));
+    for name in [&made, &renamed] {
+        app.defer(drop_database(engine, name));
+    }
+    let base = app.connection.id.clone();
+    app.connect();
+    let pane = app.sidebar().read_with(app.cx, |sidebar, _| sidebar.database_pane());
+    let listed = |app: &mut Driver, name: &str, expected: bool| {
+        app.settle(|cx| pane.read_with(cx, |pane, _| pane.listed().iter().any(|db| db == name) == expected));
+        pane.update(app.cx, |pane, _| pane.reveal(name));
+        app.cx.run_until_parked();
+    };
+    let shown = |app: &mut Driver| app.sidebar().read_with(app.cx, |sidebar, _| sidebar.selected().map(|c| c.id));
+    listed(&mut app, &engine.config().default_database(), true);
+
+    app.menu_pick("database-options", 0);
+    app.type_text(&made);
+    app.keys("enter");
+    app.settle_dialog_closed();
+    listed(&mut app, &made, true);
+    assert_eq!(shown(&mut app), Some(scope::scoped_id(&base, &made)), "the tree shows the new database");
+    let at = app.bounds(selector(format!("database:{made}"))).expect("the row is drawn").center();
+    app.double_click_at(at);
+    app.run(current_database(engine));
+    assert_eq!(app.cell(0, 0), Some(made.clone()), "a tab runs there");
+
+    let mut current = made.clone();
+    if (Change::RenameDatabase { database: made.clone() }).supported(&engine.driver()) {
+        app.context_menu_from_end(selector(format!("database:{made}")), 1);
+        app.type_text(&renamed);
+        app.keys("enter");
+        app.settle_dialog_closed();
+        listed(&mut app, &made, false);
+        listed(&mut app, &renamed, true);
+        app.run(current_database(engine));
+        assert_eq!(app.cell(0, 0), Some(renamed.clone()), "the tab followed the rename");
+        current = renamed.clone();
+    }
+
+    let row = selector(format!("database:{current}"));
+    if engine.driver().capabilities().interactive_transactions {
+        let tab = app.tab();
+        app.click("begin-txn");
+        app.settle(|cx| cx.update(|_, cx| tab.read(cx).in_transaction()));
+        app.context_menu_from_end(row, 0);
+        app.click("change-confirm");
+        assert!(app.shown("change-error"), "the dialog names the tab in a transaction");
+        app.keys("escape");
+        app.click("rollback-txn");
+        app.settle(|cx| cx.update(|_, cx| !tab.read(cx).in_transaction()));
+        listed(&mut app, &current, true);
+    }
+    app.context_menu_from_end(row, 0);
+    app.click("change-confirm");
+    app.settle_dialog_closed();
+    listed(&mut app, &current, false);
+    assert_eq!(shown(&mut app), Some(base), "the tree goes back to the connection's own database");
+}
+
 macro_rules! per_engine {
     ($($test:ident => $body:ident;)*) => {
         mod postgres {
@@ -529,17 +729,21 @@ macro_rules! per_engine {
 per_engine! {
     a_connection_is_added_tested_connected_and_disconnected => dialog;
     the_database_picker_lists_the_servers_databases => database_picker;
+    the_status_bar_times_a_round_trip_after_the_schemas_load => round_trip;
     a_simple_query_shows_its_row => simple_query;
     explain_shows_an_estimated_plan => explain;
     a_typed_explain_shows_the_plan_viewer => typed_explain;
     the_toolbar_rolls_back_and_commits => transactions;
     a_created_table_shows_in_the_schema_browser => created_table;
     browsing_a_table_shows_its_rows => browse_rows;
+    a_tables_rows_show_with_their_keys => keyed_rows;
     a_foreign_key_cell_jumps_to_the_referenced_row => foreign_key;
     a_text_foreign_key_with_a_backslash_finds_its_row => text_foreign_key;
     a_server_view_opens_in_a_tab_and_runs => server_views;
     a_tables_system_view_opens_in_a_tab_and_runs => table_views;
     an_array_cell_opens_as_json => array_cells;
+    the_databases_list_browses_and_opens_another_database => databases_list;
+    databases_are_made_renamed_and_dropped_from_the_list => database_changes;
 }
 
 mod postgres_only {
@@ -550,6 +754,7 @@ mod postgres_only {
 
     use super::{Engine, analyzed, drop_item, label, open_on, plan_rows, ran_in_new_tab, temp, tree_row, unique};
     use crate::scenarios::driver::{Driver, selector};
+    use crate::scenarios::editor::suggestions;
 
     fn seeded(cx: &mut TestAppContext) -> (Driver<'_>, String) {
         let mut app = open_on(cx, Engine::Postgres);
@@ -702,6 +907,56 @@ mod postgres_only {
         app.click(selector("tree:g:public:routines".into()));
         let wanted = function.clone();
         app.settle(|cx| cx.update(|_, cx| tree.read(cx).listed().iter().any(|(_, label, _)| label.contains(&wanted))));
+    }
+
+    fn other_schema(app: &mut Driver) -> String {
+        let schema = unique("other_pg");
+        app.defer(format!("DROP SCHEMA IF EXISTS {schema} CASCADE"));
+        app.seed(&format!("CREATE SCHEMA {schema}; CREATE TABLE {schema}.invoices (id INT)"));
+        app.connect();
+        app.wait_schema();
+        schema
+    }
+
+    // Pauses advance the clock, for the debounces and the waits on a schema's tables.
+    fn eventually(app: &mut Driver, mut done: impl FnMut(&mut Driver) -> bool) {
+        for _ in 0..500 {
+            app.pause();
+            if done(app) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("never happened");
+    }
+
+    fn warnings(app: &mut Driver) -> Vec<String> {
+        let tab = app.tab();
+        app.cx.update(|_, cx| {
+            let editor = tab.read(cx).editor();
+            editor.update(cx, |state, _| {
+                let set = state.diagnostics_mut();
+                set.map(|set| set.iter().map(|d| d.message.to_string()).collect()).unwrap_or_default()
+            })
+        })
+    }
+
+    #[gpui_kit::test]
+    fn tables_of_a_schema_the_editor_names_arent_flagged(cx: &mut TestAppContext) {
+        let mut app = open_on(cx, Engine::Postgres);
+        let schema = other_schema(&mut app);
+        app.set_sql(&format!("SELECT * FROM {schema}.invoices;\nSELECT * FROM {schema}.nope;"));
+        eventually(&mut app, |app| warnings(app) == ["Unknown table \"nope\""]);
+    }
+
+    #[gpui_kit::test]
+    fn a_dot_after_another_schema_suggests_its_tables(cx: &mut TestAppContext) {
+        let mut app = open_on(cx, Engine::Postgres);
+        let schema = other_schema(&mut app);
+        app.set_sql("");
+        app.type_text(&format!("SELECT * FROM {schema}"));
+        crate::test_support::type_slowly(app.cx, ".");
+        eventually(&mut app, |app| suggestions(app).iter().any(|label| label == "invoices"));
     }
 }
 

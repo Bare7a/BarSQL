@@ -1,15 +1,18 @@
+use std::rc::Rc;
+
 use gpui_kit::component::GlobalState;
+use gpui_kit::component::ThemeMode;
 use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::{
-    Action, App, AsKeystroke, Entity, Global, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType, WeakEntity, Window,
-    actions,
+    Action, App, Entity, Global, KeyBinding, KeyBindingContextPredicate, KeybindingKeystroke, Keystroke, Menu,
+    MenuItem, OsAction, SharedString, SystemMenuType, WeakEntity, Window, actions,
 };
 
 use crate::i18n::{I18n, t};
 use crate::state::setting_bool;
-use crate::theme::ThemeChoice;
+use crate::theme::{MenuEntry, ThemeChoice};
 
 actions!(
     barsql,
@@ -26,6 +29,9 @@ actions!(
         ThemeDark,
         ThemeLight,
         ThemeSystem,
+        SelectTheme,
+        CustomizeTheme,
+        OpenThemesFolder,
         LanguageEn,
         LanguageDe,
         LanguageBg,
@@ -36,9 +42,11 @@ actions!(
         IncreaseEditorFontSize,
         DecreaseEditorFontSize,
         ResetEditorFontSize,
+        ToggleEnterAcceptsSuggestions,
         ToggleSidebar,
         ToggleJsonPanel,
         ToggleGridStripes,
+        ToggleGridTypeColors,
         ToggleFullscreen,
         KeyboardTips,
         KeyboardShortcuts,
@@ -51,6 +59,7 @@ actions!(
         FormatQuery,
         TriggerSuggest,
         SaveQuery,
+        SaveQueryAs,
         RenameSavedQuery,
         BeginTransaction,
         CommitTransaction,
@@ -64,10 +73,12 @@ actions!(
     ]
 );
 
-#[cfg(target_os = "macos")]
-const MOD: &str = "cmd";
-#[cfg(not(target_os = "macos"))]
-const MOD: &str = "ctrl";
+// The theme lists' items. No keymap can name a theme, so it needs no JSON form.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = barsql, no_json)]
+pub struct SetTheme {
+    pub name: SharedString,
+}
 
 // Quit isn't remappable. Remappable shortcuts and their menu accelerators come from `shortcuts`.
 pub fn init(cx: &mut App) {
@@ -77,10 +88,7 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
     cx.on_action(|_: &BringAllToFront, cx| cx.activate(true));
     // Suggestions open with Ctrl+Space on every platform, macOS included.
-    cx.bind_keys([
-        KeyBinding::new(&format!("{MOD}-q"), Quit, None),
-        KeyBinding::new("ctrl-space", TriggerSuggest, None),
-    ]);
+    cx.bind_keys([os_binding("secondary-q", Quit, None, cx), KeyBinding::new("ctrl-space", TriggerSuggest, None)]);
     if cfg!(target_os = "macos") {
         cx.bind_keys([
             KeyBinding::new("cmd-h", HideApp, None),
@@ -91,10 +99,21 @@ pub fn init(cx: &mut App) {
     }
 }
 
+// KeyBinding::new panics on `secondary-` (Cmd on macOS, Ctrl elsewhere), which a loaded binding resolves.
+pub fn os_binding(keys: &str, action: impl Action, context: Option<&str>, cx: &App) -> KeyBinding {
+    let context = context.map(|context| Rc::new(KeyBindingContextPredicate::parse(context).unwrap()));
+    KeyBinding::load(keys, Box::new(action), context, false, None, cx).unwrap()
+}
+
 // Key glyphs on macOS, Ctrl+J style text elsewhere.
 pub fn shortcut_label(action: &dyn Action, window: &Window) -> Option<String> {
     let binding = window.highest_precedence_binding_for_action(action)?;
-    Some(Kbd::format(binding.keystrokes().first()?.as_keystroke()))
+    Some(keystroke_label(binding.keystrokes().first()?))
+}
+
+// The keys to press. Windows matches Shift and a symbol by the character typed, so Ctrl+Shift+. is bound as ctrl->.
+pub fn keystroke_label(key: &KeybindingKeystroke) -> String {
+    Kbd::format(&Keystroke { modifiers: *key.modifiers(), key: key.key().into(), key_char: None })
 }
 
 fn menu(name: impl Into<gpui_kit::SharedString>, items: Vec<MenuItem>) -> Menu {
@@ -147,12 +166,26 @@ fn menus(cx: &App) -> Vec<Menu> {
         MenuItem::os_action(t(cx, "menu.selectAll"), SelectAll, OsAction::SelectAll),
     ];
     let choice = crate::theme::choice(cx);
+    let theme_list = |mode: ThemeMode, label: &str| {
+        let items = crate::theme::menu_entries(mode, cx).into_iter().map(|entry| match entry {
+            MenuEntry::Theme { name, checked } => MenuItem::action(name.clone(), SetTheme { name }).checked(checked),
+            MenuEntry::Separator => MenuItem::separator(),
+        });
+        MenuItem::submenu(menu(t(cx, label), items.collect()))
+    };
     let theme = menu(
         t(cx, "viewSections.theme"),
         vec![
             MenuItem::action(t(cx, "theme.dark"), ThemeDark).checked(choice == ThemeChoice::Dark),
             MenuItem::action(t(cx, "theme.light"), ThemeLight).checked(choice == ThemeChoice::Light),
             MenuItem::action(t(cx, "theme.system"), ThemeSystem).checked(choice == ThemeChoice::System),
+            MenuItem::separator(),
+            theme_list(ThemeMode::Dark, "theme.darkThemes"),
+            theme_list(ThemeMode::Light, "theme.lightThemes"),
+            MenuItem::separator(),
+            MenuItem::action(t(cx, "theme.select"), SelectTheme),
+            MenuItem::action(t(cx, "theme.customize"), CustomizeTheme),
+            MenuItem::action(t(cx, "theme.openFolder"), OpenThemesFolder),
         ],
     );
     let lang = cx.global::<I18n>().lang();
@@ -168,6 +201,8 @@ fn menus(cx: &App) -> Vec<Menu> {
     let (sidebar_open, json_open) =
         (setting_bool(cx, "barsql-sidebar-open", true), setting_bool(cx, "barsql-json-open", false));
     let stripes = setting_bool(cx, crate::grid::STRIPES_KEY, false);
+    let type_colors = setting_bool(cx, crate::grid::TYPE_COLORS_KEY, false);
+    let enter_accepts = crate::completion::enter_accepts_suggestions(cx);
     let view = vec![
         MenuItem::action(t(cx, "menu.commandPalette"), CommandPalette),
         MenuItem::separator(),
@@ -178,13 +213,15 @@ fn menus(cx: &App) -> Vec<Menu> {
         MenuItem::action(t(cx, "shortcuts.items.zoomOut"), ZoomOut),
         MenuItem::action(t(cx, "shortcuts.items.resetZoom"), ResetZoom),
         MenuItem::separator(),
-        MenuItem::action(t(cx, "editor.increaseFontSize"), IncreaseEditorFontSize),
-        MenuItem::action(t(cx, "editor.decreaseFontSize"), DecreaseEditorFontSize),
+        MenuItem::action(t(cx, "shortcuts.items.increaseEditorFontSize"), IncreaseEditorFontSize),
+        MenuItem::action(t(cx, "shortcuts.items.decreaseEditorFontSize"), DecreaseEditorFontSize),
         MenuItem::action(t(cx, "editor.resetFontSize"), ResetEditorFontSize),
+        MenuItem::action(t(cx, "menu.enterAcceptsSuggestions"), ToggleEnterAcceptsSuggestions).checked(enter_accepts),
         MenuItem::separator(),
         MenuItem::action(t(cx, "menu.toggleSidebar"), ToggleSidebar).checked(sidebar_open),
         MenuItem::action(t(cx, "menu.toggleJsonPanel"), ToggleJsonPanel).checked(json_open),
         MenuItem::action(t(cx, "menu.stripedRows"), ToggleGridStripes).checked(stripes),
+        MenuItem::action(t(cx, "menu.typeColors"), ToggleGridTypeColors).checked(type_colors),
         MenuItem::separator(),
         MenuItem::action(t(cx, "menu.toggleFullscreen"), ToggleFullscreen),
     ];
@@ -225,4 +262,15 @@ fn menus(cx: &App) -> Vec<Menu> {
     }
     menus.push(menu(t(cx, "menu.help"), help));
     menus
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use gpui_kit::{KeybindingKeystroke, Keystroke, Modifiers};
+
+    #[test]
+    fn a_shifted_symbol_shows_the_keys_pressed() {
+        let key = KeybindingKeystroke::new(Keystroke::parse("ctrl->").unwrap(), Modifiers::control_shift(), ".".into());
+        assert_eq!(super::keystroke_label(&key), "Ctrl+Shift+.");
+    }
 }

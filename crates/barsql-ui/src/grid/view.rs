@@ -6,6 +6,7 @@ use barsql_core::SqlDialect;
 use barsql_db::{ColumnMeta, ResultChunk, ResultSet};
 use barsql_io::ExportFormat;
 use barsql_sql::display_type;
+use barsql_sql::type_name::{TypeFamily, type_family};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::input::{Copy, Input, InputState, Paste, Redo, SelectAll, Undo};
@@ -20,6 +21,7 @@ use super::range::{self, CellCoord};
 use super::scroll::{GridScroll, LANE};
 use super::selection::{Arrow, GUTTER, Selection, View};
 use super::sort::{RowOrder, SortState, sort_order};
+use crate::actions::os_binding;
 use crate::i18n::t;
 use crate::state::{set_setting, setting, setting_bool};
 use crate::toast;
@@ -29,6 +31,7 @@ const CONTEXT: &str = "Grid";
 const PICKING: &str = "picking";
 const FORMAT_KEY: &str = "barsql-export-format";
 pub const STRIPES_KEY: &str = "barsql-grid-stripes";
+pub const TYPE_COLORS_KEY: &str = "barsql-grid-type-colors";
 const MIN_COLUMN_PX: f32 = 40.;
 const RESIZE_HANDLE_PX: f32 = 5.;
 // Longer values are cut before layout. The cell viewer still shows them whole.
@@ -115,12 +118,9 @@ actions!(
     ]
 );
 
-#[cfg(target_os = "macos")]
-const MOD: &str = "cmd";
-#[cfg(not(target_os = "macos"))]
-const MOD: &str = "ctrl";
-
 pub fn init(cx: &mut App) {
+    cx.set_global(GridColors(Colors::new(cx)));
+    cx.observe_global::<gpui_kit::component::Theme>(|cx| cx.set_global(GridColors(Colors::new(cx)))).detach();
     let context = Some(CONTEXT);
     cx.bind_keys([
         KeyBinding::new("up", MoveUp, context),
@@ -138,18 +138,18 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("escape", ClearSelection, context),
         KeyBinding::new("enter", ViewCell, context),
         KeyBinding::new("shift-enter", ViewCellValue, context),
-        KeyBinding::new(&format!("{MOD}-c"), Copy, context),
-        KeyBinding::new(&format!("{MOD}-a"), SelectAll, context),
+        os_binding("secondary-c", Copy, context, cx),
+        os_binding("secondary-a", SelectAll, context, cx),
         KeyBinding::new("delete", ToggleDeleteRow, context),
         KeyBinding::new("backspace", ToggleDeleteRow, context),
-        KeyBinding::new(&format!("{MOD}-delete"), SetNull, context),
-        KeyBinding::new(&format!("{MOD}-backspace"), SetNull, context),
-        KeyBinding::new(&format!("{MOD}-v"), Paste, context),
-        KeyBinding::new(&format!("{MOD}-z"), Undo, context),
-        KeyBinding::new(&format!("{MOD}-shift-z"), Redo, context),
-        KeyBinding::new(&format!("{MOD}-y"), Redo, context),
-        KeyBinding::new(&format!("{MOD}-s"), ApplyChanges, context),
-        KeyBinding::new(&format!("{MOD}-r"), RefreshData, context),
+        os_binding("secondary-delete", SetNull, context, cx),
+        os_binding("secondary-backspace", SetNull, context, cx),
+        os_binding("secondary-v", Paste, context, cx),
+        os_binding("secondary-z", Undo, context, cx),
+        os_binding("secondary-shift-z", Redo, context, cx),
+        os_binding("secondary-y", Redo, context, cx),
+        os_binding("secondary-s", ApplyChanges, context, cx),
+        os_binding("secondary-r", RefreshData, context, cx),
         KeyBinding::new("f5", RefreshData, context),
         // Not in a cell's editor, where it types a space.
         KeyBinding::new("space", ToggleValue, Some(&format!("{CONTEXT} && !Input"))),
@@ -192,6 +192,10 @@ pub struct RowRef {
     pub row: usize,
     pub columns: Vec<usize>,
     pub number: usize,
+    pub dialect: Option<SqlDialect>,
+    pub primary: HashSet<usize>,
+    pub foreign: HashMap<usize, String>,
+    pub staged: Option<Staged>,
 }
 
 pub enum GridEvent {
@@ -341,7 +345,7 @@ impl Metrics {
             line_height: r(1.231),
             row_height: px(row_height(rem)),
             header_height: header_height(rem),
-            gutter_width: r(4.),
+            gutter_width: px(0.),
             cell_pad_x: r(0.769),
             cell_pad_y: r(0.308),
             gutter_pad_x: r(0.615),
@@ -353,6 +357,12 @@ impl Metrics {
             jump_inset: r(0.231),
             ch,
         }
+    }
+
+    // As wide as row number `number` needs, and no wider.
+    fn fit_gutter(&mut self, number: usize) {
+        let digits = number.max(1).ilog10() + 1;
+        self.gutter_width = (self.ch * digits as f32 + self.gutter_pad_x * 2. + px(1.)).ceil();
     }
 }
 
@@ -384,7 +394,9 @@ pub struct Grid {
     // What the last right-click landed on, which picks the menu.
     menu_target: Option<Target>,
     // What `publish` last announced.
-    published: (Option<usize>, Vec<usize>, Option<usize>),
+    published: (Option<usize>, Vec<usize>, Option<usize>, u64),
+    // Counts the times the rows were swapped out, since new values under a focus that stayed are news too.
+    replaced: u64,
     pub(super) picker_open: bool,
     // Kept across renders so the column picker's list doesn't jump back to the top.
     pub(super) picker_scroll: ScrollHandle,
@@ -394,6 +406,8 @@ pub struct Grid {
     aggregate: std::cell::RefCell<Option<(AggregateKey, Option<Aggregate>)>>,
     load_armed: bool,
     scrolled_to: Pixels,
+    // The highest row number shown yet, which the gutter keeps room for.
+    numbered: usize,
 }
 
 impl EventEmitter<GridEvent> for Grid {}
@@ -429,7 +443,8 @@ impl Grid {
             press: None,
             hover: None,
             menu_target: None,
-            published: (None, Vec::new(), None),
+            published: (None, Vec::new(), None, 0),
+            replaced: 0,
             picker_open: false,
             picker_scroll: ScrollHandle::new(),
             overlay: None,
@@ -437,6 +452,7 @@ impl Grid {
             aggregate: Default::default(),
             load_armed: true,
             scrolled_to: px(0.),
+            numbered: 0,
         }
     }
 
@@ -449,13 +465,31 @@ impl Grid {
     pub fn focused_row(&self) -> Option<RowRef> {
         let row = self.selection.focus_row.filter(|&row| row < self.set.rows())?;
         let number = self.order.display_of(row).unwrap_or(row) + 1;
-        Some(RowRef { set: self.set.clone(), row, columns: self.columns.clone(), number })
+        let (primary, foreign) =
+            self.overlay.as_ref().map(|overlay| (overlay.primary.clone(), overlay.foreign.clone())).unwrap_or_default();
+        Some(RowRef {
+            set: self.set.clone(),
+            row,
+            columns: self.columns.clone(),
+            number,
+            dialect: self.dialect,
+            primary,
+            foreign,
+            // The row's own cells only, so the grid's map stays unshared and patches in place.
+            staged: self.overlay.as_ref().map(|overlay| {
+                let cells = self
+                    .columns
+                    .iter()
+                    .filter_map(|&column| Some(((row, column), overlay.staged.get(&(row, column))?.clone())));
+                Arc::new(cells.collect())
+            }),
+        })
     }
 
     // A sort renumbers the focused row without moving it, so that counts as a change.
     fn publish(&mut self, cx: &mut Context<Self>) {
         let display = self.selection.focus_row.and_then(|row| self.order.display_of(row));
-        let published = (self.selection.focus_row, self.columns.clone(), display);
+        let published = (self.selection.focus_row, self.columns.clone(), display, self.replaced);
         if self.published != published {
             self.published = published;
             cx.emit(GridEvent::FocusedRowChanged);
@@ -634,6 +668,7 @@ impl Grid {
         self.sync_order(cx);
         self.sync_widths();
         self.metrics = Metrics::new(&grid_font(cx), window);
+        self.metrics.fit_gutter(self.numbered);
         let mut x = px(0.);
         self.col_x.clear();
         self.col_x.push(x);
@@ -641,6 +676,46 @@ impl Grid {
             x += self.width_px(column);
             self.col_x.push(x);
         }
+    }
+
+    // Sets the cells out in `bounds`. The gutter makes room for the row numbers this layout brings on screen and keeps it
+    // when they get shorter, so neither rows streaming in under the first ones nor scrolling back up moves the columns.
+    fn lay_out(&mut self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        let width = self.col_x.last().copied().unwrap_or_default();
+        let height = f64::from(self.metrics.row_height) * self.order.len() as f64;
+        loop {
+            let origin = bounds.origin + point(self.metrics.gutter_width, self.metrics.header_height);
+            // The body stops at the bars' lanes, and so do the header and gutter.
+            let body = self.scroll.set_layout(bounds, origin, width, height);
+            let bottom = self.scroll.y() + f64::from(body.size.height);
+            let last = ((bottom / f64::from(self.metrics.row_height)).ceil() as usize).min(self.order.len());
+            if last <= self.numbered {
+                return body;
+            }
+            self.numbered = last;
+            self.metrics.fit_gutter(last);
+        }
+    }
+
+    // The first display row on screen, and how far it starts above the cells. Rows are placed from it rather than from
+    // the top of the result, which past a few million rows is too far down for an f32 to place them evenly.
+    fn first_shown(&self) -> (usize, Pixels) {
+        let (y, height) = (self.scroll.y(), f64::from(self.metrics.row_height));
+        let first = (y / height).floor() as usize;
+        (first, px((y - height * first as f64) as f32))
+    }
+
+    // In window coordinates.
+    fn row_top(&self, row: usize) -> Pixels {
+        let (first, above) = self.first_shown();
+        place_row(self.scroll.viewport().top(), first, above, self.metrics.row_height, row)
+    }
+
+    // The display row drawn at window `y`, which may be past the last.
+    fn row_at(&self, y: Pixels) -> usize {
+        let (first, above) = self.first_shown();
+        let below = ((y - self.scroll.viewport().top() + above) / self.metrics.row_height).floor().max(0.);
+        first.saturating_add(below as usize)
     }
 
     fn view(&self) -> View<'_> {
@@ -698,18 +773,10 @@ impl Grid {
             columns.iter().map(|&column| ColumnStats { name: name(column), ..Default::default() }).collect();
         for &row in &rows {
             for (stats, &column) in stats.iter_mut().zip(&columns) {
-                stats.add(self.counted(row, column));
+                stats.add(self.shown(row, column));
             }
         }
         Some(Aggregate { cells, columns: stats })
-    }
-
-    // A staged value shows as text, though where it replaces a number it counts as one.
-    fn counted(&self, row: usize, column: usize) -> barsql_db::Cell<'_> {
-        match (self.shown(row, column), self.set.cell(row, column)) {
-            (barsql_db::Cell::Text(text), barsql_db::Cell::Number(_)) => barsql_db::Cell::Number(text),
-            (shown, _) => shown,
-        }
     }
 
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
@@ -748,9 +815,9 @@ impl Grid {
     pub fn copy(&mut self, single_cell: bool, window: &mut Window, cx: &mut Context<Self>) {
         if single_cell && let Some((row, column)) = copy::single_cell(&self.selection, &self.view()) {
             let staged = self.staged();
-            let text = copy::cell_text(&self.set, staged.as_ref(), row, column);
+            let text = copy::cell_text(&self.set, staged.as_ref(), row, column, self.dialect);
             let target = CopyTarget { columns: vec![column], rows: vec![row] };
-            cx.write_to_clipboard(copy::clipboard_item(text, None, &self.set, staged.as_ref(), &target));
+            cx.write_to_clipboard(copy::clipboard_item(text, None, &self.set, staged.as_ref(), &target, self.dialect));
             toast::success(t(cx, "toast.copiedCell"), cx);
             return;
         }
@@ -784,7 +851,7 @@ impl Grid {
         let (set, table, dialect) = (self.set.clone(), self.table.clone(), self.dialect);
         let item = cx.background_spawn(async move {
             let text = copy::export(&set, staged.as_ref(), format, table.as_deref(), dialect, &target);
-            copy::clipboard_item(text, Some(format), &set, staged.as_ref(), &target)
+            copy::clipboard_item(text, Some(format), &set, staged.as_ref(), &target, dialect)
         });
         cx.spawn_in(window, async move |this, cx| {
             let item = item.await;
@@ -803,26 +870,26 @@ impl Grid {
     }
 
     fn reveal(&mut self, row: usize, col: isize) {
-        self.scroll.set_rows_height(self.metrics.row_height * self.order.len() as f32);
+        let height = f64::from(self.metrics.row_height);
+        self.scroll.set_rows_height(height * self.order.len() as f64);
         let size = self.scroll.viewport().size;
-        let mut position = self.scroll.position();
-        let top = self.metrics.row_height * row as f32;
-        let bottom = top + self.metrics.row_height;
-        if top < position.y {
-            position.y = top;
-        } else if bottom > position.y + size.height {
-            position.y = bottom - size.height;
+        let (mut x, mut y) = (self.scroll.position().x, self.scroll.y());
+        let top = height * row as f64;
+        if top < y {
+            y = top;
+        } else if top + height > y + f64::from(size.height) {
+            y = top + height - f64::from(size.height);
         }
         if let Ok(col) = usize::try_from(col)
             && let (Some(&left), Some(&right)) = (self.col_x.get(col), self.col_x.get(col + 1))
         {
-            if left < position.x {
-                position.x = left;
-            } else if right > position.x + size.width {
-                position.x = (right - size.width).min(left);
+            if left < x {
+                x = left;
+            } else if right > x + size.width {
+                x = (right - size.width).min(left);
             }
         }
-        self.scroll.scroll_to(position);
+        self.scroll.scroll_to(x, y);
     }
 
     fn arrow(&mut self, arrow: Arrow, extend: bool, cx: &mut Context<Self>) {
@@ -897,12 +964,7 @@ impl Grid {
         let in_header = local.y < m.header_height;
         let in_gutter = local.x < m.gutter_width;
         let col = (!in_gutter).then(|| self.column_at(local.x - m.gutter_width + scroll.x)).flatten();
-        let row = (!in_header)
-            .then(|| {
-                let row = ((local.y - m.header_height + scroll.y) / m.row_height).floor() as usize;
-                (row < self.order.len()).then_some(row)
-            })
-            .flatten();
+        let row = (!in_header).then(|| self.row_at(position.y)).filter(|&row| row < self.order.len());
         match (in_header, in_gutter) {
             (true, true) => Some(Target::Corner),
             (true, false) => {
@@ -948,7 +1010,7 @@ impl Grid {
     fn check_box(&self, row: usize, col: usize) -> Bounds<Pixels> {
         let (bounds, m, scroll) = (self.scroll.grid(), &self.metrics, self.scroll.position());
         let left = bounds.left() + m.gutter_width + self.col_x[col] - scroll.x;
-        let top = bounds.top() + m.header_height + m.row_height * row as f32 - scroll.y;
+        let top = self.row_top(row);
         let center = point(left + (self.col_x[col + 1] - self.col_x[col]) / 2., top + (m.row_height - px(1.)) / 2.);
         Bounds::new(center - point(m.check / 2., m.check / 2.), size(m.check, m.check))
     }
@@ -968,7 +1030,7 @@ impl Grid {
         let m = &self.metrics;
         let scroll = self.scroll.position();
         let right = bounds.left() + m.gutter_width + self.col_x[col + 1] - scroll.x - px(1.) - m.jump_inset;
-        let top = bounds.top() + m.header_height + m.row_height * row as f32 - scroll.y;
+        let top = self.row_top(row);
         Bounds::new(
             point(right - m.chevron, top + (m.row_height - px(1.) - m.chevron) / 2.),
             size(m.chevron, m.chevron),
@@ -983,9 +1045,8 @@ impl Grid {
         }
         let (body, scroll) = (self.scroll.viewport(), self.scroll.position());
         // Not clamp, which panics on a body squeezed under 1px.
-        let y = position.y.max(body.top()).min(body.bottom() - px(1.)) - body.top() + scroll.y;
+        let row = self.row_at(position.y.max(body.top()).min(body.bottom() - px(1.))).min(rows - 1);
         let x = position.x.max(body.left()).min(body.right() - px(1.)) - body.left() + scroll.x;
-        let row = ((y / self.metrics.row_height).floor() as usize).min(rows - 1);
         let col = self.column_at(x).unwrap_or(self.columns.len() - 1);
         Some(CellCoord { row, col })
     }
@@ -1108,16 +1169,16 @@ impl Grid {
     }
 
     // Each wheel event scrolls one axis only. Shift scrolls sideways.
-    fn scroll_wheel(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn scroll_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(self.metrics.row_height);
         let max = self.scroll.max();
         let (can_x, can_y) = (max.x > px(1.), max.y > px(1.));
         let (ax, ay) = (delta.x.abs(), delta.y.abs());
         let shift = event.modifiers.shift;
         let vertical = can_y && !shift && ay > ax && (ax == px(0.) || ay > ax * 1.5);
-        let mut position = self.scroll.position();
+        let (mut x, mut y) = (self.scroll.position().x, self.scroll.y());
         if vertical || !can_x {
-            position.y -= delta.y;
+            y -= f64::from(delta.y);
         } else {
             let sideways = if shift {
                 if delta.y != px(0.) { delta.y } else { delta.x }
@@ -1126,17 +1187,22 @@ impl Grid {
             } else {
                 delta.y
             };
-            let before = position.x;
-            position.x = (position.x - sideways).clamp(px(0.), max.x);
-            if position.x == before {
-                position.y -= delta.y;
+            let before = x;
+            x = (x - sideways).clamp(px(0.), max.x);
+            if x == before {
+                y -= f64::from(delta.y);
             }
         }
-        if self.scroll.scroll_to(position) {
+        if self.scroll.scroll_to(x, y) {
             cx.notify();
         }
         cx.stop_propagation();
     }
+}
+
+// Where display row `row` starts, below `top`, from the first row shown and how far above `top` that starts.
+fn place_row(top: Pixels, first: usize, above: Pixels, height: Pixels, row: usize) -> Pixels {
+    top - above + height * (row as f64 - first as f64) as f32
 }
 
 fn grid_font(cx: &App) -> Font {
@@ -1166,10 +1232,12 @@ impl Render for Grid {
                 .w(ringed.size.width)
                 .h(ringed.size.height)
                 .border_2()
-                .border_color(theme.primary)
-                .bg(theme.background)
+                .border_color(theme.ring)
+                .bg(crate::theme::opaque(theme.background))
                 // Its own Cut/Copy/Paste menu, not the grid's, which would also take focus and commit the edit.
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                // The input passes on a Copy with nothing selected, and the grid's would copy the cell's old value.
+                .on_action(|_: &Copy, _, _| {})
                 .on_action(cx.listener(|this, _: &NextCell, window, cx| this.step_edit(true, window, cx)))
                 .on_action(cx.listener(|this, _: &PrevCell, window, cx| this.step_edit(false, window, cx)))
                 .when(picker.is_some(), |editor| {
@@ -1223,7 +1291,7 @@ impl Render for Grid {
             .on_action(cx.listener(|_, _: &ExportResults, _, cx| cx.emit(GridEvent::Export)))
             .on_action(cx.listener(|this, _: &Copy, window, cx| this.copy(true, window, cx)))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
-            .on_scroll_wheel(cx.listener(Self::scroll_wheel))
+            .on_scroll(cx.listener(Self::scroll_wheel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::right_down))
             .child(
@@ -1250,8 +1318,8 @@ fn lane_bar(bar: Scrollbar) -> Scrollbar {
     bar.mode(ScrollbarMode::Always).styles(|styles| styles.track(|track| track.width(LANE)))
 }
 
-// GPUI Kit's bars take a press of any button on their track. This runs first and lets through only a primary
-// press, so a right-click on a lane doesn't scroll it.
+// GPUI Kit's bars take only a primary press. Any other on a lane would reach the grid and open the menu of the focused
+// cell, so this runs first and stops it.
 fn lane_guard(scroll: GridScroll) -> impl IntoElement {
     canvas(
         |_, _, _| {},
@@ -1271,6 +1339,7 @@ fn lane_guard(scroll: GridScroll) -> impl IntoElement {
     .size_full()
 }
 
+#[derive(Clone, Copy)]
 struct Colors {
     background: Hsla,
     stripe: Hsla,
@@ -1290,6 +1359,7 @@ struct Colors {
     faint: Hsla,
     key: Hsla,
     link: Hsla,
+    link_text: Hsla,
     staged: Hsla,
     staged_border: Hsla,
     deleted: Hsla,
@@ -1299,6 +1369,9 @@ struct Colors {
     check_border: Hsla,
     danger: Hsla,
     success: Hsla,
+    number: Hsla,
+    date: Hsla,
+    json: Hsla,
 }
 
 // Mixes `amount` of `a` into `b`, in sRGB.
@@ -1308,12 +1381,19 @@ fn mix(a: Hsla, b: Hsla, amount: f32) -> Hsla {
     Rgba { r: lerp(a.r, b.r), g: lerp(a.g, b.g), b: lerp(a.b, b.b), a: lerp(a.a, b.a) }.into()
 }
 
+// Built once per theme, not every frame.
+struct GridColors(Colors);
+
+impl Global for GridColors {}
+
 impl Colors {
     fn new(cx: &App) -> Self {
         let theme = cx.theme();
         let accent = theme.primary;
         // Cells sit on the results pane, so tints mix against the base background.
         let background = theme.background;
+        let syntax =
+            |name: &str| theme.highlight_theme.style(name).and_then(|style| style.color).unwrap_or(theme.foreground);
         Self {
             background: theme.table,
             stripe: mix(theme.foreground, theme.table, 0.035),
@@ -1332,6 +1412,7 @@ impl Colors {
             faint: theme.muted_foreground.opacity(0.75),
             key: theme.warning,
             link: accent,
+            link_text: accent,
             staged: mix(theme.warning, background, 0.22),
             staged_border: theme.warning.opacity(0.55),
             deleted: theme.danger.opacity(0.11),
@@ -1340,6 +1421,48 @@ impl Colors {
             check_border: theme.muted_foreground.opacity(0.7),
             danger: theme.danger,
             success: theme.success,
+            number: syntax("number"),
+            date: syntax("constant"),
+            json: syntax("string.special"),
+        }
+        .readable()
+    }
+
+    // Tinted cell text keeps 4.5:1 on every fill, leaning toward the text colour only as far as it must.
+    fn readable(mut self) -> Self {
+        let fills = [
+            self.background,
+            self.stripe,
+            self.hover,
+            self.focused_row,
+            self.focused_cell,
+            self.selected,
+            self.selected_hover,
+            self.staged,
+            self.added,
+            self.deleted,
+        ]
+        .map(|fill| Hsla::from(Rgba::from(self.background).blend(fill.into())));
+        let text = self.text;
+        let readable = |tint: Hsla| {
+            (0..=10)
+                .map(|step| mix(text, tint, step as f32 / 10.))
+                .find(|tint| fills.iter().all(|fill| crate::theme::contrast(*tint, *fill) >= 4.5))
+                .unwrap_or(text)
+        };
+        self.link_text = readable(self.link);
+        self.number = readable(self.number);
+        self.date = readable(self.date);
+        self.json = readable(self.json);
+        self
+    }
+
+    fn typed(&self, family: TypeFamily) -> Option<Hsla> {
+        match family {
+            TypeFamily::Number => Some(self.number),
+            TypeFamily::Date | TypeFamily::Time | TypeFamily::DateTime => Some(self.date),
+            TypeFamily::Json | TypeFamily::Array => Some(self.json),
+            _ => None,
         }
     }
 }
@@ -1440,26 +1563,25 @@ impl Shaper {
 }
 
 fn prepaint(entity: &Entity<Grid>, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) -> Frame {
+    let body = entity.update(cx, |grid, _| grid.lay_out(bounds));
     let grid = entity.read(cx);
     let m = grid.metrics;
-    let origin = bounds.origin + point(m.gutter_width, m.header_height);
     let total_width = grid.col_x.last().copied().unwrap_or_default();
     let rows = grid.order.len();
-    // The body stops at the bars' lanes, and so do the header and gutter.
-    let body = grid.scroll.set_layout(bounds, origin, size(total_width, m.row_height * rows as f32));
     let scroll = grid.scroll.position();
-    let colors = Colors::new(cx);
+    let colors = cx.global::<GridColors>().0;
     let base = grid_font(cx);
     let mut plain = Shaper::new(base.clone(), m.font_size, window);
     let mut italic = Shaper::new(Font { style: FontStyle::Italic, ..base.clone() }, m.font_size, window);
     let mut bold = Shaper::new(Font { weight: FontWeight::SEMIBOLD, ..base }, m.font_size, window);
 
-    let first_row = ((scroll.y / m.row_height).floor() as usize).min(rows);
-    let last_row = (((scroll.y + body.size.height) / m.row_height).ceil() as usize).min(rows);
+    let (first_shown, above) = grid.first_shown();
+    let first_row = first_shown.min(rows);
+    let last_row = (first_shown + ((body.size.height + above) / m.row_height).ceil() as usize).min(rows);
     let first_col = grid.column_at(scroll.x).unwrap_or(grid.columns.len());
     let end_col = grid.col_x.partition_point(|&left| left < scroll.x + body.size.width).min(grid.columns.len());
     let visible_cols = first_col..end_col.max(first_col);
-    let row_top = |row: usize| body.top() + m.row_height * row as f32 - scroll.y;
+    let row_top = |row: usize| place_row(body.top(), first_shown, above, m.row_height, row);
     let col_left = |col: usize| body.left() + grid.col_x[col] - scroll.x;
     let columns_right = body.left() + total_width - scroll.x;
     let rows_bottom = row_top(rows);
@@ -1477,6 +1599,20 @@ fn prepaint(entity: &Entity<Grid>, bounds: Bounds<Pixels>, window: &mut Window, 
     };
     let null = t(cx, "common.null");
     let striped = setting_bool(cx, STRIPES_KEY, false);
+    let typed = setting_bool(cx, TYPE_COLORS_KEY, false);
+    // Foreign keys take the link colour, as they open the rows they point at.
+    let tints: Vec<Option<Hsla>> = visible_cols
+        .clone()
+        .map(|col| {
+            let column = grid.columns[col];
+            match overlay.is_some_and(|overlay| overlay.foreign.contains_key(&column)) {
+                true => Some(colors.link_text),
+                false => typed
+                    .then(|| colors.typed(type_family(grid.dialect, &grid.set.columns[column].type_name)))
+                    .flatten(),
+            }
+        })
+        .collect();
 
     let mut background = Layer::new(bounds);
     background.quads.push(fill(bounds, colors.background));
@@ -1566,9 +1702,10 @@ fn prepaint(entity: &Entity<Grid>, bounds: Bounds<Pixels>, window: &mut Window, 
                     true => shaper.shape_struck(text, colors.muted, text_width, window),
                     false => shaper.shape(text, color, text_width, window),
                 };
+                let color = tints[col - visible_cols.start].unwrap_or(colors.text);
                 let line = match (&number, value.display()) {
-                    (Some(number), _) => shape(&mut plain, number, colors.text),
-                    (None, Some(text)) => shape(&mut plain, &display_text(text), colors.text),
+                    (Some(number), _) => shape(&mut plain, number, color),
+                    (None, Some(text)) => shape(&mut plain, &display_text(text), color),
                     (None, None) => shape(&mut italic, &null, colors.muted),
                 };
                 // Numbers line up on their decimal point, as in a spreadsheet: a shorter fraction leaves room on the
@@ -1906,7 +2043,23 @@ impl Grid {
         let (bounds, m, scroll) = (self.scroll.grid(), &self.metrics, self.scroll.position());
         point(
             bounds.left() + m.gutter_width + (self.col_x[col] + self.col_x[col + 1]) / 2. - scroll.x,
-            bounds.top() + m.header_height + m.row_height * (row as f32 + 0.5) - scroll.y,
+            self.row_top(row) + m.row_height / 2.,
+        )
+    }
+
+    pub(crate) fn gutter_point(&self, row: usize) -> Point<Pixels> {
+        point(
+            self.scroll.grid().left() + self.metrics.gutter_width / 2.,
+            self.row_top(row) + self.metrics.row_height / 2.,
+        )
+    }
+
+    // On the column's name, clear of its sort button and resize edge.
+    pub(crate) fn header_point(&self, col: usize) -> Point<Pixels> {
+        let (bounds, m, scroll) = (self.scroll.grid(), &self.metrics, self.scroll.position());
+        point(
+            bounds.left() + m.gutter_width + self.col_x[col] + m.cell_pad_x + px(2.) - scroll.x,
+            bounds.top() + m.header_height / 2.,
         )
     }
 }
@@ -1916,7 +2069,7 @@ impl Grid {
 impl Grid {
     pub(crate) fn scroll_to_cell(&mut self, row: usize, col: usize, cx: &mut Context<Self>) {
         let x = self.col_x.get(col).copied().unwrap_or_default();
-        self.scroll.scroll_to(point(x, self.metrics.row_height * row as f32));
+        self.scroll.scroll_to(x, f64::from(self.metrics.row_height) * row as f64);
         cx.notify();
     }
 }
@@ -1936,25 +2089,16 @@ impl Grid {
         self.sort.column.map(|c| (self.set.columns[c].name.clone(), self.sort.desc))
     }
 
-    pub(crate) fn gutter_point(&self, row: usize) -> Point<Pixels> {
-        let (bounds, m, scroll) = (self.scroll.grid(), &self.metrics, self.scroll.position());
-        point(
-            bounds.left() + m.gutter_width / 2.,
-            bounds.top() + m.header_height + m.row_height * (row as f32 + 0.5) - scroll.y,
-        )
-    }
-
-    // On the column's name, clear of its sort button and resize edge.
-    pub(crate) fn header_point(&self, col: usize) -> Point<Pixels> {
-        let (bounds, m, scroll) = (self.scroll.grid(), &self.metrics, self.scroll.position());
-        point(
-            bounds.left() + m.gutter_width + self.col_x[col] + m.cell_pad_x + px(2.) - scroll.x,
-            bounds.top() + m.header_height / 2.,
-        )
-    }
-
     pub(crate) fn is_editing(&self) -> bool {
         self.editing.is_some()
+    }
+
+    pub(crate) fn takes_edits(&self) -> bool {
+        self.editable()
+    }
+
+    pub(crate) fn key_icons(&self) -> Vec<Option<Lucide>> {
+        (0..self.set.columns.len()).map(|column| self.key_icon(column)).collect()
     }
 
     pub(crate) fn is_invalid(&self, row: usize, column: usize) -> bool {

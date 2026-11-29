@@ -8,7 +8,7 @@ use futures_util::{StreamExt, pin_mut};
 use tokio_postgres::SimpleQueryMessage;
 use tokio_postgres::types::{Format, IsNull, ToSql, Type, to_sql_checked};
 
-use super::{PgLease, READ_ONLY_SETUP, pg_error, type_name};
+use super::{PgLease, READ_ONLY_SETUP, decode_error, pg_error, type_name};
 use crate::event::{ScriptEvent, Sink, StatementResult, emit};
 use crate::script::{
     self, Buffered, StatementRun, StatementRunner, summary_for_exec, summary_for_rows, touches_transaction,
@@ -24,14 +24,13 @@ const RUN_SAVEPOINT: &str = "barsql_run";
 pub struct PgSession {
     lease: PgLease,
     in_transaction: bool,
-    broken: bool,
     reporting: bool,
 }
 
 impl PgSession {
     pub(crate) async fn new(lease: PgLease) -> Result<Self, QueryError> {
         let schema = lease.engine().default_schema().to_string();
-        let session = Self { lease, in_transaction: false, broken: false, reporting: false };
+        let session = Self { lease, in_transaction: false, reporting: false };
         session.set_search_path(&schema).await?;
         Ok(session)
     }
@@ -42,7 +41,7 @@ impl PgSession {
     }
 
     pub fn is_broken(&self) -> bool {
-        self.broken || self.lease.client().is_closed()
+        self.lease.broken || self.lease.client().is_closed()
     }
 
     pub fn in_transaction(&self) -> bool {
@@ -110,7 +109,9 @@ impl PgSession {
     async fn transaction_state(&self) -> TxState {
         match self.lease.client().simple_query("SELECT now() <> statement_timestamp()").await {
             Ok(messages)
-                if messages.iter().any(|m| matches!(m, SimpleQueryMessage::Row(row) if row.get(0) == Some("t"))) =>
+                if messages.iter().any(
+                    |m| matches!(m, SimpleQueryMessage::Row(row) if row.try_get(0).is_ok_and(|v| v == Some("t"))),
+                ) =>
             {
                 TxState::Open
             }
@@ -187,8 +188,8 @@ impl StatementRunner for PgSession {
         };
         // The simple protocol reports no column types or origins, so prepare the statement to get them.
         let (_, prepared) = tokio::join!(read_only, self.lease.client().prepare(stmt));
-        let (oids, origins): (Vec<u32>, Vec<Option<ColumnOrigin>>) = match prepared {
-            Ok(prepared) => prepared.columns().iter().map(|c| (c.type_().oid(), origin(c))).unzip(),
+        let (types, origins): (Vec<Type>, Vec<Option<ColumnOrigin>>) = match prepared {
+            Ok(prepared) => prepared.columns().iter().map(|c| (c.type_().clone(), origin(c))).unzip(),
             Err(err) if err.as_db_error().is_some() || self.lease.client().is_closed() => {
                 self.send_notices(first_index, sink).await;
                 return fail(mark_cancelled(pg_error(&err), cancel), None).await;
@@ -225,7 +226,7 @@ impl StatementRunner for PgSession {
                     match tokio::time::timeout(CANCEL_GRACE.saturating_sub(at.elapsed()), stream.next()).await {
                         Ok(message) => message,
                         Err(_) => {
-                            self.broken = true;
+                            self.lease.broken = true;
                             let summary = close_set(set.take(), first_index, sink, started).await;
                             self.send_notices(first_index, sink).await;
                             return fail(QueryError::cancelled(), summary).await;
@@ -240,21 +241,36 @@ impl StatementRunner for PgSession {
                         .enumerate()
                         .map(|(i, c)| ColumnMeta {
                             name: c.name().to_string(),
-                            type_name: oids.get(i).map(|&oid| type_name(oid)).unwrap_or_default(),
+                            type_name: types.get(i).map(type_name).unwrap_or_default(),
                             origin: origins.get(i).cloned().flatten(),
                         })
                         .collect();
                     let decoders = (0..columns.len())
-                        .map(|i| oids.get(i).map_or(Decoder::Text, |&o| Decoder::for_oid(o)))
+                        .map(|i| types.get(i).map_or(Decoder::Text, |t| Decoder::for_oid(t.oid())))
                         .collect();
-                    emit(sink, ScriptEvent::Meta { result_index: first_index, columns: columns.clone() }).await;
+                    emit(
+                        sink,
+                        ScriptEvent::Meta {
+                            result_index: first_index,
+                            columns: columns.clone(),
+                            statement: stmt.into(),
+                        },
+                    )
+                    .await;
                     let width = columns.len();
                     set = Some((columns, decoders, ChunkBuilder::new(width, batch_rows.min(1024)), 0));
                 }
                 Some(Ok(SimpleQueryMessage::Row(row))) => {
                     let Some((columns, decoders, builder, rows)) = set.as_mut() else { continue };
-                    for (i, decoder) in decoders.iter().enumerate() {
-                        decoder.push(row.get(i), &local, builder);
+                    // After a SET client_encoding, like a LATIN1 dump's, the server's text may not be UTF-8.
+                    let decoded = decoders.iter().enumerate().try_for_each(|(i, decoder)| {
+                        decoder.push(row.try_get(i)?, &local, builder);
+                        Ok(())
+                    });
+                    if let Err(err) = decoded {
+                        let summary = close_set(set.take(), first_index, sink, started).await;
+                        self.send_notices(first_index, sink).await;
+                        return fail(decode_error(&err), summary).await;
                     }
                     builder.end_row();
                     *rows += 1;

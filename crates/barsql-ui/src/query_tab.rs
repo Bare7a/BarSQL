@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use barsql_app::{EditorTab, RunEvent};
-use barsql_core::{ConnectionConfig, SavedQuery};
+use barsql_core::{ConnectionConfig, DatabaseInfo, SavedQuery, scope};
 use barsql_sql::lang::{self, TxnControl, detect_transaction_control};
 use barsql_sql::params::{find_params, param_names, substitute};
 use barsql_sql::{is_read_only, split_statements, unbounded_writes};
@@ -14,10 +14,10 @@ use gpui_kit::component::input::{
     Editor, EditorMode, EditorState, GoToDefinition, InputEvent, RangeDecoration, RangeDecorationCollection,
     RangeDecorationStyle, Replace, Search, SelectAll,
 };
-use gpui_kit::component::menu::DropdownMenu;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, InteractiveElementExt as _, RopeExt, h_flex, v_flex,
+    ActiveTheme, Disableable, Icon, IconName, InteractiveElementExt as _, RopeExt, Sizable, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -25,14 +25,15 @@ use lsp_types::{Diagnostic, DiagnosticSeverity, ShowDocumentParams};
 
 use crate::actions::{
     BeginTransaction, CommitTransaction, ExplainAnalyze, ExplainQuery, FormatQuery, RenameSavedQuery,
-    RollbackTransaction, RunAll, RunSelection, SaveQuery, TriggerSuggest,
+    RollbackTransaction, RunAll, RunSelection, SaveQuery, SaveQueryAs, TriggerSuggest,
 };
 use crate::completion::{self, Completion};
 use crate::context_menu::{self, Entry};
+use crate::database_pane;
 use crate::dialogs::{self, Confirm, Prompt};
 use crate::editor_commands::{self, CopyLine, CutLine, PasteLine, SelectAllOccurrences, ToggleComment};
-use crate::form::ToolButton;
-use crate::grid::{RowRef, copy};
+use crate::form::{self, ToolButton};
+use crate::grid::{Grid, RowRef, copy};
 use crate::hover_card::HoverCard;
 use crate::i18n::{I18n, t, t_count, t_with};
 use crate::occurrences::{self, OccurrenceMarks};
@@ -43,7 +44,7 @@ use crate::scrollbars::ScrollbarsOnHover as _;
 use crate::spinner::ProgressLine;
 use crate::sql_language::{self, SqlDefinitions, SqlLanguage, linked_table, lsp_range};
 use crate::status_bar::Caret;
-use crate::tokens::{ICON_XS, RADIUS, TEXT_XS, TINT, TINT_BORDER};
+use crate::tokens::{DOT_SM, ICON_XS, RADIUS, STRIP, TEXT_SM, TEXT_XS, TINT, TINT_BORDER};
 use crate::{params_dialog, shortcuts, state, theme};
 
 const EDITOR_CONTEXT: &str = "QueryEditor CodeEditor";
@@ -55,8 +56,25 @@ const FLASH: Duration = Duration::from_millis(500);
 // Results pane share of the tab in percent, as (default, min, max).
 const RESULTS_SHARE: (f32, f32, f32) = (40., 15., 70.);
 
-// Room left of the line numbers for the run glyphs.
-const GLYPH_MARGIN_REM: f32 = 1.077;
+// The run glyphs' column, this far into the gutter, so a hovered glyph's square lines up with the Run button above.
+const GLYPH_INSET: Pixels = px(3.);
+
+// The run glyphs' column width. It grows with the editor's text.
+fn glyph_strip(cx: &App) -> Pixels {
+    px((theme::editor_font_size(cx) * 1.25).round())
+}
+
+// GPUI Kit keeps room for three digits of line numbers, right-aligned, so a shorter count leaves some of it empty.
+// The strip it reserves for the glyphs gives that back, so the numbers start just after the glyphs at any count.
+fn sync_glyph_strip(editor: &Entity<EditorState>, window: &Window, cx: &mut App) {
+    let digits = editor.read(cx).text().lines_len().max(1).ilog10() as usize + 1;
+    let text_system = window.text_system();
+    let font_id = text_system.resolve_font(&font(cx.theme().mono_font_family.clone()));
+    let size = px(theme::editor_font_size(cx));
+    let digit = ('0'..='9').map(|d| text_system.layout_width(font_id, size, d)).fold(px(0.), Pixels::max);
+    let strip = (GLYPH_INSET + glyph_strip(cx) - digit * 3usize.saturating_sub(digits) as f32).max(px(0.));
+    editor.update(cx, |state, cx| state.set_gutter_decorations_width(strip, cx));
+}
 
 // Shared by every query tab and kept for the session only.
 struct ResultsShare(f32);
@@ -126,10 +144,19 @@ pub enum QueryTabEvent {
     RunFinished,
     // For the JSON row panel.
     FocusedRowChanged,
-    // Go to Definition on a table, or on a column of it.
-    OpenTable { schema: String, table: String },
+    // Go to Definition on a table, or on a column of it, or a foreign key's jump to the row it references.
+    OpenTable { schema: String, table: String, filter: Option<String> },
+    // Now runs on another database of its connection.
+    Moved,
     // The statement to draw as relational algebra, in a tab of its own.
     OpenAlgebra { sql: String, offset: usize },
+}
+
+#[derive(PartialEq)]
+enum Disk {
+    // The file's new text, while the tab has unsaved edits.
+    Changed(String),
+    Gone,
 }
 
 pub struct QueryTab {
@@ -140,9 +167,12 @@ pub struct QueryTab {
     color: String,
     saved_query_id: String,
     saved_sql_baseline: String,
+    // A shared file that changed or went away under the tab.
+    disk: Option<Disk>,
     editor: Entity<EditorState>,
     completion: Entity<Completion<EditorMode>>,
     hover: Entity<HoverCard>,
+    language: Rc<SqlLanguage>,
     _occurrences: Entity<OccurrenceMarks>,
     flash: RangeDecorationCollection,
     // What a relational algebra tab has picked.
@@ -185,8 +215,15 @@ impl QueryTab {
     pub fn new(tab: EditorTab, connection: ConnectionConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let sql = tab.sql;
         let language = Rc::new(SqlLanguage::new(connection.id.clone(), connection.driver.clone()));
-        let editor = cx
-            .new(|cx| EditorState::new(window, cx).language("sql").line_number(true).folding(true).default_value(sql));
+        let highlight = crate::syntax::sql_language(&connection.driver);
+        let editor = cx.new(|cx| {
+            let mut state =
+                EditorState::new(window, cx).language(highlight).line_number(true).folding(true).default_value(sql);
+            // An empty collection still reserves the strip.
+            state.create_gutter_decorations_collection(Vec::new(), cx);
+            state
+        });
+        sync_glyph_strip(&editor, window, cx);
         let hover = cx.new(|cx| HoverCard::new(editor.clone(), language.clone(), cx));
         let this = cx.weak_entity();
         editor.update(cx, |state, _| {
@@ -196,10 +233,10 @@ impl QueryTab {
             // A table link opens the table. Anything else is a place in this text.
             lsp.show_document = Some(Rc::new(move |params: &ShowDocumentParams, _: &mut Window, cx: &mut App| {
                 let Some((schema, table)) = linked_table(&params.uri) else { return false };
-                this.update(cx, |_, cx| cx.emit(QueryTabEvent::OpenTable { schema, table })).is_ok()
+                this.update(cx, |_, cx| cx.emit(QueryTabEvent::OpenTable { schema, table, filter: None })).is_ok()
             }));
         });
-        let completion = cx.new(|cx| Completion::new(editor.clone(), Some(language), window, cx));
+        let completion = cx.new(|cx| Completion::new(editor.clone(), Some(language.clone()), window, cx));
         let occurrences = cx.new(|cx| OccurrenceMarks::new(&editor, cx));
         let flash = editor.update(cx, |state, cx| state.create_range_decorations_collection(Vec::new(), cx));
         let marks = editor.update(cx, |state, cx| state.create_range_decorations_collection(Vec::new(), cx));
@@ -215,6 +252,7 @@ impl QueryTab {
         let subscriptions = vec![
             cx.subscribe_in(&editor, window, |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Change) {
+                    sync_glyph_strip(&this.editor, window, cx);
                     this.query_error = None;
                     this.schedule_diagnostics(window, cx);
                     cx.emit(QueryTabEvent::Edited);
@@ -234,6 +272,11 @@ impl QueryTab {
                     this.sync_transaction(*failed, cx);
                     cx.notify();
                 }
+                ResultsEvent::OpenTable { schema, table, filter } => {
+                    let (schema, table, filter) = (schema.clone(), table.clone(), Some(filter.clone()));
+                    cx.emit(QueryTabEvent::OpenTable { schema, table, filter });
+                }
+                ResultsEvent::Stop => this.cancel(cx),
             }),
             cx.observe_global_in::<Schemas>(window, |this, window, cx| this.schedule_diagnostics(window, cx)),
             cx.observe_global_in::<I18n>(window, |this, window, cx| this.schedule_diagnostics(window, cx)),
@@ -248,9 +291,11 @@ impl QueryTab {
             color: tab.color,
             saved_query_id: tab.saved_query_id,
             saved_sql_baseline: tab.saved_sql_baseline,
+            disk: None,
             editor,
             completion,
             hover,
+            language,
             _occurrences: occurrences,
             flash,
             marks,
@@ -269,6 +314,10 @@ impl QueryTab {
 
     pub fn focused_row(&self, cx: &App) -> Option<RowRef> {
         self.results.read(cx).focused_row(cx)
+    }
+
+    pub fn shown_grid(&self, cx: &App) -> Option<Entity<Grid>> {
+        self.results.read(cx).shown_grid().cloned()
     }
 
     pub fn results_focus(&self, cx: &App) -> Option<FocusHandle> {
@@ -338,13 +387,82 @@ impl QueryTab {
         !self.saved_query_id.is_empty() && *self.sql(cx) != *self.saved_sql_baseline
     }
 
+    fn set_disk(&mut self, disk: Option<Disk>, cx: &mut Context<Self>) {
+        if self.disk != disk {
+            self.disk = disk;
+            cx.notify();
+        }
+    }
+
     // Takes edits like name, colour or read-only. A changed driver is ignored, though the results drop their edits.
+    // Another id is another database of the same connection, so suggestions follow it.
     pub fn set_connection(&mut self, connection: ConnectionConfig, cx: &mut Context<Self>) {
         self.results.update(cx, |results, cx| results.set_connection(connection.clone(), cx));
         if connection.driver == self.connection.driver {
+            if connection.id != self.connection.id {
+                self.language.set_connection_id(connection.id.clone());
+                schema::ensure_loaded(&connection.id, connection.driver.clone(), cx);
+            }
             self.connection = connection;
         }
         cx.notify();
+    }
+
+    // An open transaction or staged edits keep the tab where it is.
+    pub(crate) fn movable(&self, cx: &App) -> bool {
+        self.txn == TxnState::Idle && !self.has_result_edits(cx) && self.running.is_none()
+    }
+
+    pub(crate) fn move_to_database(&mut self, name: &str, cx: &mut Context<Self>) {
+        let connections = state::bar(cx).list_connections();
+        let Some(base) = connections.iter().find(|c| c.id == scope::base_id(&self.connection.id)) else { return };
+        let target = base.in_database(name);
+        if target.id == self.connection.id || !self.movable(cx) {
+            return;
+        }
+        self.set_connection(target, cx);
+        self.results.update(cx, |results, cx| results.clear(cx));
+        cx.emit(QueryTabEvent::Moved);
+        cx.emit(QueryTabEvent::Edited);
+    }
+
+    fn database_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.connection.shows_all_databases() {
+            return None;
+        }
+        let current = self.connection.scoped_database().unwrap_or_else(|| self.connection.default_database());
+        let base = scope::base_id(&self.connection.id).to_string();
+        let listed: Option<Vec<DatabaseInfo>> = database_pane::listed(cx, &base).map(<[_]>::to_vec);
+        if listed.is_none() {
+            database_pane::ensure_listed(&base, cx);
+        }
+        let movable = self.movable(cx);
+        let tab = cx.entity().downgrade();
+        let picker = Button::new("tab-database")
+            .debug_selector(|| "tab-database".into())
+            .ghost()
+            .tool(Icon::new(Lucide::Database), ICON_XS, current.clone())
+            .tooltip(t(cx, if movable { "editor.moveToDatabase" } else { "editor.databaseBusy" }))
+            .disabled(!movable)
+            .dropdown_menu(move |mut menu, _, cx| {
+                let Some(listed) = listed.as_ref().filter(|listed| !listed.is_empty()) else {
+                    let key = if listed.is_some() { "connection.noDatabases" } else { "connection.loadingDatabases" };
+                    return menu.item(PopupMenuItem::new(t(cx, key)).disabled(true));
+                };
+                for db in listed.iter().filter(|db| !db.system || db.name == current) {
+                    let (tab, name) = (tab.clone(), db.name.clone());
+                    menu = menu.item(
+                        PopupMenuItem::new(db.name.clone())
+                            .checked(db.name == current)
+                            .disabled(!db.can_connect)
+                            .on_click(move |_, _, cx| {
+                                let _ = tab.update(cx, |tab, cx| tab.move_to_database(&name, cx));
+                            }),
+                    );
+                }
+                menu
+            });
+        Some(picker.into_any_element())
     }
 
     pub fn has_result_edits(&self, cx: &App) -> bool {
@@ -367,21 +485,55 @@ impl QueryTab {
         self.link(saved, saved.sql.clone(), cx);
     }
 
-    fn link(&mut self, saved: &SavedQuery, baseline: String, cx: &mut Context<Self>) {
+    // A clean tab reloads; one with edits asks, unless they already match. None is a deleted or moved file.
+    pub fn follow_file(&mut self, saved: Option<&SavedQuery>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(saved) = saved else { return self.set_disk(Some(Disk::Gone), cx) };
+        let lf = |text: &str| text.replace("\r\n", "\n");
+        if lf(&self.saved_sql_baseline) == saved.sql {
+            return self.set_disk(None, cx);
+        }
+        let text = self.sql(cx).to_string();
+        if text == self.saved_sql_baseline {
+            self.load_saved(saved, window, cx);
+        } else if lf(&text) == saved.sql {
+            self.adopt(text, cx);
+        } else {
+            self.set_disk(Some(Disk::Changed(saved.sql.clone())), cx);
+        }
+    }
+
+    // The file now holds `sql`.
+    fn adopt(&mut self, sql: String, cx: &mut Context<Self>) {
+        self.saved_sql_baseline = sql;
+        self.disk = None;
+        cx.emit(QueryTabEvent::Edited);
+        cx.notify();
+    }
+
+    // After a rename or move, which can change the id.
+    pub fn relink(&mut self, saved: &SavedQuery, cx: &mut Context<Self>) {
         self.saved_query_id = saved.id.clone();
-        self.saved_sql_baseline = baseline;
+        self.disk = None;
         self.set_title(saved.name.clone().into(), cx);
+    }
+
+    fn link(&mut self, saved: &SavedQuery, baseline: String, cx: &mut Context<Self>) {
+        self.saved_sql_baseline = baseline;
+        self.relink(saved, cx);
     }
 
     // A linked tab updates its saved query. Any other tab asks for a name and gets linked.
     pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let sql = self.sql(cx).to_string();
-        if !self.saved_query_id.is_empty() {
-            self.persist(sql, window, cx);
-            return;
+        if self.saved_query_id.is_empty() {
+            return self.save_as(window, cx);
         }
-        let this = cx.entity().downgrade();
-        let baseline = sql.clone();
+        let sql = self.sql(cx).to_string();
+        self.persist(sql, window, cx);
+    }
+
+    pub fn save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sql = self.sql(cx).to_string();
+        let (this, baseline) = (cx.entity().downgrade(), sql.clone());
         saved_queries::save_as_new(self.connection.id.clone(), sql, window, cx, move |saved, _, cx| {
             let _ = this.update(cx, |tab, cx| tab.link(&saved, baseline.clone(), cx));
         });
@@ -396,13 +548,14 @@ impl QueryTab {
             sql: sql.clone(),
             created_at,
             updated_at: String::new(),
+            folder_id: saved_queries::folder_of(&self.saved_query_id).unwrap_or_default().to_string(),
         };
         match state::bar(cx).save_saved_query(query) {
-            Ok(_) => {
-                self.saved_sql_baseline = sql;
+            Ok(saved) => {
+                saved_queries::repin(&self.saved_query_id, &saved.id, cx);
+                self.saved_query_id = saved.id;
                 saved_queries::refresh(cx);
-                cx.emit(QueryTabEvent::Edited);
-                cx.notify();
+                self.adopt(sql, cx);
                 true
             }
             Err(error) => {
@@ -456,8 +609,9 @@ impl QueryTab {
         let Some(previous) = saved_queries::get(cx, &self.saved_query_id).cloned() else { return };
         match state::bar(cx).save_saved_query(SavedQuery { name, ..previous }) {
             Ok(saved) => {
+                saved_queries::repin(&self.saved_query_id, &saved.id, cx);
                 saved_queries::refresh(cx);
-                self.set_title(saved.name.into(), cx);
+                self.relink(&saved, cx);
             }
             Err(error) => saved_queries::failed(error.message, "errors.renameQueryFailed", window, cx),
         }
@@ -485,8 +639,11 @@ impl QueryTab {
         });
     }
 
+    // A schema the text names loads its tables, and no table is flagged until they're in.
     fn refresh_diagnostics(&mut self, cx: &mut Context<Self>) {
-        let catalog = schema::catalog(cx, &self.connection.id);
+        let named = lang::qualifiers(&self.sql(cx), Some(&self.connection.driver));
+        let loading = !schema::load_named_schemas(&self.connection.id, &named, cx).is_empty();
+        let catalog = schema::catalog(cx, &self.connection.id).filter(|_| !loading);
         let labels = cx.global::<I18n>().sql_labels();
         let query_error = self.query_error.clone();
         self.editor.update(cx, |state, cx| {
@@ -627,55 +784,67 @@ impl QueryTab {
         if let Some(statement) = at_cursor {
             let base = statement.text.as_ptr() as usize - sql.as_ptr() as usize;
             let text = statement.text.to_string();
+            if self.running.is_none() {
+                self.flash(base..base + text.len(), cx);
+            }
             self.run_sql(text, base, window, cx);
         }
     }
 
-    // Glyphs go in paint because the editor lays itself out in paint and this sibling paints after it.
+    // A glyph sits in the gutter's strip before the line numbers, on the line where its statement's code starts. The
+    // editor comes first in the tree, so its prepaint has laid out this frame's lines.
     fn run_glyphs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let editor = self.editor.clone();
         let tab = cx.entity().downgrade();
         let running = self.running.is_some();
         let driver = self.connection.driver.clone();
         let accent = cx.theme().primary;
+        let (mono, font_size) = (font(cx.theme().mono_font_family.clone()), px(theme::editor_font_size(cx)));
+        let width = glyph_strip(cx);
         canvas(
-            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
-            move |bounds, hitbox, window, cx| {
+            move |bounds, window, cx| {
                 let state = editor.read(cx);
-                let Some(line_height) = state.line_height() else { return };
-                let sql = state.value().to_string();
+                let line_height = state.line_height()?;
+                // The capitals' height, and their baseline's offset in a row, as GPUI places a line's text.
+                let text_system = window.text_system();
+                let font_id = text_system.resolve_font(&mono);
+                let (ascent, descent) =
+                    (text_system.ascent(font_id, font_size), text_system.descent(font_id, font_size).abs());
+                let caps = ((line_height - ascent - descent) / 2. + ascent, text_system.cap_height(font_id, font_size));
+                let left = state.input_bounds().left() + GLYPH_INSET;
+                let strip = Bounds::from_corners(point(left, bounds.top()), point(left + width, bounds.bottom()));
+                let (sql, text) = (state.value(), state.text());
                 let mut glyphs: Vec<(usize, Bounds<Pixels>)> = Vec::new();
                 for statement in lang::parse_statements(&sql, Some(&driver)) {
                     if glyphs.last().is_some_and(|(line, _)| *line == statement.run_line) {
                         continue;
                     }
-                    let offset = statement.text.as_ptr() as usize - sql.as_ptr() as usize;
-                    let Some(at) = state.range_to_bounds(&(offset..offset)) else { continue };
-                    let rect = Bounds::new(point(bounds.left(), at.top()), size(bounds.size.width, line_height));
-                    if rect.bottom() > bounds.top() && rect.top() < bounds.bottom() {
-                        glyphs.push((statement.run_line, rect));
+                    let start = text.line_start_offset(statement.run_line - 1);
+                    let Some(at) = state.range_to_bounds(&(start..start)) else { continue };
+                    let row = Bounds::new(point(strip.left(), at.top()), size(width, line_height));
+                    if row.bottom() > bounds.top() && row.top() < bounds.bottom() {
+                        glyphs.push((statement.run_line, row));
                     }
                 }
+                Some((window.insert_hitbox(strip, HitboxBehavior::Normal), glyphs, caps))
+            },
+            move |bounds, prepaint, window, _| {
+                let Some((hitbox, glyphs, caps)) = prepaint else { return };
                 let hovered = (!running && hitbox.is_hovered(window))
-                    .then(|| glyphs.iter().position(|(_, rect)| rect.contains(&window.mouse_position())))
+                    .then(|| glyphs.iter().position(|(_, row)| row.contains(&window.mouse_position())))
                     .flatten();
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    let (width, height) = (px(7.), px(8.));
-                    for (ix, (_, rect)) in glyphs.iter().enumerate() {
+                    for (ix, (_, row)) in glyphs.iter().enumerate() {
+                        let hover = hovered == Some(ix);
                         let opacity = if running {
                             0.2
-                        } else if hovered == Some(ix) {
+                        } else if hover {
                             1.
                         } else {
-                            0.35
+                            0.6
                         };
-                        let x = rect.right() - width - px(1.);
-                        let y = rect.top() + (rect.size.height - height) / 2.;
-                        let mut path = Path::new(point(x, y));
-                        path.line_to(point(x, y + height));
-                        path.line_to(point(x + width, y + height / 2.));
-                        path.line_to(point(x, y));
-                        window.paint_path(path, accent.opacity(opacity));
+                        let hover = hover.then(|| accent.opacity(0.16));
+                        paint_run_glyph(*row, caps, accent.opacity(opacity), hover, window);
                     }
                 });
                 if hovered.is_some() {
@@ -705,10 +874,7 @@ impl QueryTab {
             },
         )
         .absolute()
-        .top_0()
-        .bottom_0()
-        .left_0()
-        .w(rems(GLYPH_MARGIN_REM))
+        .inset_0()
     }
 
     fn run_sql(&mut self, sql: String, base: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -798,7 +964,8 @@ impl QueryTab {
         let (title, description) = match every_row {
             Some(description) => (t(cx, "safety.everyRowTitle"), description),
             None if connection.confirm_changes && !is_read_only(&connection.driver, sql) => {
-                let name = [("name", connection.name.as_str())];
+                let label = connection.label();
+                let name = [("name", label.as_str())];
                 (t_with(cx, "safety.changesTitle", &name), t_with(cx, "safety.changesDescription", &name))
             }
             None => return None,
@@ -863,12 +1030,15 @@ impl QueryTab {
                 }
             }
         });
-        self.running = Some(Running { started: Instant::now(), _work: work, _tick: tick });
+        let started = Instant::now();
+        self.results.update(cx, |results, cx| results.set_running(Some(started), cx));
+        self.running = Some(Running { started, _work: work, _tick: tick });
         cx.notify();
     }
 
     fn finish_run(&mut self, failed: bool, cx: &mut Context<Self>) {
         self.running = None;
+        self.results.update(cx, |results, cx| results.set_running(None, cx));
         self.sync_transaction(failed, cx);
         cx.emit(QueryTabEvent::RunFinished);
         // A tab opened while the server was down gets its schema once a run gets through.
@@ -1026,10 +1196,13 @@ impl QueryTab {
         let work = cx.spawn_in(window, async move |this, cx| {
             let result = plan.await;
             let _ = this.update(cx, |this, cx| {
-                this.results.update(cx, |results, cx| match result {
-                    Some(Ok(plan)) => results.show_plan(plan, cx),
-                    Some(Err(error)) => results.show_error(error, cx),
-                    None => {}
+                this.results.update(cx, |results, cx| {
+                    match result {
+                        Some(Ok(plan)) => results.show_plan(plan, cx),
+                        Some(Err(error)) => results.show_error(error, cx),
+                        None => {}
+                    }
+                    results.set_running(None, cx);
                 });
                 this.running = None;
                 cx.notify();
@@ -1046,6 +1219,55 @@ impl QueryTab {
             Some(rows) if rows > 0 => t_count(cx, "app.statusStreaming", rows as i64, &[("seconds", &seconds)]),
             _ => t_with(cx, "app.statusRunning", &[("seconds", &seconds)]),
         })
+    }
+
+    fn disk_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let changed = matches!(self.disk.as_ref()?, Disk::Changed(_));
+        let theme = cx.theme().clone();
+        let message = t(cx, if changed { "editor.changedOnDisk" } else { "editor.goneFromDisk" });
+        let bar = h_flex()
+            .debug_selector(|| "disk-changed".into())
+            .flex_none()
+            .gap(rems(0.462))
+            .px(rems(0.769))
+            .py(rems(0.308))
+            .bg(theme.warning.opacity(TINT))
+            .border_b_1()
+            .border_color(theme.warning.opacity(TINT_BORDER))
+            .text_size(TEXT_SM)
+            .child(Icon::new(IconName::TriangleAlert).size(ICON_XS).text_color(theme.warning))
+            .child(div().flex_1().min_w_0().truncate().child(message))
+            .when(changed, |bar| {
+                bar.child(
+                    Button::new("disk-reload")
+                        .debug_selector(|| "disk-reload".into())
+                        .small()
+                        .label(t(cx, "editor.reloadFromDisk"))
+                        .on_click(cx.listener(|this, _, window, cx| this.reload_from_disk(window, cx))),
+                )
+                .child(
+                    Button::new("disk-keep")
+                        .debug_selector(|| "disk-keep".into())
+                        .small()
+                        .ghost()
+                        .label(t(cx, "editor.keepMine"))
+                        .on_click(cx.listener(|this, _, _, cx| this.keep_mine(cx))),
+                )
+            });
+        Some(bar)
+    }
+
+    fn reload_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Disk::Changed(sql)) = self.disk.take() else { return };
+        self.set_sql(sql.clone(), window, cx);
+        self.adopt(sql, cx);
+    }
+
+    // The next save overwrites the file's new version.
+    fn keep_mine(&mut self, cx: &mut Context<Self>) {
+        if let Some(Disk::Changed(sql)) = self.disk.take() {
+            self.adopt(sql, cx);
+        }
     }
 
     // Run and Run all lead, then Explain with Explain analyze in its menu, then saving. Stop stands in for both runs
@@ -1097,13 +1319,7 @@ impl QueryTab {
                     .on_click(cx.listener(|this, _, _, cx| this.show_algebra(cx))),
             )
             .child(div().w(px(1.)).h(rems(1.231)).mx(rems(0.154)).bg(theme.border))
-            .child(
-                Button::new("save-query")
-                    .debug_selector(|| "save-query".into())
-                    .tool(Icon::new(Lucide::Bookmark), ICON_XS, t(cx, save))
-                    .tooltip(hint(save_hint, "saveQuery", cx))
-                    .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
-            )
+            .child(self.save_button(save, save_hint, cx))
             .when(linked, |el| {
                 el.child(
                     Button::new("rename-query")
@@ -1117,7 +1333,7 @@ impl QueryTab {
         h_flex()
             .debug_selector(|| "query-toolbar".into())
             .flex_none()
-            .h(rems(3.077))
+            .h(STRIP)
             .px(rems(0.769))
             .gap(rems(0.462))
             .justify_between()
@@ -1125,7 +1341,54 @@ impl QueryTab {
             .border_b_1()
             .border_color(theme.border)
             .child(left)
-            .child(self.transaction_controls(cx))
+            .child(h_flex().gap(rems(0.462)).children(self.database_picker(cx)).child(self.transaction_controls(cx)))
+    }
+
+    // A linked tab's caret offers Save as.
+    fn save_button(&self, label: &str, tooltip: &str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let save = Button::new("save-query")
+            .debug_selector(|| "save-query".into())
+            .tool(Icon::new(Lucide::Bookmark), ICON_XS, t(cx, label))
+            .tooltip(hint(tooltip, "saveQuery", cx))
+            .on_click(cx.listener(|this, _, window, cx| this.save(window, cx)));
+        if self.saved_query_id.is_empty() {
+            return save.into_any_element();
+        }
+        let items: Vec<(&'static str, Box<dyn Action>)> =
+            vec![("editor.update", Box::new(SaveQuery)), ("editor.saveAs", Box::new(SaveQueryAs))];
+        self.split_button(save, "save-menu", t(cx, "editor.saveOptions"), false, items, cx)
+    }
+
+    // The caret's items act on the editor.
+    fn split_button(
+        &self,
+        main: Button,
+        caret: &'static str,
+        tooltip: SharedString,
+        disabled: bool,
+        items: Vec<(&'static str, Box<dyn Action>)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tab = cx.entity().downgrade();
+        h_flex()
+            .child(main.rounded_tr(px(0.)).rounded_br(px(0.)))
+            .child(
+                Button::new(caret)
+                    .debug_selector(move || caret.into())
+                    .tool_icon(Icon::new(IconName::ChevronDown), ICON_XS)
+                    .px(rems(0.308))
+                    .rounded_tl(px(0.))
+                    .rounded_bl(px(0.))
+                    .border_l_0()
+                    .tooltip(tooltip)
+                    .disabled(disabled)
+                    .dropdown_menu(move |menu, _, cx| {
+                        let focus = tab.upgrade().map(|tab| tab.read(cx).editor.read(cx).focus_handle(cx));
+                        let menu = menu.when_some(focus, |menu, focus| menu.action_context(focus));
+                        items.iter().fold(menu, |menu, (key, action)| menu.menu(t(cx, key), action.boxed_clone()))
+                    }),
+            )
+            .into_any_element()
     }
 
     // Explain, and a caret for Explain analyze where the engine has one. Without it the caret would only repeat the
@@ -1141,27 +1404,9 @@ impl QueryTab {
         if !self.can_analyze() {
             return explain.into_any_element();
         }
-        let tab = cx.entity().downgrade();
-        h_flex()
-            .child(explain.rounded_tr(px(0.)).rounded_br(px(0.)))
-            .child(
-                Button::new("explain-menu")
-                    .debug_selector(|| "explain-menu".into())
-                    .tool_icon(Icon::new(IconName::ChevronDown), ICON_XS)
-                    .px(rems(0.308))
-                    .rounded_tl(px(0.))
-                    .rounded_bl(px(0.))
-                    .border_l_0()
-                    .tooltip(t(cx, "editor.explainOptions"))
-                    .disabled(running)
-                    .dropdown_menu(move |menu, _, cx| {
-                        let focus = tab.upgrade().map(|tab| tab.read(cx).editor.read(cx).focus_handle(cx));
-                        menu.when_some(focus, |menu, focus| menu.action_context(focus))
-                            .menu(t(cx, "editor.explain"), Box::new(ExplainQuery))
-                            .menu(t(cx, "editor.explainAnalyze"), Box::new(ExplainAnalyze))
-                    }),
-            )
-            .into_any_element()
+        let items: Vec<(&'static str, Box<dyn Action>)> =
+            vec![("editor.explain", Box::new(ExplainQuery)), ("editor.explainAnalyze", Box::new(ExplainAnalyze))];
+        self.split_button(explain, "explain-menu", t(cx, "editor.explainOptions"), running, items, cx)
     }
 
     fn can_begin(&self) -> bool {
@@ -1193,8 +1438,8 @@ impl QueryTab {
                 };
                 el.child(
                     h_flex()
-                        .gap_1p5()
-                        .h(rems(1.692))
+                        .gap(rems(0.385))
+                        .h(rems(form::TOOL_REM))
                         .px(rems(0.615))
                         .rounded(RADIUS)
                         .text_size(TEXT_XS)
@@ -1202,7 +1447,7 @@ impl QueryTab {
                         .bg(color.opacity(TINT))
                         .border_1()
                         .border_color(color.opacity(TINT_BORDER))
-                        .child(div().size(px(6.)).rounded_full().bg(color))
+                        .child(div().size(DOT_SM).rounded_full().bg(color))
                         .child(t(cx, key)),
                 )
                 .child(
@@ -1229,6 +1474,55 @@ impl QueryTab {
 }
 
 impl EventEmitter<QueryTabEvent> for QueryTab {}
+
+// A play triangle with rounded corners, centred in its row of the strip and on the line's capitals, on a faint square
+// while hovered. `caps` is their baseline's offset in the row and their height. It's placed in device pixels, as text
+// is: GPUI rounds a baseline to the nearest one, halves toward zero.
+fn paint_run_glyph(row: Bounds<Pixels>, caps: (Pixels, Pixels), color: Hsla, hover: Option<Hsla>, window: &mut Window) {
+    let scale = window.scale_factor();
+    let (device, logical) = (|value: Pixels| f32::from(value) * scale, |value: f32| px(value / scale));
+    let baseline = (device(row.top() + caps.0) - 0.5).ceil();
+    let height = device(row.size.height * 0.4).round();
+    let width = (height * 0.9).round();
+    let top = (baseline - device(caps.1) / 2. - height / 2.).round();
+    // The square is whole pixels, so its edges stay sharp. Of the room the triangle leaves across it, the odd pixel
+    // goes before the base, as the tip's side looks emptier.
+    let pad = (3. * scale).round();
+    let side = height + 2. * pad;
+    let back_left = (device(row.center().x) - side / 2.).round();
+    let left = back_left + ((side - width) / 2.).ceil();
+    if let Some(hover) = hover {
+        let back = Bounds::new(point(logical(back_left), logical(top - pad)), size(logical(side), logical(side)));
+        window.paint_quad(fill(back, hover).corner_radii(px(4.)));
+    }
+    let (left, right, top, bottom) = (logical(left), logical(left + width), logical(top), logical(top + height));
+    let middle = (top + bottom) / 2.;
+    let corners = [point(left, top), point(right, middle), point(left, bottom)];
+    if let Ok(path) = rounded_triangle(corners, f32::from(bottom - top) * 0.18).build() {
+        window.paint_path(path, color);
+    }
+}
+
+// One fill, so a translucent color stays even where the rounded corners meet the sides.
+fn rounded_triangle(corners: [Point<Pixels>; 3], radius: f32) -> PathBuilder {
+    let at = |p: Point<Pixels>| (f32::from(p.x), f32::from(p.y));
+    let toward = |(x, y): (f32, f32), (to_x, to_y): (f32, f32)| {
+        let t = (radius / (to_x - x).hypot(to_y - y)).min(0.5);
+        point(px(x + (to_x - x) * t), px(y + (to_y - y) * t))
+    };
+    let mut path = PathBuilder::fill();
+    for ix in 0..3 {
+        let (prev, corner, next) = (at(corners[(ix + 2) % 3]), at(corners[ix]), at(corners[(ix + 1) % 3]));
+        if ix == 0 {
+            path.move_to(toward(corner, prev));
+        } else {
+            path.line_to(toward(corner, prev));
+        }
+        path.curve_to(toward(corner, next), corners[ix]);
+    }
+    path.close();
+    path
+}
 
 // A toolbar tooltip with the action's current shortcut.
 fn hint(key: &str, shortcut: &str, cx: &App) -> SharedString {
@@ -1278,8 +1572,10 @@ fn editor_menu(
 }
 
 impl Render for QueryTab {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let font_size = px(theme::editor_font_size(cx));
+        // Before the editor lays out this frame, so a new text size moves its text once.
+        sync_glyph_strip(&self.editor, window, cx);
         v_flex()
             .size_full()
             .on_action(cx.listener(|this, _: &RunSelection, window, cx| this.run_selection(window, cx)))
@@ -1289,6 +1585,7 @@ impl Render for QueryTab {
             .on_action(cx.listener(|this, _: &FormatQuery, window, cx| this.format(window, cx)))
             .on_action(cx.listener(|this, _: &TriggerSuggest, window, cx| this.suggest(window, cx)))
             .on_action(cx.listener(|this, _: &SaveQuery, window, cx| this.save(window, cx)))
+            .on_action(cx.listener(|this, _: &SaveQueryAs, window, cx| this.save_as(window, cx)))
             .on_action(cx.listener(|this, _: &RenameSavedQuery, window, cx| this.rename_saved(window, cx)))
             // Only while they apply, so the command palette offers just these.
             .when(self.can_begin(), |el| {
@@ -1313,6 +1610,7 @@ impl Render for QueryTab {
                 }
             }))
             .child(self.toolbar(cx))
+            .children(self.disk_bar(cx))
             .child(
                 completion::handlers(editor_commands::handlers(div(), &self.editor, Some("-- ")), &self.completion)
                     .key_context(if self.completion.read(cx).is_open(cx) { COMPLETING_CONTEXT } else { EDITOR_CONTEXT })
@@ -1324,7 +1622,6 @@ impl Render for QueryTab {
                         Editor::new(&self.editor)
                             .size_full()
                             .bordered(false)
-                            .pl(rems(GLYPH_MARGIN_REM))
                             .text_size(font_size)
                             .context_menu(editor_menu(self.editor.clone(), self.can_analyze()))
                             .on_paste({
@@ -1343,6 +1640,7 @@ impl Render for QueryTab {
             )
             .child(
                 div()
+                    .id("results-pane")
                     .debug_selector(|| "results-pane".into())
                     .relative()
                     .flex_none()
@@ -1360,7 +1658,8 @@ impl Render for QueryTab {
                                 cx.notify();
                             })),
                     )
-                    .when(self.running.is_some(), |el| el.child(ProgressLine)),
+                    .when(!self.idle(cx), |el| el.child(ProgressLine))
+                    .test_support(),
             )
     }
 }
@@ -1400,6 +1699,11 @@ impl QueryTab {
     pub(crate) fn is_running(&self) -> bool {
         self.running.is_some()
     }
+
+    // The run is over and its rows show.
+    pub(crate) fn idle(&self, cx: &App) -> bool {
+        self.running.is_none() && !self.results.read(cx).awaits_keys()
+    }
 }
 
 #[cfg(any(test, feature = "snapshot"))]
@@ -1407,14 +1711,14 @@ impl QueryTab {
     pub(crate) fn in_transaction(&self) -> bool {
         self.txn != TxnState::Idle
     }
+
+    pub(crate) fn editor(&self) -> Entity<EditorState> {
+        self.editor.clone()
+    }
 }
 
 #[cfg(test)]
 impl QueryTab {
-    pub(crate) fn editor(&self) -> Entity<EditorState> {
-        self.editor.clone()
-    }
-
     pub(crate) fn occurrence_marks(&self, cx: &App) -> Vec<Range<usize>> {
         self._occurrences.read(cx).ranges(cx)
     }

@@ -10,11 +10,13 @@ mod completion;
 mod connection_dialog;
 mod connections_panel;
 mod context_menu;
+mod database_pane;
 mod dialogs;
 mod editor_commands;
 mod er_diagram;
 mod export_dialog;
 mod file_dialogs;
+mod filter_syntax;
 mod form;
 mod fuzzy;
 mod grid;
@@ -64,6 +66,8 @@ mod table_tab;
 #[cfg(test)]
 mod test_support;
 mod theme;
+mod theme_files;
+mod theme_picker;
 mod tips_dialog;
 mod title_bar;
 mod toast;
@@ -76,6 +80,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use barsql_app::BarApp;
+use gpui_kit::base::{self, ReduceMotionPreference};
 
 #[derive(Debug, Clone, Default)]
 pub struct LaunchOptions {
@@ -89,8 +94,16 @@ pub struct LaunchOptions {
     pub snapshot_size: Option<(f32, f32)>,
     // Play the README scenes against the forum database, save 1.png to 12.png here and quit.
     pub screenshots: Option<PathBuf>,
+    // Play the demo video's tour, write its frames here and quit.
+    pub demo_video: Option<PathBuf>,
     // Look for a newer release 5 s after launch. Production builds only.
     pub check_updates: bool,
+}
+
+impl LaunchOptions {
+    fn unattended(&self) -> bool {
+        self.snapshot.is_some() || self.screenshots.is_some() || self.demo_video.is_some()
+    }
 }
 
 // Open transactions roll back on quit, best effort within GPUI's quit budget. Servers roll back abandoned
@@ -106,18 +119,18 @@ pub fn run(bar: BarApp, options: LaunchOptions) {
             opener.open_sqlite(&path);
         }
     });
-    // Snapshots and screenshots quit unattended, with nobody to ask.
+    // Snapshots, screenshots and the demo video quit unattended, with nobody to ask.
     #[cfg(target_os = "macos")]
-    if options.snapshot.is_none() && options.screenshots.is_none() {
+    if !options.unattended() {
         system_quit::install();
     }
     app.run(move |cx| {
         gpui_kit::init(cx);
-        if options.screenshots.is_some() {
-            screenshots::begin(cx);
+        if options.screenshots.is_some() || options.demo_video.is_some() {
+            screenshots::begin(options.demo_video.is_some(), cx);
         }
-        // No animations, so dialogs, menus, tooltips and toasts open and close at once.
-        cx.set_reduce_motion(true);
+        // No animations whatever the system says, so dialogs, menus, tooltips and toasts open and close at once.
+        base::set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
         syntax::init();
         assets::load_fonts(cx);
         state::init(bar.clone(), cx);
@@ -125,6 +138,7 @@ pub fn run(bar: BarApp, options: LaunchOptions) {
         system_quit::init(bar.clone(), cx);
         schema::init(cx);
         saved_queries::init(cx);
+        theme_files::init(cx);
         theme::init(cx);
         actions::init(cx);
         grid::init(cx);

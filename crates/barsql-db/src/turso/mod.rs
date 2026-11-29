@@ -10,13 +10,13 @@ mod hrana;
 mod tests;
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use barsql_core::TableStructure;
 use barsql_core::schema::primary_keys;
 use barsql_core::{
     ColumnInfo, ConnectionConfig, ConnectionStatus, ConstraintInfo, DriverType, FunctionList, IndexInfo, ObjectRef,
-    QueryError, RoutineInfo, SchemaInfo, TableInfo, TriggerInfo, Value,
+    QueryError, ReferencingKey, RoutineInfo, SchemaInfo, TableInfo, TriggerInfo, Value,
 };
 use barsql_sql::{first_keyword, strip_leading_comments};
 
@@ -27,7 +27,7 @@ use crate::lite::{LiteRows, LiteSource, LiteValue, catalog, values};
 use crate::script::{self, Buffered, StatementRun, StatementRunner, summary_for_exec, summary_for_rows};
 use crate::ssh::{SshOptions, TunnelSlot};
 use crate::tls::{TlsMode, http_client_config};
-use crate::{Cancel, ChunkBuilder, ColumnMeta};
+use crate::{Cancel, ChunkBuilder, ColumnMeta, join_error};
 use hrana::{
     CursorBatch, CursorBody, CursorEntry, CursorHead, CursorStep, Endpoint, HError, PipelineBody, PipelineOk,
     PipelineRequest, PipelineResponse, PipelineResult, Stmt, StmtResult, request_error,
@@ -67,6 +67,15 @@ enum Protocol {
     V2,
 }
 
+impl Protocol {
+    fn version(self) -> &'static str {
+        match self {
+            Protocol::V3 => "v3",
+            Protocol::V2 => "v2",
+        }
+    }
+}
+
 pub struct TursoEngine {
     options: TursoOptions,
     client: HttpClient,
@@ -87,7 +96,7 @@ fn statement_error(error: HError, stmt: &str) -> QueryError {
 
 impl TursoEngine {
     pub async fn connect(options: TursoOptions) -> Result<Arc<Self>, QueryError> {
-        let tunnel = options.ssh.clone().map(TunnelSlot::new);
+        let tunnel = options.ssh.clone().map(TunnelSlot::shared);
         let client = client_for(&options, &options.endpoint, tunnel.clone())?;
         let protocol = detect(&client, &options).await?;
         let engine = Arc::new(Self { options, client, tunnel, protocol });
@@ -140,12 +149,8 @@ impl TursoEngine {
         baton: Option<String>,
         requests: Vec<PipelineRequest>,
     ) -> Result<PipelineResponse, HError> {
-        let version = match self.protocol {
-            Protocol::V3 => "v3",
-            Protocol::V2 => "v2",
-        };
         let body = serde_json::to_vec(&PipelineBody { baton, requests }).expect("serializable");
-        let mut res = self.post(client, &format!("{path}/{version}/pipeline"), &body).await?;
+        let mut res = self.post(client, &format!("{path}/{}/pipeline", self.protocol.version()), &body).await?;
         let body = res.read_to_end(MAX_BODY).await.map_err(|err| HError { message: err.message, code: None })?;
         serde_json::from_slice(&body)
             .map_err(|err| HError { message: format!("the server's answer isn't Hrana: {err}"), code: None })
@@ -172,7 +177,13 @@ impl TursoEngine {
         let handle = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || work(&mut HranaSource { engine: &engine, handle }))
             .await
-            .map_err(|err| QueryError::message(err.to_string()))?
+            .map_err(join_error)?
+    }
+
+    // The protocol's version check, which runs no statement and opens no stream.
+    pub async fn round_trip(&self) -> Result<Duration, QueryError> {
+        let target = format!("{}/{}", self.options.endpoint.path, self.protocol.version());
+        Ok(self.client.time(&self.authorized(Request::get(&target)), MAX_BODY).await?)
     }
 
     pub async fn connection_info(self: &Arc<Self>) -> Result<ConnectionStatus, QueryError> {
@@ -201,6 +212,15 @@ impl TursoEngine {
     pub async fn list_columns(self: &Arc<Self>, _schema: &str, table: &str) -> Result<Vec<ColumnInfo>, QueryError> {
         let table = table.to_string();
         self.catalog(move |src| catalog::columns(src, &table)).await
+    }
+
+    pub async fn referencing_keys(
+        self: &Arc<Self>,
+        _schema: &str,
+        table: &str,
+    ) -> Result<Vec<ReferencingKey>, QueryError> {
+        let table = table.to_string();
+        self.catalog(move |src| catalog::referencing_keys(src, &table)).await
     }
 
     pub async fn list_indexes(self: &Arc<Self>, _schema: &str, table: &str) -> Result<Vec<IndexInfo>, QueryError> {
@@ -353,7 +373,10 @@ impl Streaming<'_> {
             .collect();
         self.time_columns = columns.iter().map(|c| values::is_time_type(&c.type_name)).collect();
         self.builder = ChunkBuilder::new(columns.len(), self.batch_rows.min(1024));
-        let _ = self.sink.send(ScriptEvent::Meta { result_index: self.index, columns: columns.clone() }).await;
+        let _ = self
+            .sink
+            .send(ScriptEvent::Meta { result_index: self.index, columns: columns.clone(), statement: self.stmt.into() })
+            .await;
         self.columns = Some(columns);
     }
 

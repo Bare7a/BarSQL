@@ -1,11 +1,11 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use barsql_core::{ConnectionConfig, DriverType};
 use serde_json::{Value, json};
 
-use super::{MAX_ROWS, Server, TOOLS, lock};
+use super::{MAX_ROWS, Server, TOOLS, lock, setup_for};
 use crate::BarApp;
 
 const ENDLESS: &str = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) FROM n";
@@ -134,6 +134,18 @@ fn initialize_answers_with_the_clients_version_or_the_newest() {
 }
 
 #[test]
+fn another_database_is_reachable_only_where_the_connection_lists_them_all() {
+    let s = setup();
+    let (text, failed) = s.call("list_databases", json!({ "connection": s.shared.id }));
+    assert!(failed && text.contains("Show all databases"), "{text}");
+    let args = json!({ "connection": s.shared.id, "database": "other", "sql": "SELECT 1" });
+    let (text, failed) = s.call("run_query", args);
+    assert!(failed && text.contains("shares only its own database"), "{text}");
+    let (text, failed) = s.call("list_connections", json!({}));
+    assert!(!failed && text.contains(r#""allDatabases":false"#), "{text}");
+}
+
+#[test]
 fn every_tool_is_listed_and_only_run_change_writes() {
     let s = setup();
     let tools = s.request(1, "tools/list", json!({}))["result"]["tools"].as_array().unwrap().clone();
@@ -146,7 +158,7 @@ fn every_tool_is_listed_and_only_run_change_writes() {
         assert_eq!(tool["annotations"]["openWorldHint"], false, "{tool}");
         assert_eq!(tool["title"], tool["annotations"]["title"], "{tool}");
     }
-    assert_eq!(tools[3]["title"], "Show DDL");
+    assert_eq!(tools[4]["title"], "Show DDL");
 }
 
 #[test]
@@ -169,7 +181,8 @@ fn only_shared_connections_are_listed_and_without_secrets() {
     let (text, failed) = s.call("list_connections", json!({}));
     assert!(!failed);
     let expected = json!([{
-        "id": s.shared.id, "name": "shop", "engine": "sqlite", "database": "shop.db", "defaultSchema": "main", "canChange": false,
+        "id": s.shared.id, "name": "shop", "engine": "sqlite", "database": "shop.db", "defaultSchema": "main",
+        "allDatabases": false, "canChange": false,
     }]);
     assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), expected);
     assert!(!text.contains("hunter2") && !text.contains(s.dir.path().to_str().unwrap()), "{text}");
@@ -271,6 +284,19 @@ fn a_reused_request_id_leaves_the_newer_call_cancellable() {
     assert!(s.settled(), "the cancel reached it");
 }
 
+// Holding the engines lock parks the call in reload_connections, before its query registers.
+#[test]
+fn a_cancel_before_the_query_registers_still_stops_it() {
+    let s = setup();
+    let engines = lock(&s.server.bar.inner.engines);
+    s.query(4, ENDLESS);
+    std::thread::sleep(Duration::from_millis(200));
+    s.cancel(4);
+    drop(engines);
+    assert!(s.settled(), "the cancel was lost");
+    assert!(s.replies.try_recv().is_err(), "a cancelled call answered");
+}
+
 #[test]
 fn cancelling_a_change_takes_its_question_down_and_runs_nothing() {
     let s = setup();
@@ -317,6 +343,52 @@ fn the_setup_names_this_executable_and_data_folder() {
     for path in [&server["command"], &server["env"]["BARSQL_DATA_DIR"]] {
         assert!(!path.as_str().unwrap().starts_with(r"\\?\"), "an AI app can't start {path}");
     }
+}
+
+fn named_paths(setup: &Value) -> (PathBuf, PathBuf) {
+    let server = &setup["mcpServers"]["BarSQL"];
+    let path = |value: &Value| PathBuf::from(value.as_str().unwrap());
+    (path(&server["command"]), path(&server["env"]["BARSQL_DATA_DIR"]))
+}
+
+#[test]
+fn the_setup_names_scoops_current_folder() {
+    let version = Path::new("/scoop/apps/barsql/1.2.8");
+    let current = |path: &Path| (path == Path::new("/scoop/apps/barsql/current")).then(|| version.to_path_buf());
+    let (command, data) = named_paths(&setup_for(&version.join("BarSQL.exe"), &version.join("BarSQL-data"), current));
+    assert_eq!(command, Path::new("/scoop/apps/barsql/current/BarSQL.exe"));
+    assert_eq!(data, Path::new("/scoop/apps/barsql/current/BarSQL-data"));
+}
+
+#[test]
+fn the_setup_keeps_paths_scoop_doesnt_manage() {
+    let version = Path::new("/scoop/apps/barsql/1.2.8");
+    let (exe, data) = (version.join("BarSQL.exe"), version.join("BarSQL-data"));
+    for elsewhere in [None, Some(PathBuf::from("/scoop/apps/barsql/1.2.9"))] {
+        assert_eq!(named_paths(&setup_for(&exe, &data, |_| elsewhere.clone())), (exe.clone(), data.clone()));
+    }
+    let config = Path::new("/home/u/.config/BarSQL-data");
+    let (command, kept) = named_paths(&setup_for(&exe, config, |_| Some(version.to_path_buf())));
+    assert_eq!(command, Path::new("/scoop/apps/barsql/current/BarSQL.exe"));
+    assert_eq!(kept, config);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_junction_to_the_version_folder_counts_as_current() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("1.2.8")).unwrap();
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J", "current", "1.2.8"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let version = dunce::canonicalize(dir.path().join("1.2.8")).unwrap();
+    let resolve = |path: &Path| dunce::canonicalize(path).ok();
+    let (command, data) = named_paths(&setup_for(&version.join("BarSQL.exe"), &version.join("BarSQL-data"), resolve));
+    let current = dunce::canonicalize(dir.path()).unwrap().join("current");
+    assert_eq!((command, data), (current.join("BarSQL.exe"), current.join("BarSQL-data")));
 }
 
 #[test]

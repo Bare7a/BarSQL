@@ -2,17 +2,18 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use barsql_app::{DiagramRef, EditorSession, EditorTab, TableViewRef};
-use barsql_core::SavedQuery;
+use barsql_core::{ConnectionConfig, DatabaseInfo, DriverType, HistoryEntry, SavedQuery};
 use gpui_kit::component::{Root, WindowExt};
 use gpui_kit::{
-    AppContext as _, Entity, ExternalPaths, FileDropEvent, Modifiers, MouseButton, Pixels, TestAppContext,
-    VisualTestContext, point, px, size,
+    AppContext as _, Entity, ExternalPaths, FileDropEvent, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
+    Pixels, TestAppContext, VisualTestContext, point, px, size,
 };
 
 use super::Workspace;
-use crate::actions::{ToggleJsonPanel, ToggleSidebar};
-use crate::query_tab::QueryTab;
+use crate::actions::{ToggleEnterAcceptsSuggestions, ToggleJsonPanel, ToggleSidebar};
+use crate::query_tab::{QueryTab, TxnState};
 use crate::saved_queries;
+use crate::schema_actions::{Applied, Change, Options};
 use crate::schema_tree::TableChange;
 use crate::test_support::{Env, settle};
 use crate::window_state;
@@ -83,6 +84,163 @@ fn the_er_diagram_is_a_tab_that_the_session_keeps(cx: &mut TestAppContext) {
     assert_eq!(saved.tabs[1].diagram.as_ref().map(|d| d.schema.as_str()), Some("main"));
 }
 
+// A tab on another database of a connection comes back with the session, follows its connection's settings, stays on
+// its database when the connection's own changes, and Edit connection opens the saved connection.
+#[gpui_kit::test]
+fn a_tab_on_another_database_follows_its_connection(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let server = ConnectionConfig {
+        name: "Server".into(),
+        driver: DriverType::Postgres,
+        host: "127.0.0.1".into(),
+        database: "forum".into(),
+        username: "u".into(),
+        show_all_databases: true,
+        ..Default::default()
+    };
+    let server = env.runtime.block_on(env.bar.save_connection(server)).unwrap();
+    let sales = format!("{}/sales", server.id);
+    let tabs = vec![tab("a", &sales, "SELECT 1"), tab("b", &server.id, "SELECT 2")];
+    env.bar.save_editor_session(EditorSession { tabs, active_tab: "a".into() }).unwrap();
+    let (workspace, cx) = open(cx);
+    cx.run_until_parked();
+    let on = |cx: &mut VisualTestContext| -> Vec<(String, bool)> {
+        cx.update(|_, cx| {
+            let ws = workspace.read(cx);
+            ws.tabs.iter().map(|t| (t.view.connection(cx).id.clone(), t.view.connection(cx).read_only)).collect()
+        })
+    };
+    assert_eq!(on(cx), [(sales.clone(), false), (server.id.clone(), false)], "both tabs come back");
+    let shown = cx.update(|_, cx| workspace.read(cx).sidebar().read(cx).selected().map(|c| c.id));
+    assert_eq!(shown, Some(sales.clone()), "the tree shows the active tab's database");
+
+    let form = workspace.update_in(cx, |ws, window, cx| {
+        let connection = ws.active_tab().unwrap().connection(cx).clone();
+        ws.sidebar().update(cx, |sidebar, cx| sidebar.edit_connection(Some(connection), window, cx))
+    });
+    assert_eq!(cx.update(|_, cx| form.read(cx).editing_id().to_string()), server.id, "Edit opens the saved connection");
+    cx.update(|window, cx| window.close_dialog(cx));
+
+    let read_only = ConnectionConfig { read_only: true, ..server.clone() };
+    env.runtime.block_on(env.bar.save_connection(read_only.clone())).unwrap();
+    workspace.update(cx, |ws, cx| ws.sidebar().update(cx, |sidebar, cx| sidebar.reload_connections(cx)));
+    cx.run_until_parked();
+    assert_eq!(on(cx), [(sales.clone(), true), (server.id.clone(), true)], "both take the connection's settings");
+
+    let moved = ConnectionConfig { database: "sales".into(), ..read_only };
+    env.runtime.block_on(env.bar.save_connection(moved)).unwrap();
+    workspace.update(cx, |ws, cx| ws.sidebar().update(cx, |sidebar, cx| sidebar.reload_connections(cx)));
+    cx.run_until_parked();
+    let forum = format!("{}/forum", server.id);
+    assert_eq!(on(cx), [(server.id.clone(), true), (forum, true)], "each tab stays on its database");
+}
+
+// After a rename the tab and the tree follow the database. After a drop the tab stays, and the tree goes back to the
+// connection's own database.
+#[gpui_kit::test]
+fn tabs_follow_a_renamed_database_and_stay_on_a_dropped_one(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let server = ConnectionConfig {
+        name: "Server".into(),
+        driver: DriverType::Postgres,
+        host: "127.0.0.1".into(),
+        port: 9,
+        database: "forum".into(),
+        username: "u".into(),
+        show_all_databases: true,
+        ..Default::default()
+    };
+    let server = env.runtime.block_on(env.bar.save_connection(server)).unwrap();
+    let sales = format!("{}/sales", server.id);
+    let tabs = vec![tab("a", &sales, "SELECT 1"), tab("b", &server.id, "SELECT 2")];
+    env.bar.save_editor_session(EditorSession { tabs, active_tab: "a".into() }).unwrap();
+    let (workspace, cx) = open(cx);
+    cx.run_until_parked();
+    let on = |cx: &mut VisualTestContext| -> (Vec<String>, Option<String>) {
+        cx.update(|_, cx| {
+            let ws = workspace.read(cx);
+            let tabs = ws.tabs.iter().map(|t| t.view.connection(cx).id.clone()).collect();
+            (tabs, ws.sidebar().read(cx).selected().map(|c| c.id))
+        })
+    };
+    let applied = |change: Change, new_name: &str| Applied {
+        connection_id: server.id.clone(),
+        driver: DriverType::Postgres,
+        change,
+        new_name: new_name.into(),
+        options: Options::default(),
+    };
+    let archive = format!("{}/archive", server.id);
+    let rename = applied(Change::RenameDatabase { database: "sales".into() }, "archive");
+    workspace.update(cx, |ws, cx| ws.database_changed(&rename, cx));
+    assert_eq!(on(cx), (vec![archive.clone(), server.id.clone()], Some(archive.clone())));
+    let drop = applied(Change::DropDatabase { database: "archive".into() }, "");
+    workspace.update(cx, |ws, cx| ws.database_changed(&drop, cx));
+    assert_eq!(on(cx), (vec![archive, server.id.clone()], Some(server.id.clone())));
+}
+
+// A rename or drop closes the database's pool, so a tab in a transaction there holds it back, named by its title.
+#[gpui_kit::test]
+fn a_tab_in_a_transaction_holds_back_its_database(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let id = env.connection.id.clone();
+    env.bar.save_editor_session(EditorSession { tabs: vec![tab("a", &id, "BEGIN;")], active_tab: "a".into() }).unwrap();
+    let (workspace, cx) = open(cx);
+    cx.run_until_parked();
+    let busy = |cx: &mut VisualTestContext| cx.update(|_, cx| workspace.read(cx).busy_tab(&id, cx).map(String::from));
+    assert_eq!(busy(cx), None);
+    let tab = active(&workspace, cx);
+    tab.update_in(cx, |tab, window, cx| tab.run_all(window, cx));
+    settle(cx, |cx| cx.update(|_, cx| tab.read(cx).txn_state() == TxnState::Active));
+    assert_eq!(busy(cx).as_deref(), Some("a"));
+}
+
+// A click on a database shows it in the tree without a tab; a double-click opens a query tab on it.
+#[gpui_kit::test]
+fn the_databases_list_browses_on_a_click_and_opens_on_a_double_click(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let server = ConnectionConfig {
+        name: "Server".into(),
+        driver: DriverType::Postgres,
+        host: "127.0.0.1".into(),
+        port: 9,
+        database: "forum".into(),
+        username: "u".into(),
+        show_all_databases: true,
+        ..Default::default()
+    };
+    let server = env.runtime.block_on(env.bar.save_connection(server)).unwrap();
+    let (workspace, cx) = open(cx);
+    cx.run_until_parked();
+    let sidebar = cx.update(|_, cx| workspace.read(cx).sidebar());
+    sidebar.update(cx, |sidebar, cx| sidebar.set_selected(&server.id, cx));
+    let listed = ["forum", "sales"].map(|name| DatabaseInfo { name: name.into(), can_connect: true, system: false });
+    let locked = DatabaseInfo { name: "payroll".into(), can_connect: false, system: false };
+    let pane = cx.update(|_, cx| sidebar.read(cx).database_pane());
+    pane.update(cx, |pane, cx| pane.show_list(listed.into_iter().chain([locked]).collect(), cx));
+    let click = |selector: &'static str, click_count: usize, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let position = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is not drawn")).center();
+        let (button, modifiers) = (MouseButton::Left, Modifiers::none());
+        cx.simulate_event(MouseDownEvent { button, position, modifiers, click_count, first_mouse: false });
+        cx.simulate_event(MouseUpEvent { button, position, modifiers, click_count });
+        cx.run_until_parked();
+    };
+    let tabs = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| workspace.read(cx).tabs.iter().map(|t| t.view.connection(cx).id.clone()).collect::<Vec<_>>())
+    };
+    let shown = |cx: &mut VisualTestContext| cx.update(|_, cx| sidebar.read(cx).selected().map(|c| c.id));
+    let sales = format!("{}/sales", server.id);
+
+    click("database:sales", 1, cx);
+    assert_eq!(shown(cx), Some(sales.clone()), "the tree shows sales");
+    assert!(tabs(cx).is_empty(), "browsing opens no tab");
+    click("database:payroll", 1, cx);
+    assert_eq!(shown(cx), Some(sales.clone()), "a database this login can't open stays shut");
+    click("database:sales", 2, cx);
+    assert_eq!(tabs(cx), [sales], "a double-click opens a query tab on it");
+}
+
 // With no tab open, the main area is the way in: with a connection there, that's a query tab on it.
 #[gpui_kit::test]
 fn the_welcome_screen_opens_a_query_tab(cx: &mut TestAppContext) {
@@ -94,6 +252,37 @@ fn the_welcome_screen_opens_a_query_tab(cx: &mut TestAppContext) {
     cx.simulate_click(button.center(), Modifiers::none());
     cx.run_until_parked();
     assert_eq!(cx.update(|_, cx| workspace.read(cx).tabs.len()), 1);
+}
+
+#[gpui_kit::test]
+fn the_welcome_screen_lists_recent_connections_by_their_last_query(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let file = std::path::Path::new(&env.connection.file_path).with_file_name("second.db");
+    let second = ConnectionConfig {
+        name: "Second".into(),
+        driver: DriverType::Sqlite,
+        file_path: file.display().to_string(),
+        ..Default::default()
+    };
+    let second = env.runtime.block_on(env.bar.save_connection(second)).unwrap();
+    let entry = HistoryEntry {
+        id: "h1".into(),
+        connection_id: second.id.clone(),
+        sql: "SELECT 1".into(),
+        executed_at: "2026-11-20T09:00:00.000Z".into(),
+        success: true,
+        ..Default::default()
+    };
+    // The seed query ran on the first connection.
+    env.bar.clear_query_history(&env.connection.id).unwrap();
+    env.bar.restore_query_history_entry(entry).unwrap();
+    let (workspace, cx) = open(cx);
+    cx.run_until_parked();
+    let row = cx.debug_bounds("welcome-connection-0").expect("the welcome screen lists the connections");
+    cx.simulate_click(row.center(), Modifiers::none());
+    cx.run_until_parked();
+    let opened = cx.update(|_, cx| workspace.read(cx).active_query().map(|tab| tab.read(cx).connection.id.clone()));
+    assert_eq!(opened, Some(second.id), "the one a query last ran on comes first, though it was saved second");
 }
 
 #[gpui_kit::test]
@@ -121,6 +310,20 @@ fn table_views_restore_and_orphaned_tabs_stay_in_the_session(cx: &mut TestAppCon
     assert_eq!(saved.active_tab, new_id);
     assert!(saved.tabs[1].table_view.is_some());
     assert_eq!(saved.tabs[3].color, env.connection.color);
+}
+
+// The strip isn't laid out yet when the session comes back, and still scrolls to the active tab on its first frame.
+#[gpui_kit::test]
+fn a_restored_session_scrolls_to_its_active_tab(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let id = env.connection.id.clone();
+    let tabs: Vec<EditorTab> =
+        (0..40).map(|n| tab(&format!("a query with a long title {n}"), &id, "SELECT 1")).collect();
+    let active_tab = tabs[39].id.clone();
+    env.bar.save_editor_session(EditorSession { tabs, active_tab }).unwrap();
+    let (workspace, cx) = open(cx);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.update(|_, cx| workspace.read(cx).tab_scroll.offset().x) < px(0.));
 }
 
 #[gpui_kit::test]
@@ -328,6 +531,21 @@ fn the_side_panels_keep_their_widths_when_the_window_resizes(cx: &mut TestAppCon
     }
 }
 
+// Without room for the editor beside both side panels, the JSON panel steps aside, and comes back at its own width.
+#[gpui_kit::test]
+fn the_json_panel_steps_aside_on_a_narrow_window(cx: &mut TestAppContext) {
+    let _env = Env::new(cx);
+    let (workspace, cx) = open(cx);
+    workspace.update_in(cx, |workspace, window, cx| workspace.toggle_json_panel(window, cx));
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    let given = panel_widths(cx);
+    assert!(given.1.is_some(), "the JSON panel is open");
+    cx.simulate_resize(size(px(800.), px(600.)));
+    assert_eq!(panel_widths(cx), (given.0, None), "no room for it at 800px");
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    assert_eq!(panel_widths(cx), given, "back at its own width");
+}
+
 // Closing the sidebar leaves the JSON panel as wide as it was, and opening it again, by its toggle or the connection
 // switcher, brings back both widths.
 #[gpui_kit::test]
@@ -365,6 +583,41 @@ fn window_moves_and_resizes_are_saved_after_a_pause(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let saved = env.bar.settings().get(window_state::KEY).and_then(|raw| window_state::parse(raw)).unwrap();
     assert_eq!((saved.mode.as_str(), saved.width, saved.height), ("normal", 1000, 700));
+}
+
+#[gpui_kit::test]
+fn closing_the_window_saves_what_waits_on_a_pause(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let session = EditorSession { tabs: vec![tab("a", &env.connection.id, "SELECT 1")], active_tab: "a".into() };
+    env.bar.save_editor_session(session).unwrap();
+    let (workspace, cx) = open(cx);
+    workspace.update_in(cx, |workspace, window, cx| workspace.track_window(None, window, cx));
+    cx.simulate_keystrokes(end_of_text());
+    cx.simulate_input(" + 1");
+    cx.simulate_resize(size(px(1000.), px(700.)));
+    cx.run_until_parked();
+    assert_eq!(env.bar.editor_session().tabs[0].sql, "SELECT 1", "not before the pause");
+
+    cx.simulate_close();
+    assert_eq!(env.bar.editor_session().tabs[0].sql, "SELECT 1 + 1");
+    let saved = env.bar.settings().get(window_state::KEY).and_then(|raw| window_state::parse(raw)).unwrap();
+    assert_eq!((saved.width, saved.height), (1000, 700));
+}
+
+// The deactivation that follows a close reaches the window state as a bounds change. On macOS closing quits instead.
+#[cfg(not(target_os = "macos"))]
+#[gpui_kit::test]
+fn a_closed_window_keeps_the_state_it_closed_in(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (workspace, cx) = open(cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let maximised = window_state::WindowState { mode: "maximised".into(), width: 1200, height: 800, x: 10, y: 20 };
+    workspace.update_in(cx, |workspace, window, cx| workspace.track_window(Some(maximised.clone()), window, cx));
+    assert!(cx.simulate_close());
+    cx.deactivate_window();
+    let saved = env.bar.settings().get(window_state::KEY).and_then(|raw| window_state::parse(raw));
+    assert_eq!(saved, Some(maximised));
 }
 
 fn dialog_open(cx: &mut VisualTestContext) -> bool {
@@ -417,7 +670,7 @@ fn the_menus_tick_what_is_on(cx: &mut TestAppContext) {
     let (workspace, cx) = open(cx);
     let menus = |cx: &mut VisualTestContext| cx.update(|_, cx| cx.get_menus().unwrap_or_default());
     let current = menus(cx);
-    assert_eq!(checked(&current, "Dark"), Some(true));
+    assert_eq!(checked(&current, "Match system"), Some(true));
     assert_eq!(checked(&current, "English"), Some(true));
     assert_eq!(checked(&current, "Sidebar"), Some(true));
     assert_eq!(checked(&current, "JSON viewer"), Some(false));
@@ -489,4 +742,16 @@ fn a_closed_table_view_reopens_with_its_filter_and_sort(cx: &mut TestAppContext)
     workspace.update_in(cx, |ws, window, cx| ws.reopen_closed_tab(window, cx));
     let reopened = cx.update(|_, cx| workspace.read(cx).tabs.last().unwrap().view.stored(cx).table_view.unwrap());
     assert_eq!(reopened, before);
+}
+
+#[gpui_kit::test]
+fn the_view_menu_toggles_whether_enter_accepts_suggestions(cx: &mut TestAppContext) {
+    let _env = Env::new(cx);
+    let (workspace, cx) = open(cx);
+    let on = |cx: &mut VisualTestContext| cx.update(|_, cx| crate::completion::enter_accepts_suggestions(cx));
+    assert!(on(cx), "on until switched off");
+    workspace.update_in(cx, |_, window, cx| window.dispatch_action(Box::new(ToggleEnterAcceptsSuggestions), cx));
+    assert!(!on(cx));
+    workspace.update_in(cx, |_, window, cx| window.dispatch_action(Box::new(ToggleEnterAcceptsSuggestions), cx));
+    assert!(on(cx));
 }

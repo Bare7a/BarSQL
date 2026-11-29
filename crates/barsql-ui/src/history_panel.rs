@@ -4,15 +4,16 @@ use std::time::Duration;
 use barsql_app::HISTORY_LIMIT;
 use barsql_core::{ConnectionConfig, HistoryEntry};
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::civil::Date;
-use jiff::{Timestamp, Zoned};
+use jiff::{Timestamp, ZonedDateTime};
 
 use crate::dialogs::{self, Confirm};
 use crate::form;
@@ -25,7 +26,7 @@ use crate::saved_queries;
 use crate::scrollbars::HoverScrollbar as _;
 use crate::state;
 use crate::toast;
-use crate::tokens::{RADIUS, TEXT_2XS, TEXT_XS};
+use crate::tokens::{DOT_SM, RADIUS, TEXT_2XS, TEXT_XS};
 
 const FILTER_DEBOUNCE: Duration = Duration::from_millis(150);
 
@@ -95,7 +96,7 @@ impl HistoryPanel {
             failed_only: false,
             entries: Vec::new(),
             rows: Vec::new(),
-            day: Zoned::now().date(),
+            day: ZonedDateTime::now().date(),
             filter,
             needle: String::new(),
             filter_task: Task::ready(()),
@@ -137,10 +138,10 @@ impl HistoryPanel {
 
     // Rebuilds the rows, keeping the scroll position.
     fn rebuild(&mut self) {
-        self.rebuild_as_of(Zoned::now());
+        self.rebuild_as_of(ZonedDateTime::now());
     }
 
-    fn rebuild_as_of(&mut self, now: Zoned) {
+    fn rebuild_as_of(&mut self, now: ZonedDateTime) {
         self.day = now.date();
         let (needle, failed_only) = (&self.needle, self.failed_only);
         let shown = self.entries.iter().enumerate().filter(|(_, e)| {
@@ -230,10 +231,9 @@ impl HistoryPanel {
         let this = cx.entity().downgrade();
         let (scope, failed_only) = (self.scope, self.failed_only);
         let empty = self.entries.is_empty();
-        form::filter_button("history-options", Icon::new(Lucide::SlidersHorizontal))
-            .debug_selector(|| "history-options".into())
-            .tooltip(t(cx, "tooltip.queryOptions"))
-            .dropdown_menu(move |menu: PopupMenu, _, cx| {
+        form::sidebar_menu(
+            form::options_button("history-options", t(cx, "tooltip.queryOptions")),
+            move |menu, _, cx| {
                 let pick = |target: Scope| {
                     let this = this.clone();
                     move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -264,14 +264,14 @@ impl HistoryPanel {
                 )
                 .separator()
                 .item(
-                    PopupMenuItem::new(t(cx, "sidebar.clearHistory"))
-                        .icon(Icon::new(Lucide::Trash))
+                    crate::context_menu::danger_item(t(cx, "sidebar.clearHistory"), Lucide::Trash, cx)
                         .disabled(empty)
                         .on_click(move |_, window, cx| {
                             let _ = clear.update(cx, |this, cx| this.clear_all(window, cx));
                         }),
                 )
-            })
+            },
+        )
     }
 
     fn row_menu(
@@ -301,9 +301,11 @@ impl HistoryPanel {
                 toast::success(t(cx, "toast.copiedClipboard"), cx);
             }))
             .separator()
-            .item(PopupMenuItem::new(t(cx, "common.delete")).on_click(move |_, _, cx| {
-                let _ = delete.update(cx, |this, cx| this.delete(&delete_id, cx));
-            }))
+            .item(crate::context_menu::danger_item(t(cx, "common.delete"), Lucide::Trash, cx).on_click(
+                move |_, _, cx| {
+                    let _ = delete.update(cx, |this, cx| this.delete(&delete_id, cx));
+                },
+            ))
         }
     }
 
@@ -356,9 +358,11 @@ impl HistoryPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let element = match self.rows.get(row) {
-            Some(Row::Day(bucket)) => {
-                form::caption(t(cx, bucket.label_key()), cx).px_2().pt_2().pb_1().into_any_element()
-            }
+            Some(Row::Day(bucket)) => form::caption(t(cx, bucket.label_key()), cx)
+                .px(rems(0.462))
+                .pt(rems(0.462))
+                .pb(rems(0.231))
+                .into_any_element(),
             Some(&Row::Entry { entry, ix }) => {
                 self.render_entry(ix, &self.entries[entry], now_ms, clearance, window, cx)
             }
@@ -380,11 +384,9 @@ impl HistoryPanel {
         let ring = self.nav.ringed(&entry.id, window);
         let theme = cx.theme().clone();
         let lang = cx.global::<I18n>().lang();
-        let connection = (self.scope == Scope::All)
-            .then(|| self.connections.iter().find(|c| c.id == entry.connection_id))
-            .flatten()
-            .map(|c| c.name.as_str());
-        let meta = meta(entry, connection, lang, now_ms);
+        let connection =
+            saved_queries::where_it_runs(&self.connections, &entry.connection_id, self.scope == Scope::All);
+        let meta = meta(entry, connection.as_deref(), lang, now_ms);
         let error = (!entry.success && !entry.error.is_empty()).then(|| one_line_preview(&entry.error, 100));
         let (open_conn, open_sql) = (entry.connection_id.clone(), entry.sql.clone());
         let (save_conn, save_sql) = (entry.connection_id.clone(), entry.sql.clone());
@@ -397,13 +399,13 @@ impl HistoryPanel {
             .relative()
             .w_full()
             .px(ROW_INSET)
-            .py_1()
+            .py(rems(0.231))
             .rounded(RADIUS)
-            .gap_2()
+            .gap(rems(0.462))
             .items_start()
             .cursor_pointer()
             .hover(|s| s.bg(theme.sidebar_accent))
-            .child(div().flex_none().mt(px(6.)).size(px(6.)).rounded_full().bg(if entry.success {
+            .child(div().flex_none().mt(rems(0.462)).size(DOT_SM).rounded_full().bg(if entry.success {
                 theme.success
             } else {
                 theme.danger
@@ -485,10 +487,10 @@ impl Render for HistoryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let field = div()
             .debug_selector(|| "history-filter".into())
-            .child(form::filter_input(&self.filter, window, cx).cleanable(true));
-        let filter_bar = form::filter_bar(field, cx).child(self.options_menu(cx));
+            .child(form::search_input(&self.filter, window, cx).cleanable(true));
+        let filter_bar = form::filter_bar(field).child(self.options_menu(cx));
         // The captions go by today's date, so rows laid out before midnight are laid out again.
-        if Zoned::now().date() != self.day {
+        if ZonedDateTime::now().date() != self.day {
             self.rebuild();
         }
         let body = if self.entries.is_empty() {
@@ -525,7 +527,7 @@ impl Render for HistoryPanel {
                     }
                 }))
                 .child(rows)
-                .child(self.nav.clearance.watch(self.nav.scroll.clone()))
+                .on_prepaint(self.nav.clearance.watch(self.nav.scroll.clone()))
                 .hover_scrollbar(&self.nav.scroll, ScrollbarAxis::Vertical)
                 .into_any_element()
         };
@@ -537,7 +539,7 @@ impl Render for HistoryPanel {
 mod tests {
     use barsql_core::HistoryEntry;
     use gpui_kit::{App, TestAppContext};
-    use jiff::{SignedDuration, Timestamp, Zoned};
+    use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 
     use super::{HistoryPanel, Row, meta};
     use crate::relative_time::TimeBucket;
@@ -605,7 +607,7 @@ mod tests {
     fn the_day_captions_move_on_at_midnight(cx: &mut TestAppContext) {
         let env = Env::new(cx);
         let (panel, cx) = in_root(cx, HistoryPanel::new);
-        let yesterday = Zoned::now().yesterday().unwrap();
+        let yesterday = ZonedDateTime::now().yesterday().unwrap();
         let entry = HistoryEntry {
             id: "h1".into(),
             connection_id: env.connection.id.clone(),

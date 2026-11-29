@@ -7,17 +7,17 @@ use barsql_sql::{AlgebraError, AlgebraNode, Column, Item, TypeFamily, algebra, c
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollbarAxis;
-use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::er_diagram::zoom;
-use crate::form::ToolButton;
+use crate::form;
 use crate::i18n::{t, t_with};
 use crate::schema;
 use crate::scrollbars::HoverScrollbar as _;
 use crate::toast;
-use crate::tokens::{ICON_XS, RADIUS, TEXT_2XS, TEXT_SM, TEXT_XS};
+use crate::tokens::{ICON_XS, RADIUS, STRIP, TEXT_2XS, TEXT_SM, TEXT_XS};
 
 // Sizes are rems of the 13px root, like the ER diagram's.
 const NODE_W: f32 = 18.462;
@@ -589,26 +589,15 @@ impl AlgebraGraph {
         cx.notify();
     }
 
+    // The ER diagram's toolbar, less its search and its own buttons.
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let modifier = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
-        h_flex()
-            .flex_none()
-            .justify_end()
-            .gap(rems(0.462))
-            .px(rems(1.231))
-            .py(rems(0.615))
-            .border_b_1()
-            .border_color(theme.border)
+        let zooms = h_flex()
             .child(
-                Button::new("ra-help")
-                    .ghost()
-                    .tool_icon(Icon::new(Lucide::CircleQuestionMark), ICON_XS)
-                    .tooltip(t_with(cx, "algebra.hint", &[("modifier", modifier)])),
-            )
-            .child(
-                Button::new("ra-zoom-out")
-                    .tool_icon(Icon::new(IconName::Minus), ICON_XS)
+                form::filter_button("ra-zoom-out", Icon::new(IconName::Minus))
+                    .rounded_tr(px(0.))
+                    .rounded_br(px(0.))
                     .disabled(self.zoom <= zoom::MIN)
                     .tooltip(t(cx, "erDiagram.zoomOut"))
                     .on_click(
@@ -617,25 +606,47 @@ impl AlgebraGraph {
             )
             .child(
                 Button::new("ra-zoom-reset")
-                    .tool_label(format!("{}%", (self.zoom * 100.).round()))
+                    .small()
+                    .h(rems(form::FIELD_REM))
+                    .w(rems(3.692))
+                    .p_0()
+                    .rounded(px(0.))
+                    .border_l_0()
+                    .child(div().text_size(TEXT_XS).child(format!("{}%", (self.zoom * 100.).round())))
                     .tooltip(t(cx, "erDiagram.zoomReset"))
                     .on_click(cx.listener(|this, _, window, cx| this.zoom_to(1., None, window, cx))),
             )
             .child(
-                Button::new("ra-zoom-in")
-                    .tool_icon(Icon::new(IconName::Plus), ICON_XS)
+                form::filter_button("ra-zoom-in", Icon::new(IconName::Plus))
+                    .rounded_tl(px(0.))
+                    .rounded_bl(px(0.))
+                    .border_l_0()
                     .disabled(self.zoom >= zoom::MAX)
                     .tooltip(t(cx, "erDiagram.zoomIn"))
                     .on_click(
                         cx.listener(|this, _, window, cx| this.zoom_to(zoom::step(this.zoom, true), None, window, cx)),
                     ),
-            )
+            );
+        h_flex()
+            .flex_none()
+            .justify_end()
+            .h(STRIP)
+            .gap(rems(0.615))
+            .px(rems(0.769))
+            .bg(theme.sidebar)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(zooms)
             .child(
-                Button::new("ra-fit")
-                    .tool(Icon::new(Lucide::Scan), ICON_XS, t(cx, "erDiagram.fit"))
+                form::filter_button("ra-fit", Icon::new(Lucide::Scan))
                     .tooltip(t(cx, "erDiagram.fitTooltip"))
                     .on_click(cx.listener(|this, _, window, cx| this.fit(window, cx))),
             )
+            .child(form::filter_button("ra-help", Icon::new(Lucide::CircleQuestionMark)).ghost().tooltip(t_with(
+                cx,
+                "algebra.hint",
+                &[("modifier", modifier)],
+            )))
     }
 
     // Like an ER table: a header with the operator, and under it what it works on: pills where it lists things, else
@@ -848,7 +859,7 @@ impl Render for AlgebraGraph {
             |_, _, _| {},
             move |bounds, _, window, _| {
                 let this = this.clone();
-                window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+                window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                     let zooming = event.modifiers.platform || event.modifiers.control;
                     if phase != DispatchPhase::Capture || !zooming || !bounds.contains(&event.position) {
                         return;

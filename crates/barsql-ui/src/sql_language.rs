@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -6,7 +7,7 @@ use anyhow::Result;
 use barsql_core::DriverType;
 use barsql_sql::display_type;
 use barsql_sql::lang::quoting::{column_cache_key, format_sql_identifier};
-use barsql_sql::lang::suggestions::{match_score, rank};
+use barsql_sql::lang::suggestions::{filter_keywords, match_score, name_score, rank};
 use barsql_sql::lang::{
     self, Catalog, ColumnMap, CompletionContext, Definition, HoverSubject, ItemKind, SqlDiagnostic, SqlLabels,
     TokenKind,
@@ -26,26 +27,31 @@ const WORD_SEPARATORS: &str = "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?";
 
 #[derive(Clone)]
 pub struct SqlLanguage {
-    connection_id: String,
+    // Swapped when the tab moves to another database of its connection.
+    connection_id: RefCell<String>,
     driver: DriverType,
 }
 
 impl SqlLanguage {
     pub fn new(connection_id: String, driver: DriverType) -> Self {
-        Self { connection_id, driver }
+        Self { connection_id: RefCell::new(connection_id), driver }
     }
 
-    pub fn connection_id(&self) -> &str {
-        &self.connection_id
+    pub fn set_connection_id(&self, id: String) {
+        *self.connection_id.borrow_mut() = id;
+    }
+
+    pub fn connection_id(&self) -> String {
+        self.connection_id.borrow().clone()
     }
 
     fn catalog(&self, cx: &App) -> Arc<Catalog> {
-        schema::catalog(cx, &self.connection_id)
+        schema::catalog(cx, &self.connection_id())
             .unwrap_or_else(|| Arc::new(Catalog::new(self.driver.clone(), Vec::new(), Vec::new())))
     }
 
     pub fn columns(&self, schema: &str, table: &str, cx: &mut App) -> ColumnsLoad {
-        schema::columns(&self.connection_id, schema, table, cx)
+        schema::columns(&self.connection_id(), schema, table, cx)
     }
 
     // The span of the name at `offset` and where Go to Definition takes it. A declaration's span is absolute.
@@ -147,7 +153,7 @@ impl CompletionProvider for SqlLanguage {
         &self,
         text: &Rope,
         offset: usize,
-        _: TriggerContext,
+        trigger: TriggerContext,
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
@@ -159,12 +165,52 @@ impl CompletionProvider for SqlLanguage {
         if in_string_or_comment(&sql[range.clone()], offset - range.start, &self.driver) {
             return Task::ready(Ok(CompletionResponse::Array(Vec::new())));
         }
+        // A space only brings up the foreign-key conditions right after a JOIN's ON.
+        let joins_only = trigger.trigger_character.as_deref() == Some(" ");
+        if joins_only && !lang::at_join_condition_start(&sql[range.start..offset], Some(&self.driver)) {
+            return Task::ready(Ok(CompletionResponse::Array(Vec::new())));
+        }
+        // So `sales.` lists the tables of a schema that hasn't loaded yet.
+        let named = lang::qualifiers(&sql[range.clone()], Some(&self.driver));
+        let id = self.connection_id();
+        let loading = schema::load_named_schemas(&id, &named, cx);
+        if !loading.is_empty() {
+            let loaded = schema::tables_loaded(&id, loading, cx);
+            let (language, rope) = (self.clone(), text.clone());
+            return cx.spawn(async move |cx| {
+                loaded.await;
+                cx.update(|cx| language.complete(&rope, sql, offset, range, joins_only, cx)).await
+            });
+        }
+        self.complete(text, sql, offset, range, joins_only, cx)
+    }
+
+    fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
+        let mut chars = new_text.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) => c.is_alphabetic() || matches!(c, '_' | '.' | ' '),
+            _ => false,
+        }
+    }
+}
+
+impl SqlLanguage {
+    fn complete(
+        &self,
+        text: &Rope,
+        sql: String,
+        offset: usize,
+        range: Range<usize>,
+        joins_only: bool,
+        cx: &mut App,
+    ) -> Task<Result<CompletionResponse>> {
         let catalog = self.catalog(cx);
         let parsed = lang::parse_query(&sql[range.clone()], &catalog);
         let loads: Vec<_> = lang::bindings_needing_columns(&sql[range.start..offset], &parsed, Some(&catalog))
             .into_iter()
             .map(|b| {
-                (column_cache_key(&b.schema, &b.table), schema::columns(&self.connection_id, &b.schema, &b.table, cx))
+                let id = self.connection_id();
+                (column_cache_key(&b.schema, &b.table), schema::columns(&id, &b.schema, &b.table, cx))
             })
             .collect();
         let labels = cx.global::<I18n>().sql_labels();
@@ -176,7 +222,10 @@ impl CompletionProvider for SqlLanguage {
             }
             let ctx =
                 CompletionContext { catalog: &catalog, columns_by_table: &columns, columns: &[], labels: &labels };
-            let mut items = lang::build_completion_items(&ctx, &sql, offset, &parsed, range.start);
+            let mut items = match joins_only {
+                true => lang::fk_join_items(&ctx, &parsed.query_tables),
+                false => lang::build_completion_items(&ctx, &sql, offset, &parsed, range.start),
+            };
             items.sort_by(|a, b| a.sort_text.cmp(&b.sort_text).then_with(|| a.label.cmp(&b.label)));
             let before = &sql[range.start..offset];
             let replace =
@@ -185,14 +234,6 @@ impl CompletionProvider for SqlLanguage {
             Ok(CompletionResponse::Array(items.into_iter().map(|item| lsp_completion(item, edit)).collect()))
         })
     }
-
-    fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
-        let mut chars = new_text.chars();
-        match (chars.next(), chars.next()) {
-            (Some(c), None) => c.is_alphanumeric() || matches!(c, '_' | '.' | ' ' | ',' | '='),
-            _ => false,
-        }
-    }
 }
 
 // Completion for a table view's WHERE filter. Columns rank above the WHERE keywords.
@@ -200,9 +241,6 @@ pub struct FilterCompletion {
     pub columns: Vec<(String, String)>,
     pub driver: DriverType,
 }
-
-const WHERE_KEYWORDS: [&str; 12] =
-    ["AND", "OR", "NOT", "IN", "LIKE", "BETWEEN", "IS NULL", "IS NOT NULL", "EXISTS", "NULL", "TRUE", "FALSE"];
 
 impl CompletionProvider for FilterCompletion {
     fn completions(
@@ -232,7 +270,7 @@ impl CompletionProvider for FilterCompletion {
             .columns
             .iter()
             .filter_map(|(name, data_type)| {
-                let score = match_score(name, &prefix)?;
+                let score = name_score(name, &prefix)?;
                 let detail = match data_type.is_empty() {
                     true => labels.column.clone(),
                     false => display_type(self.driver.dialect(), data_type),
@@ -241,7 +279,7 @@ impl CompletionProvider for FilterCompletion {
                 Some(item(name, CompletionItemKind::FIELD, Some(detail), rank(0, score, name), insert))
             })
             .collect();
-        items.extend(WHERE_KEYWORDS.iter().filter_map(|keyword| {
+        items.extend(filter_keywords(Some(&self.driver)).into_iter().filter_map(|keyword| {
             let score = match_score(keyword, &prefix)?;
             Some(item(keyword, CompletionItemKind::KEYWORD, None, rank(1, score, keyword), keyword.to_string()))
         }));
@@ -252,7 +290,7 @@ impl CompletionProvider for FilterCompletion {
     fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
         let mut chars = new_text.chars();
         match (chars.next(), chars.next()) {
-            (Some(c), None) => c.is_alphanumeric() || matches!(c, '_' | '.' | ' ' | '=' | '<' | '>' | '!'),
+            (Some(c), None) => c.is_alphabetic() || c == '_',
             _ => false,
         }
     }
@@ -293,12 +331,11 @@ fn lsp_completion(item: lang::CompletionItem, range: LspRange) -> lsp_types::Com
 }
 
 pub fn word_start(text: &str, offset: usize) -> usize {
-    text[..offset]
-        .char_indices()
-        .rev()
-        .take_while(|(_, c)| !c.is_whitespace() && !WORD_SEPARATORS.contains(*c))
-        .last()
-        .map_or(offset, |(i, _)| i)
+    text[..offset].char_indices().rev().take_while(|(_, c)| continues_word(*c)).last().map_or(offset, |(i, _)| i)
+}
+
+pub fn continues_word(c: char) -> bool {
+    !c.is_whitespace() && !WORD_SEPARATORS.contains(c)
 }
 
 // A line comment runs to the end of its line, so a caret at that end is still inside it.

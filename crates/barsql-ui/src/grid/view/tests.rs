@@ -8,15 +8,18 @@ use barsql_io::ExportFormat;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::Root;
 use gpui_kit::{
-    AppContext as _, Bounds, Context, Entity, InteractiveElement as _, IntoElement, Modifiers, MouseButton,
-    MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent,
-    Styled as _, TestAppContext, TouchPhase, VisualTestContext, Window, div, point, px,
+    AppContext as _, Bounds, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement, Modifiers,
+    MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollDelta, ScrollEvent,
+    Styled as _, TestAppContext, VisualTestContext, Window, div, point, px,
 };
 
-use super::{Choices, Grid, GridEvent, LANE, MAX_CELL_CHARS, Metrics, TableOverlay, Target, Width, display_text};
+use super::{
+    Choices, Colors, Grid, GridEvent, LANE, MAX_CELL_CHARS, Metrics, TableOverlay, Target, Width, display_text,
+};
 use crate::grid::copy::flag;
 use crate::grid::range::CellRange;
 use crate::test_support::Env;
+use crate::theme::contrast;
 
 // The engine's own true and false, or 0 and 1 in a column declared boolean, as SQLite stores them.
 #[test]
@@ -30,6 +33,40 @@ fn booleans_come_from_the_engine_or_a_boolean_column() {
     assert_eq!(flag(Cell::Number("1"), "INTEGER"), None);
     assert_eq!(flag(Cell::Null, "boolean"), None, "NULL shows as NULL");
     assert_eq!(flag(Cell::Text("false"), "boolean"), Some(false), "a staged one");
+}
+
+// The grid mixes its own tints, so they're checked on the colors each theme resolves to.
+#[gpui_kit::test]
+fn cell_text_reads_on_every_tint_in_every_theme(cx: &mut TestAppContext) {
+    use gpui_kit::component::Theme;
+    let _env = Env::new(cx);
+    for entry in crate::theme_files::built_in().all() {
+        let colors = cx.update(|cx| {
+            Theme::global_mut(cx).apply_config(&entry.config);
+            Colors::new(cx)
+        });
+        let name = &entry.config.name;
+        let fills = [
+            ("a selected cell", colors.selected, colors.background),
+            ("a hovered selected cell", colors.selected_hover, colors.background),
+            ("the focused cell", colors.focused_cell, colors.background),
+            ("a staged cell", colors.staged, colors.background),
+            ("an added row", colors.added, colors.background),
+            ("a deleted row", colors.deleted, colors.background),
+            ("a striped row", colors.stripe, colors.background),
+        ];
+        for (what, fill, under) in fills {
+            // Each fill is opaque once it sits over what's under it.
+            let shown = gpui_kit::Rgba::from(under).blend(fill.into()).into();
+            let tints = [("text", colors.text), ("a foreign key", colors.link_text), ("a number", colors.number)];
+            for (text, color) in tints.into_iter().chain([("a date", colors.date), ("JSON", colors.json)]) {
+                let ratio = contrast(color, shown);
+                assert!(ratio >= 4.5, "{name}: {text} on {what} is {ratio:.2}:1");
+            }
+        }
+        let faint = contrast(colors.faint, colors.head);
+        assert!(faint >= 3., "{name}: a type name in the header is {faint:.2}:1");
+    }
 }
 
 #[test]
@@ -190,6 +227,48 @@ fn header_titles_select_columns_and_chevrons_sort(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_gutter_fits_the_row_numbers_on_screen(cx: &mut TestAppContext) {
+    let (_env, grid, cx) = open(cx, 100_000);
+    let metrics = |cx: &mut VisualTestContext| {
+        draw(cx);
+        read(&grid, cx, |g| g.metrics)
+    };
+    let top = metrics(cx);
+    let shown = read(&grid, cx, |g| g.row_at(g.scroll.viewport().bottom() - px(1.)) + 1);
+    assert!(fits_only(top, shown), "rows 1 to {shown}");
+    cx.simulate_keystrokes("end");
+    let bottom = metrics(cx);
+    assert!(fits_only(bottom, 100_000));
+    cx.simulate_keystrokes("home");
+    assert_eq!(metrics(cx).gutter_width, bottom.gutter_width, "scrolling back up keeps the room");
+    for rem in [10., 22.] {
+        cx.update(|window, cx| crate::theme::set_zoom(rem, window, cx));
+        assert!(fits_only(metrics(cx), 100_000), "at {rem}px");
+    }
+    grid.update(cx, |grid, cx| grid.reset(columns(), cx));
+    assert!(fits_only(metrics(cx), 1), "a table view's next page load starts at one digit");
+}
+
+// Room for every digit of `number`, and not for one more.
+fn fits_only(m: Metrics, number: usize) -> bool {
+    let (digits, room) = (number.to_string().len() as f32, m.gutter_width - m.gutter_pad_x * 2. - px(1.));
+    room >= m.ch * digits && room < m.ch * (digits + 1.)
+}
+
+// Rows that came before the grid's first frame get their room in that frame, which opening the window draws.
+#[gpui_kit::test]
+fn the_first_frame_fits_the_row_numbers_it_shows(cx: &mut TestAppContext) {
+    let _env = Env::new(cx);
+    let grid = cx.new(|cx| Grid::new(columns(), cx));
+    grid.update(cx, |grid, cx| grid.push(Arc::new(sample(500).finish()), cx));
+    let view = grid.clone();
+    let window = cx.add_window(move |window, cx| Root::new(view, window, cx));
+    let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+    let (m, shown) = read(&grid, cx, |g| (g.metrics, g.row_at(g.scroll.viewport().bottom() - px(1.)) + 1));
+    assert!(shown >= 10 && fits_only(m, shown), "rows 1 to {shown}");
+}
+
+#[gpui_kit::test]
 fn large_results_sort_in_the_background(cx: &mut TestAppContext) {
     let (_env, grid, cx) = open(cx, 30_000);
     let chevron = header_chevron(&grid, 1, cx);
@@ -235,7 +314,7 @@ fn the_totals_follow_staged_values(cx: &mut TestAppContext) {
     grid.update(cx, |grid, cx| grid.set_overlay(TableOverlay { staged, editable: true, ..Default::default() }, cx));
     assert_eq!(sum(cx), Some(13.0));
     grid.update(cx, |grid, cx| {
-        grid.patch_overlay(|overlay| drop(Arc::make_mut(&mut overlay.staged).insert((1, 0), Some("20".into()))), cx)
+        grid.patch_overlay(|overlay| Arc::make_mut(&mut overlay.staged).insert((1, 0), Some("20".into())).is_none(), cx)
     });
     assert_eq!(sum(cx), Some(31.0));
 }
@@ -381,6 +460,29 @@ fn edits(grid: &Entity<Grid>, cx: &mut VisualTestContext) -> Edits {
     edits
 }
 
+// A query result that only shows its table's keys passes undo and refresh on, as a plain result does.
+#[gpui_kit::test]
+fn a_result_that_takes_no_edits_lets_undo_through(cx: &mut TestAppContext) {
+    let (_env, grid, cx) = open(cx, 3);
+    let undos = Rc::new(RefCell::new(0));
+    let sink = undos.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&grid, move |_, event: &GridEvent, _| {
+            if matches!(event, GridEvent::Undo) {
+                *sink.borrow_mut() += 1;
+            }
+        })
+        .detach()
+    });
+    let keys = |editable| TableOverlay { primary: HashSet::from([0]), local: true, editable, ..Default::default() };
+    grid.update(cx, |grid, cx| grid.set_overlay(keys(false), cx));
+    cx.simulate_keystrokes(&format!("{}-z", modifier()));
+    assert_eq!(*undos.borrow(), 0);
+    grid.update(cx, |grid, cx| grid.set_overlay(keys(true), cx));
+    cx.simulate_keystrokes(&format!("{}-z", modifier()));
+    assert_eq!(*undos.borrow(), 1, "an editable one keeps its undo");
+}
+
 // A click or Space flips a boolean in an editable table view, and does nothing in query results.
 #[gpui_kit::test]
 fn a_checkbox_flips_a_boolean_only_where_the_grid_can_be_edited(cx: &mut TestAppContext) {
@@ -406,6 +508,20 @@ fn space_types_in_a_cells_editor(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("right enter");
     cx.simulate_keystrokes("space x enter");
     assert_eq!(*edits.borrow(), [(0, 1, Some("name 0 x".into()))]);
+}
+
+// Copy in a cell's editor takes its selected text. With nothing selected the clipboard keeps what it had, rather than
+// the cell's old value.
+#[gpui_kit::test]
+fn copy_in_a_cells_editor_takes_only_its_selected_text(cx: &mut TestAppContext) {
+    let (_env, grid, cx) = open(cx, 3);
+    grid.update(cx, |grid, cx| grid.set_overlay(TableOverlay { editable: true, ..Default::default() }, cx));
+    cx.write_to_clipboard(ClipboardItem::new_string("kept".into()));
+    cx.simulate_keystrokes("right enter space x");
+    cx.simulate_keystrokes(&format!("{}-c", modifier()));
+    assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("kept"));
+    cx.simulate_keystrokes(&format!("{0}-a {0}-c", modifier()));
+    assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("name 0 x"));
 }
 
 // (id, kind) in a table view, rows (1, like) and (2, love), where kind takes like, love or wow.
@@ -511,7 +627,7 @@ fn the_list_hides_once_its_cell_scrolls_away(cx: &mut TestAppContext) {
     draw(cx);
     assert!(cx.debug_bounds("grid-choices").is_some());
     grid.update(cx, |grid, cx| {
-        grid.scroll.scroll_to(point(px(0.), px(2000.)));
+        grid.scroll.scroll_to(px(0.), 2000.);
         cx.notify();
     });
     draw(cx);
@@ -582,15 +698,50 @@ fn column_edges_resize_and_fit_resets_them(cx: &mut TestAppContext) {
     assert_eq!(read(&grid, cx, |g| g.width_px(0)), before);
 }
 
+// At the end of 3.3M rows an f32 offset holds only multiples of 8px. Rows still sit one height apart, a pointer near a
+// row's edge finds the row drawn there, and a 1px scroll moves.
+#[gpui_kit::test]
+fn the_end_of_millions_of_rows_draws_and_scrolls_evenly(cx: &mut TestAppContext) {
+    let rows = 3_300_535;
+    let mut builder = ChunkBuilder::new(1, rows);
+    for _ in 0..rows {
+        builder.push_number(|s| s.push('7'));
+        builder.end_row();
+    }
+    let one = [ColumnMeta { name: "n".into(), type_name: "INTEGER".into(), ..Default::default() }];
+    let _env = Env::new(cx);
+    let (grid, cx) = mount_with(one.to_vec().into(), builder, cx);
+    cx.simulate_keystrokes("end");
+    draw(cx);
+    read(&grid, cx, |g| {
+        let height = g.metrics.row_height;
+        for row in rows - 20..rows {
+            let top = g.row_top(row);
+            assert_eq!(g.row_top(row + 1) - top, height, "row {row}");
+            assert_eq!([g.row_at(top + px(1.)), g.row_at(top + height - px(1.))], [row, row]);
+        }
+        assert_eq!(g.row_top(rows), g.scroll.viewport().bottom(), "the last row ends at the bottom");
+    });
+    let at = read(&grid, cx, |g| g.cell_point(rows - 5, 0));
+    let before = read(&grid, cx, |g| g.scroll.y());
+    cx.simulate_event(ScrollEvent {
+        position: at,
+        delta: ScrollDelta::Pixels(point(px(0.), px(1.))),
+        modifiers: Modifiers::default(),
+        ..Default::default()
+    });
+    assert_eq!(read(&grid, cx, |g| g.scroll.y()), before - 1.);
+}
+
 #[gpui_kit::test]
 fn the_wheel_scrolls_down_and_shift_turns_it_sideways(cx: &mut TestAppContext) {
     let (_env, grid, cx) = open(cx, 500);
     let position = cell(&grid, 1, 0, cx);
-    let wheel = |y: f32, modifiers: Modifiers| ScrollWheelEvent {
+    let wheel = |y: f32, modifiers: Modifiers| ScrollEvent {
         position,
         delta: ScrollDelta::Pixels(point(px(0.), px(y))),
         modifiers,
-        touch_phase: TouchPhase::Moved,
+        ..Default::default()
     };
     cx.simulate_event(wheel(-100., Modifiers::default()));
     assert_eq!(read(&grid, cx, |g| g.scroll.position().y), px(100.));
@@ -660,7 +811,7 @@ fn the_bars_never_cover_the_last_row_or_column(cx: &mut TestAppContext) {
     assert_eq!(hit(corner - point(px(1.), px(1.)), cx), Some(Target::Cell { row: 499, col: 2 }));
 }
 
-// GPUI Kit's bar takes every button, so a right-click would scroll and the menu would act on the focused cell.
+// GPUI Kit's bar takes only the primary button, so a right-click would reach the grid and open the focused cell's menu.
 #[gpui_kit::test]
 fn a_right_click_in_a_lane_neither_scrolls_nor_opens_the_menu(cx: &mut TestAppContext) {
     let (_env, grid, cx) = scrolling_both_ways(cx);
@@ -722,6 +873,36 @@ fn a_wider_theme_track_stays_in_its_lane(cx: &mut TestAppContext) {
     let body = read(&grid, cx, |g| g.scroll.viewport());
     press(cx, point(body.right() - px(8.), body.center().y), MouseButton::Left);
     assert_eq!(read(&grid, cx, |g| g.scroll.position()), point(px(0.), px(0.)), "a click on the cells beside the lane");
+}
+
+// The one-line editor would drop the tab or line break, so the viewer edits those cells.
+#[gpui_kit::test]
+fn a_cell_holding_a_tab_or_line_break_is_edited_in_the_viewer(cx: &mut TestAppContext) {
+    let _env = Env::new(cx);
+    let mut builder = ChunkBuilder::new(3, 3);
+    for text in ["plain", "a\tb", "a\r\nb"] {
+        builder.push_number(|s| s.push('1'));
+        builder.push_text(|s| s.push_str(text));
+        builder.push_null();
+        builder.end_row();
+    }
+    let (grid, cx) = mount(builder, cx);
+    grid.update(cx, |grid, cx| grid.set_overlay(TableOverlay { editable: true, ..Default::default() }, cx));
+    let viewed = Rc::new(RefCell::new(Vec::new()));
+    let sink = viewed.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&grid, move |_, event: &GridEvent, _| {
+            if let GridEvent::EditInViewer { row, column } = event {
+                sink.borrow_mut().push((*row, *column));
+            }
+        })
+        .detach()
+    });
+    cx.simulate_keystrokes("right enter");
+    assert!(read(&grid, cx, |g| g.editing.is_some()), "plain text edits in place");
+    cx.simulate_keystrokes("escape down enter down enter");
+    assert_eq!(*viewed.borrow(), [(1, 1), (2, 1)]);
+    assert!(read(&grid, cx, |g| g.editing.is_none()));
 }
 
 #[gpui_kit::test]

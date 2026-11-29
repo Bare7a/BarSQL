@@ -3,9 +3,8 @@ use std::sync::Arc;
 
 use barsql_app::{ResultEdits, ResultTable};
 use barsql_core::schema::primary_keys;
-use barsql_core::{RowDelete, RowUpdate, SqlDialect};
-use barsql_db::{Cell, CellKind, ChunkBuilder, ResultSet};
-use barsql_sql::{TypeFamily, type_family};
+use barsql_core::{ColumnInfo, RowDelete, RowUpdate, SqlDialect};
+use barsql_db::{Cell, ChunkBuilder, ResultSet};
 
 use crate::grid::{Choices, TableOverlay};
 use crate::table_edits::{Keys, Outcome, Staging, changes_row, key_row};
@@ -84,44 +83,24 @@ impl ResultEditor {
             }
             deleted = pending.deletes.iter().filter_map(|key| keys.row_of(key)).collect();
         }
-        let info = |column: usize| {
-            let name = self.table.columns.get(column)?.as_deref()?;
-            self.table.catalog.iter().find(|c| c.name == name)
-        };
-        let choices = (0..set.columns.len())
-            .filter_map(|column| {
-                let info = info(column).filter(|c| !c.enum_values.is_empty())?;
-                Some((
-                    column,
-                    Choices { values: info.enum_values.clone().into(), nullable: info.is_nullable, open: false },
-                ))
-            })
-            .collect();
-        TableOverlay {
-            staged: Arc::new(staged),
-            deleted,
-            primary: self.key_columns.iter().map(|(column, _)| *column).collect(),
-            choices,
-            locked_columns: (0..set.columns.len()).filter(|&c| info(c).is_none_or(|c| c.is_computed)).collect(),
-            local: true,
-            editable,
-            ..Default::default()
-        }
+        TableOverlay { staged: Arc::new(staged), deleted, editable, ..table_overlay(&self.table, set) }
     }
 
     // Brings an overlay from `overlay` up to date with the last change alone, as building it again is a pass over
     // everything staged.
-    pub fn patch(&self, overlay: &mut TableOverlay) {
-        let Some(keys) = &self.keyed else { return };
+    // True when a staged value changed.
+    pub fn patch(&self, overlay: &mut TableOverlay) -> bool {
+        let Some(keys) = &self.keyed else { return false };
         let pending = &self.staging.pending;
         let staged = Arc::make_mut(&mut overlay.staged);
+        let mut changed = false;
         for key in self.staging.touched() {
             let Some(row) = keys.row_of(key) else { continue };
             let edits = pending.edits.get(key);
             for (column, name) in self.table.columns.iter().enumerate() {
-                match name.as_ref().and_then(|name| edits?.get(name)) {
-                    Some(value) => staged.insert((row, column), value.clone()),
-                    None => staged.remove(&(row, column)),
+                changed |= match name.as_ref().and_then(|name| edits?.get(name)) {
+                    Some(value) => staged.insert((row, column), value.clone()).as_ref() != Some(value),
+                    None => staged.remove(&(row, column)).is_some(),
                 };
             }
             if pending.deletes.contains(key) {
@@ -130,6 +109,7 @@ impl ResultEditor {
                 overlay.deleted.remove(&row);
             }
         }
+        changed
     }
 
     pub fn edits(&self) -> ResultEdits {
@@ -202,6 +182,36 @@ impl ResultEditor {
     }
 }
 
+// The table's column behind a result column. None for an expression or another table's value.
+pub fn column_info(table: &ResultTable, column: usize) -> Option<&ColumnInfo> {
+    let name = table.columns.get(column)?.as_deref()?;
+    table.catalog.iter().find(|c| c.name == name)
+}
+
+// What the table says of the result's columns, whether or not its rows can be edited: its keys, where its foreign keys
+// lead and the values a column takes from a list.
+pub fn table_overlay(table: &ResultTable, set: &ResultSet) -> TableOverlay {
+    let mut overlay = TableOverlay { local: true, ..Default::default() };
+    for column in 0..set.columns.len() {
+        let info = column_info(table, column);
+        if info.is_none_or(|c| c.is_computed) {
+            overlay.locked_columns.insert(column);
+        }
+        let Some(info) = info else { continue };
+        if info.is_primary {
+            overlay.primary.insert(column);
+        }
+        if info.is_foreign && !info.foreign_table.is_empty() {
+            overlay.foreign.insert(column, info.foreign_table.clone());
+        }
+        if !info.enum_values.is_empty() {
+            let values = info.enum_values.clone().into();
+            overlay.choices.insert(column, Choices { values, nullable: info.is_nullable, open: false });
+        }
+    }
+    overlay
+}
+
 fn keyed<'a>(keyed: &'a mut Option<Keys>, set: &ResultSet, columns: &[(usize, String)]) -> &'a Keys {
     keyed.get_or_insert_with(|| Keys::for_columns(set, columns))
 }
@@ -215,7 +225,7 @@ fn push_cell(builder: &mut ChunkBuilder, cell: Cell<'_>) {
     }
 }
 
-// What was written keeps the kind its cell had, where it fits: digits stay a number and true or false a boolean.
+// What was written keeps the kind it showed with while staged.
 fn push_written(
     builder: &mut ChunkBuilder,
     before: Cell<'_>,
@@ -223,26 +233,16 @@ fn push_written(
     type_name: &str,
     dialect: Option<SqlDialect>,
 ) {
-    let Some(text) = value else { return builder.push_null() };
-    let number = text.parse::<f64>().is_ok();
-    let flag = matches!(text, "true" | "false");
-    let kind = match before {
-        Cell::Number(_) if number => CellKind::Number,
-        Cell::Bool(_) if flag => CellKind::Bool,
-        Cell::Null => match type_family(dialect, type_name) {
-            TypeFamily::Number if number => CellKind::Number,
-            TypeFamily::Boolean if flag => CellKind::Bool,
-            _ => CellKind::Text,
-        },
-        _ => CellKind::Text,
-    };
-    builder.push_kind(kind, |out| out.push_str(text));
+    match value {
+        Some(text) => push_cell(builder, barsql_io::typed(before, text, type_name, dialect)),
+        None => builder.push_null(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use barsql_core::ColumnInfo;
-    use barsql_db::ColumnMeta;
+    use barsql_db::{CellKind, ColumnMeta};
 
     use super::*;
 
@@ -367,6 +367,22 @@ mod tests {
         let catalog = vec![ColumnInfo { name: "id".into(), ..Default::default() }];
         let keyless = ResultTable { columns: vec![Some("id".into()), None, None], catalog, ..Default::default() };
         assert!(ResultEditor::new(keyless, &set).is_none(), "no primary key");
+    }
+
+    #[test]
+    fn a_tables_keys_show_without_an_editor() {
+        let set = set(&[[Some("1"), Some("ann"), Some("ANN")]]);
+        let key = |name: &str| ColumnInfo { name: name.into(), is_primary: true, ..Default::default() };
+        let foreign = ColumnInfo { name: "name".into(), is_foreign: true, foreign_table: "names".into(), ..key("") };
+        let catalog = vec![key("user_id"), key("lang"), ColumnInfo { is_primary: false, ..foreign }];
+        let columns = vec![Some("user_id".into()), Some("name".into()), None];
+        let table = ResultTable { columns, catalog, ..Default::default() };
+        let overlay = table_overlay(&table, &set);
+        assert_eq!(overlay.primary, HashSet::from([0]));
+        assert_eq!(overlay.foreign, HashMap::from([(1, "names".to_string())]));
+        assert_eq!(overlay.locked_columns, HashSet::from([2]));
+        assert!(overlay.local && !overlay.editable);
+        assert!(ResultEditor::new(table, &set).is_none(), "half the primary key");
     }
 
     #[test]

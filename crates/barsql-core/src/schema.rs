@@ -14,6 +14,9 @@ pub struct ColumnInfo {
     pub foreign_table: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub foreign_column: String,
+    // The key's name, or SQLite's number for it, which tells two keys to the same table apart.
+    #[serde(skip)]
+    pub foreign_key: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub default_val: String,
     // Filled in by the server: identity, auto_increment, rowid alias.
@@ -37,6 +40,23 @@ pub struct TableInfo {
     pub name: String,
     #[serde(rename = "type")]
     pub kind: String,
+}
+
+// One row per column of a key pointing at the table; a multi-column key's rows share `key`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferencingKey {
+    pub schema: String,
+    pub table: String,
+    pub key: String,
+    pub column: String,
+    pub referenced_column: String,
+}
+
+// A table's size as the catalog estimates it: rows, and bytes of data and indexes. None where it keeps no figure.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableSize {
+    pub rows: Option<i64>,
+    pub bytes: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
@@ -242,6 +262,17 @@ pub struct SchemaInfo {
     pub name: String,
 }
 
+// A database on the server, for connections that list them all.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseInfo {
+    pub name: String,
+    // The login may connect. Postgres lists databases it can't open.
+    pub can_connect: bool,
+    // Created by the server, like Postgres' postgres or SQL Server's master. Hidden unless asked for.
+    pub system: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaTables {
     pub schema: String,
@@ -264,6 +295,9 @@ pub struct ConnectionStatus {
     pub user: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub host: String,
+    // As the server words it, like "17.2 (Debian 17.2-1.pgdg120+1)". Empty where the engine doesn't say.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version: String,
 }
 
 pub fn primary_keys(columns: &[ColumnInfo]) -> Vec<String> {

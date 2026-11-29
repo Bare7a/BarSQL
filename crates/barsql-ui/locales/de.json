@@ -29,6 +29,8 @@
     }
   },
   "app": {
+    "recentConnections": "Zuletzt verwendete Verbindungen",
+    "pickEngine": "Oder mit einer Engine beginnen",
     "queryTabWithConn": "Abfrage {{num}} · {{conn}}",
     "statusRunning": "Läuft… {{seconds}} s",
     "statusStreaming_one": "Lädt… {{count}} Zeile · {{seconds}} s",
@@ -45,6 +47,8 @@
     "columnCount_other": "{{count}} Spalten"
   },
   "editor": {
+    "moveToDatabase": "Datenbank wechseln",
+    "databaseBusy": "Erst Transaktion oder Änderungen abschließen",
     "sql": {
       "columnsCount_one": "{{count}} Spalte",
       "columnsCount_other": "{{count}} Spalten",
@@ -75,9 +79,21 @@
     "contextFormat": "SQL formatieren",
     "beginTxn": "Transaktion starten",
     "beginTxnHint": "Abfragen in diesem Tab laufen darin, bis Sie committen oder zurückrollen",
-    "contextGoToDefinition": "Gehe zu Definition"
+    "contextGoToDefinition": "Gehe zu Definition",
+    "changedOnDisk": "Die Datei dieser Abfrage wurde auf der Festplatte geändert.",
+    "goneFromDisk": "Die Datei dieser Abfrage wurde gelöscht oder verschoben. Beim Speichern wird sie neu geschrieben.",
+    "reloadFromDisk": "Neu laden",
+    "keepMine": "Meine Änderungen behalten",
+    "saveOptions": "Speicheroptionen",
+    "saveAs": "Speichern unter…"
   },
   "connection": {
+    "showAllDatabases": "Alle Datenbanken anzeigen",
+    "showAllDatabasesHint": "Zeigt die Datenbanken des Servers in der Seitenleiste.",
+    "defaultDatabase": "Standarddatenbank",
+    "pasteUrl": "Felder aus einer Verbindungs-URL in der Zwischenablage ausfüllen",
+    "copyUrl": "Als URL kopieren, ohne Passwort",
+    "clipboardNotUrl": "Die Zwischenablage enthält keine Verbindungs-URL, die BarSQL lesen kann",
     "turso": "Turso / libSQL",
     "clickhouse": "ClickHouse",
     "sqlserver": "SQL Server",
@@ -120,10 +136,22 @@
     "driverNotInBuild": "{{driver}} ist in diesem Build nicht verfügbar."
   },
   "results": {
+    "planFullScan": "Vollständiger Scan",
+    "planFullScanHint": "Liest jede Zeile der Tabelle. Ein Index auf den gefilterten Spalten kann die meisten überspringen",
     "messages": "Meldungen",
     "messagesCount": "{{count}} Meldung",
     "messagesCount_other": "{{count}} Meldungen",
     "copyMessages": "Alle Meldungen kopieren",
+    "messagesMatched_one": "{{matched}} von {{count}} Meldung",
+    "messagesMatched_other": "{{matched}} von {{count}} Meldungen",
+    "messagesWarnings_one": "{{count}} Warnung",
+    "messagesWarnings_other": "{{count}} Warnungen",
+    "filterMessages": "Meldungen filtern",
+    "filterAll": "Alle",
+    "filterWarnings": "Warnungen",
+    "filterNotices": "Hinweise",
+    "filterInfo": "Info",
+    "noMessagesMatch": "Keine Meldung passt zum Filter",
     "outcomeRows": "{{count}} Zeile",
     "outcomeRows_other": "{{count}} Zeilen",
     "outcomeAffected": "{{count}} Zeile betroffen",
@@ -145,8 +173,9 @@
     "copyMessage": "Meldung kopieren",
     "metaRows_one": "{{count}} Zeile · {{ms}} ms",
     "metaRows_other": "{{count}} Zeilen · {{ms}} ms",
-    "metaRowsShort_one": "{{ms}} ms · {{count}} Zeile",
-    "metaRowsShort_other": "{{ms}} ms · {{count}} Zeilen",
+    "metaAffected_one": "{{count}} Zeile betroffen · {{ms}} ms",
+    "metaAffected_other": "{{count}} Zeilen betroffen · {{ms}} ms",
+    "metaDone": "Fertig · {{ms}} ms",
     "copyAs": "Kopieren als {{format}}",
     "planShowQuiet_one": "1 weiteres anzeigen (0 oder false)",
     "planShowQuiet_other": "{{count}} weitere anzeigen (0 oder false)",
@@ -158,6 +187,17 @@
     "discardConfirm": "Verwerfen und ausführen"
   },
   "sidebar": {
+    "schemaFailed": "Das Schema konnte nicht geladen werden",
+    "connectFailed": "Verbindung zu {{name}} fehlgeschlagen",
+    "newDatabase": "Neue Datenbank…",
+    "databaseInUse": "„{{tab}}“ hat auf dieser Datenbank unerledigte Arbeit.",
+    "databaseOptions": "Datenbankoptionen",
+    "databases": "Datenbanken",
+    "databaseDefault": "Standard",
+    "showSystemDatabases": "Systemdatenbanken",
+    "filterDatabases": "Datenbanken filtern",
+    "databaseNoAccess": "kein Zugriff",
+    "connectToListDatabases": "Verbinden, um Datenbanken zu sehen",
     "newTable": "Neue Tabelle…",
     "editStructure": "Struktur bearbeiten…",
     "viewStructure": "Struktur anzeigen",
@@ -181,7 +221,14 @@
       "identity": "automatisch erzeugt",
       "computed": "berechnet",
       "values": "Werte: {{values}}"
-    }
+    },
+    "personal": "Persönlich",
+    "sharedFolders": "Geteilte Ordner für diese Verbindung",
+    "addSharedFolder": "Geteilten Ordner hinzufügen…",
+    "pickSharedFolder": "Ordner mit SQL-Dateien auswählen",
+    "openFolder": "Ordner öffnen",
+    "removeFromConnection": "Aus dieser Verbindung entfernen",
+    "moveQueryTo": "Verschieben nach"
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",
@@ -208,6 +255,12 @@
     "arrayError": "Das lässt sich nicht mehr als Array lesen."
   },
   "jsonViewer": {
+    "referencedBy": "Referenziert von",
+    "fields": "Felder",
+    "json": "JSON",
+    "copyValue": "Zum Kopieren klicken",
+    "noFieldMatch": "Keine Spalte und kein Wert passt zum Filter",
+    "allNull": "Jede Spalte ist NULL",
     "filterPlaceholder": "Schlüssel und Werte filtern",
     "noMatch": "// Kein Schlüssel und kein Wert passt zum Filter",
     "row": "Zeile {{number}}",
@@ -242,6 +295,7 @@
     "showAllColumns": "Alle Spalten einblenden"
   },
   "tableView": {
+    "clearFilter": "Filter leeren",
     "structure": "Struktur",
     "markRows": "{{count}} Zeile zum Löschen markieren",
     "markRows_other": "{{count}} Zeilen zum Löschen markieren",
@@ -263,7 +317,8 @@
   "shortcuts": {
     "items": {
       "runSelection": "Auswahl oder Anweisung ausführen",
-      "commandPalette": "Befehlspalette"
+      "commandPalette": "Befehlspalette",
+      "saveQueryAs": "Abfrage speichern unter"
     }
   },
   "tabs": {
@@ -323,6 +378,8 @@
     "zoom": "Zoomen",
     "bringAllToFront": "Alle nach vorne bringen",
     "stripedRows": "Gestreifte Zeilen",
+    "typeColors": "Werte nach Typ einfärben",
+    "enterAcceptsSuggestions": "Vorschläge mit Enter übernehmen",
     "commandPalette": "Befehlspalette…"
   },
   "errors": {
@@ -338,8 +395,12 @@
     "sessionNotSaved": "Offene Tabs konnten nicht gespeichert werden: {{error}}. BarSQL öffnet sie eventuell nicht so wieder, wie sie jetzt sind.",
     "historyNotSaved": "Der Abfrageverlauf konnte nicht gespeichert werden: {{error}}. Neue Abfragen erscheinen erst wieder unter „Zuletzt“, wenn das Speichern gelingt.",
     "code": "Code {{code}}",
+    "hintLabel": "Tipp",
     "useName": "{{name}} verwenden",
-    "didYouMean": "Meinten Sie {{name}}?"
+    "didYouMean": "Meinten Sie {{name}}?",
+    "bug": "In BarSQL ist ein interner Fehler aufgetreten. Details stehen in crash.log im Datenordner.",
+    "moveQueryFailed": "Abfrage konnte nicht verschoben werden",
+    "addFolderFailed": "Ordner konnte nicht hinzugefügt werden"
   },
   "goToLine": { "title": "Gehe zu Zeile", "label": "Zeile oder Zeile:Spalte", "go": "Gehe zu" },
   "status": {
@@ -356,12 +417,60 @@
     "readOnly": "Schreibgeschützt",
     "protected": "Fragt vor Änderungen",
     "extensions": "{{count}} Erweiterung",
-    "extensions_other": "{{count}} Erweiterungen"
+    "extensions_other": "{{count}} Erweiterungen",
+    "showSidebar": "Seitenleiste einblenden",
+    "hideSidebar": "Seitenleiste ausblenden",
+    "showJsonViewer": "JSON-Viewer einblenden",
+    "hideJsonViewer": "JSON-Viewer ausblenden",
+    "aiRead": "KI-Zugriff",
+    "aiWrite": "KI darf schreiben",
+    "aiReadHint": "KI-Apps können diese Datenbank über MCP abfragen",
+    "aiWriteHint": "KI-Apps können diese Datenbank über MCP abfragen und ändern",
+    "update": {
+      "available": "Update auf {{version}}",
+      "downloading": "Update {{percent}} %",
+      "busy": "Update läuft…",
+      "ready": "Neu starten für Update",
+      "failed": "Update fehlgeschlagen"
+    },
+    "details": {
+      "latency": "Antwortzeit beim Verbinden: {{ms}} ms",
+      "database": "Datenbank {{database}} · Schema {{schema}}",
+      "databaseOnly": "Datenbank {{database}}",
+      "ssh": "Über SSH {{address}}",
+      "tls": "TLS: {{mode}}"
+    }
   },
   "theme": {
     "dark": "Dunkel",
     "light": "Hell",
-    "system": "Wie System"
+    "system": "Wie System",
+    "laterDark": "{{name}} wird angezeigt, sobald Ihr System in den dunklen Modus wechselt",
+    "laterLight": "{{name}} wird angezeigt, sobald Ihr System in den hellen Modus wechselt",
+    "darkThemes": "Dunkles Design",
+    "lightThemes": "Helles Design",
+    "select": "Design auswählen…",
+    "search": "Designs durchsuchen…",
+    "customize": "Aktuelles Design anpassen…",
+    "openFolder": "Design-Ordner öffnen",
+    "customName": "{{name}} (angepasst)",
+    "customNameN": "{{name}} (angepasst {{n}})",
+    "customizeFailed": "Die Kopie des Designs konnte nicht gespeichert werden: {{error}}",
+    "openFile": "Datei öffnen",
+    "problems": {
+      "unreadable": "konnte nicht gelesen werden: {{error}}",
+      "notJson": "Zeile {{line}}, Spalte {{column}}: {{error}}",
+      "tooBig": "ist größer als 1 MB und wurde übersprungen",
+      "noThemes": "enthält keine Designs",
+      "missingName": "ein Design hat keinen Namen",
+      "missingMode": "{{theme}} braucht \"mode\": \"dark\" oder \"light\"",
+      "builtInName": "{{theme}} ist der Name eines eingebauten Designs",
+      "duplicateName": "{{theme}} wird bereits von einem anderen Design verwendet",
+      "badValue": "{{theme}}: {{key}} ist ungültig",
+      "unknownKey": "{{theme}}: {{key}} ist kein Design-Schlüssel",
+      "more": "und {{count}} weiteres Problem",
+      "more_other": "und {{count}} weitere Probleme"
+    }
   },
   "commandPalette": {
     "placeholder": "Befehl eingeben…",
@@ -373,6 +482,8 @@
     "description": "Jeder Wert wird als SQL in die Abfrage eingesetzt, Text also in Anführungszeichen: 'Ann'. Ein leerer Wert läuft als NULL."
   },
   "import": {
+    "runRows": "{{rows}} Zeile importieren",
+    "runRows_other": "{{rows}} Zeilen importieren",
     "notUtf8": "Diese Datei ist kein UTF-8-Text, daher werden Zeichen, die sich nicht lesen lassen, als � importiert. Speichern Sie sie als UTF-8 und wählen Sie sie erneut.",
     "fileRows_one": "{{rows}} Zeile",
     "fileRows_other": "{{rows}} Zeilen",
@@ -414,8 +525,6 @@
     "rowsBy": "Zeilen nach {{label}}",
     "valuesBy": "{{values}} nach {{label}}",
     "nothingToCombine": "Jedes Label hat nur eine Zeile, es gibt also nichts zusammenzufassen",
-    "rowCount_one": "{{count}} Zeile",
-    "rowCount_other": "{{count}} Zeilen",
     "cappedTop": "die größten {{shown}} von {{total}} Beschriftungen",
     "cappedFirst": "die ersten {{shown}} von {{total}} Beschriftungen",
     "cappedRows": "erste {{count}} Zeilen",
@@ -453,6 +562,11 @@
     }
   },
   "erDiagram": {
+    "exportSvg": "Als SVG speichern",
+    "tables": "{{count}} Tabelle",
+    "tables_other": "{{count}} Tabellen",
+    "foreignKeys": "{{count}} Fremdschlüssel",
+    "foreignKeys_other": "{{count}} Fremdschlüssel",
     "menu": "ER-Diagramm",
     "title": "ER-Diagramm · {{schema}}",
     "loading": "Tabellen werden geladen…",
@@ -462,14 +576,20 @@
     "search": "Tabelle suchen",
     "matches": "{{index}} von {{count}}",
     "noMatches": "Keine Tabelle passt",
-    "keysOnly": "Nur Schlüssel",
     "keysOnlyTooltip": "Nur die Schlüsselspalten zeigen",
     "zoomIn": "Vergrößern",
     "zoomOut": "Verkleinern",
     "zoomReset": "Zurück auf 100 %",
-    "fit": "Einpassen",
     "fitTooltip": "Das ganze Diagramm zeigen",
     "open": "Tabelle öffnen"
+  },
+  "schemaChange": {
+    "createDatabase": "Neue Datenbank",
+    "renameDatabase": "Datenbank umbenennen",
+    "dropDatabase": "Datenbank löschen",
+    "dropDatabaseDescription": "„{{name}}“ mit allen Daten löschen? Dies kann nicht rückgängig gemacht werden.",
+    "name": "Name",
+    "created": "„{{name}}“ erstellt"
   },
   "schemaDiff": {
     "menu": "Schema vergleichen…",
@@ -594,5 +714,19 @@
       "autoIncrement": "Auto-Inkrement",
       "seeded": "Identität ({{seed}}, {{increment}})"
     }
+  },
+  "quickSearch": {
+    "groupTabs": "Offene Tabs",
+    "groupTables": "Tabellen",
+    "groupSaved": "Gespeicherte Abfragen",
+    "groupConnections": "Verbindungen",
+    "navigate": "Navigieren",
+    "open": "Öffnen",
+    "close": "Schließen"
+  },
+  "dialog": {
+    "saveTo": "Speichern in",
+    "saveToFile": "Erstellt {{file}}",
+    "deleteSharedDescription": "{{file}} von der Festplatte löschen? Verknüpfte Editor-Tabs bleiben offen, sind aber nicht mehr synchronisiert."
   }
 }
