@@ -79,7 +79,13 @@
     "contextFormat": "Formatear el SQL",
     "beginTxn": "Iniciar transacción",
     "beginTxnHint": "Las consultas de esta pestaña se ejecutan dentro de ella hasta que hagas commit o rollback",
-    "contextGoToDefinition": "Ir a la definición"
+    "contextGoToDefinition": "Ir a la definición",
+    "changedOnDisk": "El archivo de esta consulta cambió en el disco.",
+    "goneFromDisk": "El archivo de esta consulta se eliminó o se movió. Al guardar se vuelve a escribir.",
+    "reloadFromDisk": "Recargar",
+    "keepMine": "Conservar mis cambios",
+    "saveOptions": "Opciones de guardado",
+    "saveAs": "Guardar como…"
   },
   "connection": {
     "showAllDatabases": "Mostrar todas las bases de datos",
@@ -215,7 +221,14 @@
       "identity": "generada automáticamente",
       "computed": "calculada",
       "values": "valores: {{values}}"
-    }
+    },
+    "personal": "Personales",
+    "sharedFolders": "Carpetas compartidas de esta conexión",
+    "addSharedFolder": "Añadir carpeta compartida…",
+    "pickSharedFolder": "Elige una carpeta de archivos SQL",
+    "openFolder": "Abrir carpeta",
+    "removeFromConnection": "Quitar de esta conexión",
+    "moveQueryTo": "Mover a"
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",
@@ -304,7 +317,8 @@
   "shortcuts": {
     "items": {
       "runSelection": "Ejecutar la selección o la sentencia",
-      "commandPalette": "Paleta de comandos"
+      "commandPalette": "Paleta de comandos",
+      "saveQueryAs": "Guardar consulta como"
     }
   },
   "tabs": {
@@ -383,7 +397,9 @@
     "useName": "Usar {{name}}",
     "didYouMean": "¿Quisiste decir {{name}}?",
     "bug": "BarSQL encontró un fallo interno. Los detalles están en crash.log, en la carpeta de datos.",
-    "pathNotText": "No se puede usar {{path}}: su ruta no es UTF-8 válido. Renómbralo e inténtalo de nuevo."
+    "pathNotText": "No se puede usar {{path}}: su ruta no es UTF-8 válido. Renómbralo e inténtalo de nuevo.",
+    "moveQueryFailed": "No se pudo mover la consulta",
+    "addFolderFailed": "No se pudo añadir la carpeta"
   },
   "goToLine": {
     "title": "Ir a la línea",
@@ -690,5 +706,10 @@
     "navigate": "Navegar",
     "open": "Abrir",
     "close": "Cerrar"
+  },
+  "dialog": {
+    "saveTo": "Guardar en",
+    "saveToFile": "Crea {{file}}",
+    "deleteSharedDescription": "¿Eliminar {{file}} del disco? Las pestañas del editor vinculadas siguen abiertas, pero dejan de sincronizarse."
   }
 }

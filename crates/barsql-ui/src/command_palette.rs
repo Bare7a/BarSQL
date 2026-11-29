@@ -40,6 +40,7 @@ fn catalog(cx: &App) -> Vec<(String, Box<dyn Action>)> {
         (item("editor.contextGoToDefinition"), Box::new(GoToDefinition)),
         (item("editor.contextChangeAll"), Box::new(SelectAllOccurrences)),
         (item("shortcuts.items.saveQuery"), Box::new(SaveQuery)),
+        (item("shortcuts.items.saveQueryAs"), Box::new(SaveQueryAs)),
         (item("shortcuts.items.renameSavedQuery"), Box::new(RenameSavedQuery)),
         (item("editor.beginTxn"), Box::new(BeginTransaction)),
         (item("commandPalette.commitTxn"), Box::new(CommitTransaction)),

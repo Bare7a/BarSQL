@@ -11,7 +11,7 @@ use crate::i18n::{t, t_count, t_with};
 use crate::modal::{self, Modal};
 use crate::tokens::TEXT_SM;
 
-type OnText = Rc<dyn Fn(String, &mut Window, &mut App)>;
+type OnText = Rc<dyn Fn(String, usize, &mut Window, &mut App)>;
 
 // Passes on the trimmed value, never an empty one.
 pub struct Prompt {
@@ -23,39 +23,72 @@ pub struct Prompt {
     pub confirm: SharedString,
 }
 
+// A line under a choice, from the typed text and the picked option.
+pub type Hint = Rc<dyn Fn(&str, usize, &App) -> Option<SharedString>>;
+
+// Options under a prompt's field, each a label and a tooltip.
+pub struct Choice {
+    pub label: SharedString,
+    pub options: Vec<(SharedString, SharedString)>,
+    pub picked: usize,
+    pub hint: Hint,
+}
+
 struct PromptForm {
     input: Entity<InputState>,
     description: Option<SharedString>,
     label: SharedString,
     confirm: SharedString,
+    choice: Option<Choice>,
     on_confirm: OnText,
     _subscriptions: Vec<Subscription>,
 }
 
 impl PromptForm {
-    fn value(&self, cx: &App) -> Option<(String, OnText)> {
+    fn value(&self, cx: &App) -> Option<(String, usize, OnText)> {
         let value = self.input.read(cx).value().trim().to_string();
-        (!value.is_empty()).then(|| (value, self.on_confirm.clone()))
+        let picked = self.choice.as_ref().map_or(0, |choice| choice.picked);
+        (!value.is_empty()).then(|| (value, picked, self.on_confirm.clone()))
+    }
+
+    fn choice(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let choice = self.choice.as_ref()?;
+        let options = choice.options.iter().enumerate().map(|(ix, (label, tooltip))| {
+            form::toggle(("prompt-choice", ix), label.clone(), ix == choice.picked)
+                .debug_selector(move || format!("prompt-choice-{ix}"))
+                .when(!tooltip.is_empty(), |button| button.tooltip(tooltip.clone()))
+                // Back to the field, so Enter still saves.
+                .on_click(cx.listener(move |form, _, window, cx| {
+                    if let Some(choice) = form.choice.as_mut() {
+                        choice.picked = ix;
+                    }
+                    form.input.update(cx, |input, cx| input.focus(window, cx));
+                    cx.notify();
+                }))
+        });
+        let text = self.input.read(cx).value().trim().to_string();
+        let hint = (choice.hint)(&text, choice.picked, cx).map(|hint| form::hint(hint, cx));
+        Some(form::group(choice.label.clone(), form::toggle_group().children(options), cx).children(hint))
     }
 }
 
-fn submit(entry: Option<(String, OnText)>, window: &mut Window, cx: &mut App) {
-    if let Some((value, on_confirm)) = entry {
+fn submit(entry: Option<(String, usize, OnText)>, window: &mut Window, cx: &mut App) {
+    if let Some((value, picked, on_confirm)) = entry {
         window.close_dialog(cx);
-        on_confirm(value, window, cx);
+        on_confirm(value, picked, window, cx);
     }
 }
 
 impl Render for PromptForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let empty = self.value(cx).is_none();
+        let choice = self.choice(cx);
         v_flex()
             .child(
-                modal::body().children(self.description.clone().map(|d| modal::description(d, cx))).child(form::group(
-                    self.label.clone(),
-                    form::input(&self.input, window, cx),
-                    cx,
-                )),
+                modal::body()
+                    .children(self.description.clone().map(|d| modal::description(d, cx)))
+                    .child(form::group(self.label.clone(), form::input(&self.input, window, cx), cx))
+                    .children(choice),
             )
             .child(
                 modal::footer(cx)
@@ -83,7 +116,21 @@ pub fn prompt(
     cx: &mut App,
     on_confirm: impl Fn(String, &mut Window, &mut App) + 'static,
 ) {
-    let on_confirm: OnText = Rc::new(on_confirm);
+    open_prompt(prompt, None, window, cx, Rc::new(move |value, _, window, cx| on_confirm(value, window, cx)));
+}
+
+// `on_confirm` also gets the picked option's index.
+pub fn prompt_choice(
+    prompt: Prompt,
+    choice: Choice,
+    window: &mut Window,
+    cx: &mut App,
+    on_confirm: impl Fn(String, usize, &mut Window, &mut App) + 'static,
+) {
+    open_prompt(prompt, Some(choice), window, cx, Rc::new(on_confirm));
+}
+
+fn open_prompt(prompt: Prompt, choice: Option<Choice>, window: &mut Window, cx: &mut App, on_confirm: OnText) {
     let form = cx.new(|cx| {
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(prompt.placeholder.clone()).default_value(prompt.initial.clone())
@@ -98,6 +145,7 @@ pub fn prompt(
             description: prompt.description.clone(),
             label: prompt.label.clone(),
             confirm: prompt.confirm.clone(),
+            choice,
             on_confirm,
             _subscriptions: subscriptions,
         }

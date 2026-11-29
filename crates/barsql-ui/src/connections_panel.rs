@@ -10,7 +10,7 @@ use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollbarAxis;
-use gpui_kit::component::{ActiveTheme, Icon, IconName, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -23,7 +23,7 @@ use crate::saved_queries::failed;
 use crate::schema;
 use crate::scrollbars::HoverScrollbar as _;
 use crate::state::{self, set_setting_json, setting_json};
-use crate::tokens::{ICON_MD, ICON_XS, RADIUS, TEXT_BASE, TEXT_SM, TEXT_XS};
+use crate::tokens::{ICON_MD, RADIUS, TEXT_BASE, TEXT_XS};
 
 const COLLAPSED_KEY: &str = "barsql-folders-collapsed";
 
@@ -37,28 +37,8 @@ struct ConnectionDrag {
 
 impl Render for ConnectionDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        div()
-            .px(rems(0.462))
-            .py(rems(0.231))
-            .rounded(RADIUS)
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
-            .text_size(TEXT_SM)
-            .opacity(0.9)
-            .child(self.name.clone())
+        list_nav::drag_chip(self.name.clone(), cx)
     }
-}
-
-fn drop_ring(style: StyleRefinement, cx: &App) -> StyleRefinement {
-    style.shadow(vec![BoxShadow {
-        color: cx.theme().primary,
-        offset: point(px(0.), px(0.)),
-        blur_radius: px(0.),
-        spread_radius: px(1.),
-        inset: true,
-    }])
 }
 
 pub enum ConnectionsEvent {
@@ -560,7 +540,7 @@ impl ConnectionsPanel {
                 ConnectionDrag { id: connection.id.clone(), name: connection.name.clone().into() },
                 |drag, _, _, cx| cx.new(|_| drag.clone()),
             )
-            .drag_over::<ConnectionDrag>(|style, _, _, cx| drop_ring(style, cx))
+            .drag_over::<ConnectionDrag>(|style, _, _, cx| list_nav::drop_ring(style, cx))
             .on_drop(cx.listener({
                 let target = connection.id.clone();
                 move |this, drag: &ConnectionDrag, window, cx| this.reorder(&drag.id, &target, window, cx)
@@ -577,28 +557,18 @@ impl ConnectionsPanel {
         let this = cx.entity().downgrade();
         let menu_folder = folder.clone();
         let toggle = folder.id.clone();
-        let header = h_flex()
-            .id(SharedString::from(format!("folder-{}", folder.id)))
+        let id = SharedString::from(format!("folder-{}", folder.id));
+        let icon = Icon::new(IconName::Folder);
+        let header = list_nav::group_header(id, collapsed, icon, folder.name.clone(), members.len(), cx)
             .mt(rems(0.154))
             .py(rems(0.385))
             .px(rems(0.462))
-            .gap(rems(0.462))
-            .rounded(RADIUS)
-            .cursor_pointer()
-            .text_size(TEXT_XS)
-            .font_semibold()
-            .text_color(theme.muted_foreground)
-            .hover(|s| s.bg(theme.sidebar_accent).text_color(theme.foreground))
-            .child(Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown }).size(ICON_XS))
-            .child(Icon::new(IconName::Folder).size(ICON_XS))
-            .child(div().flex_1().truncate().child(folder.name.clone()))
-            .child(div().child(members.len().to_string()))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(&toggle, cx)))
             .debug_selector({
                 let id = folder.id.clone();
                 move || format!("folder-row-{id}")
             })
-            .drag_over::<ConnectionDrag>(|style, _, _, cx| drop_ring(style, cx))
+            .drag_over::<ConnectionDrag>(|style, _, _, cx| list_nav::drop_ring(style, cx))
             .on_drop(cx.listener({
                 let folder_id = folder.id.clone();
                 move |this, drag: &ConnectionDrag, window, cx| {

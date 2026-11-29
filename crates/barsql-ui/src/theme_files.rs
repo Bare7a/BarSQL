@@ -12,6 +12,7 @@ use gpui_kit::component::{
 use gpui_kit::{App, Global, SharedString, Window};
 use serde_json::{Map, Value, json};
 
+use crate::file_dialogs::open_path;
 use crate::i18n::{t, t_count, t_with};
 use crate::state::{self, AppState};
 use crate::toast::{self, ToastAction, ToastKind};
@@ -531,21 +532,6 @@ pub fn open_folder(cx: &mut App) -> std::io::Result<PathBuf> {
     fs::create_dir_all(&dir)?;
     open_path(&dir, cx);
     Ok(dir)
-}
-
-// The test platform can't open files, so tests read what would have opened here.
-#[cfg(test)]
-#[derive(Default)]
-pub struct Opened(pub Vec<PathBuf>);
-
-#[cfg(test)]
-impl Global for Opened {}
-
-fn open_path(path: &Path, cx: &mut App) {
-    #[cfg(test)]
-    return cx.default_global::<Opened>().0.push(path.to_path_buf());
-    #[cfg(not(test))]
-    cx.open_with_system(path);
 }
 
 // A file that can't be read mid-edit keeps the themes it last loaded.

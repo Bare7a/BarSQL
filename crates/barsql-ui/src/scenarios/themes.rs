@@ -329,7 +329,9 @@ fn a_preview_isnt_cancelled_by_a_reload(cx: &mut TestAppContext) {
 }
 
 fn opened(app: &mut Driver) -> Vec<PathBuf> {
-    app.cx.update(|_, cx| cx.try_global::<theme_files::Opened>().map(|opened| opened.0.clone()).unwrap_or_default())
+    app.cx.update(|_, cx| {
+        cx.try_global::<crate::file_dialogs::Opened>().map(|opened| opened.0.clone()).unwrap_or_default()
+    })
 }
 
 fn read_json(path: PathBuf) -> Value {

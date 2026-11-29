@@ -86,7 +86,13 @@
     "contextFormat": "Format SQL",
     "beginTxn": "Begin transaction",
     "beginTxnHint": "Queries on this tab run in it until you commit or roll back",
-    "contextGoToDefinition": "Go to definition"
+    "contextGoToDefinition": "Go to definition",
+    "changedOnDisk": "This query's file changed on disk.",
+    "goneFromDisk": "This query's file was deleted or moved. Saving writes it again.",
+    "reloadFromDisk": "Reload",
+    "keepMine": "Keep my edits",
+    "saveOptions": "Save options",
+    "saveAs": "Save as…"
   },
   "connection": {
     "tabColor": "Tab color",
@@ -237,7 +243,14 @@
       "identity": "auto-generated",
       "computed": "computed",
       "values": "values: {{values}}"
-    }
+    },
+    "personal": "Personal",
+    "sharedFolders": "Shared folders for this connection",
+    "addSharedFolder": "Add shared folder…",
+    "pickSharedFolder": "Select a folder of SQL files",
+    "openFolder": "Open folder",
+    "removeFromConnection": "Remove from this connection",
+    "moveQueryTo": "Move to"
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",
@@ -326,7 +339,8 @@
   "shortcuts": {
     "items": {
       "runSelection": "Run selection or statement",
-      "commandPalette": "Command palette"
+      "commandPalette": "Command palette",
+      "saveQueryAs": "Save query as"
     }
   },
   "tabs": {
@@ -409,7 +423,9 @@
     "code": "Code {{code}}",
     "useName": "Use {{name}}",
     "didYouMean": "Did you mean {{name}}?",
-    "bug": "BarSQL hit a bug. The details are in crash.log in the data folder."
+    "bug": "BarSQL hit a bug. The details are in crash.log in the data folder.",
+    "moveQueryFailed": "Could not move query",
+    "addFolderFailed": "Could not add folder"
   },
   "goToLine": { "title": "Go to line", "label": "Line, or line:column", "go": "Go" },
   "status": {
@@ -710,5 +726,10 @@
   },
   "uiZoom": {
     "label": "UI zoom"
+  },
+  "dialog": {
+    "saveTo": "Save to",
+    "saveToFile": "Creates {{file}}",
+    "deleteSharedDescription": "Delete {{file}} from disk? Editor tabs linked to it stay open but are no longer synced."
   }
 }

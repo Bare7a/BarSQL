@@ -13,7 +13,7 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, StyledExt, h_flex, v_flex};
@@ -1593,37 +1593,34 @@ impl SchemaTree {
         let (open, writable) = (self.has_open(), self.writable());
         let driver = self.connection.as_ref().map(|c| c.driver.clone()).unwrap_or_default();
         let server_views = views(&driver, ViewScope::Server).next().is_some();
-        form::filter_button("schema-options", Icon::new(Lucide::SlidersHorizontal))
-            .debug_selector(|| "schema-options".into())
-            .tooltip(t(cx, "sidebar.schemaOptions"))
-            .disabled(!enabled)
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu: PopupMenu, window, cx| {
-                let (collapse, import, views_for) = (this.clone(), this.clone(), this.clone());
-                let driver = driver.clone();
-                menu.item(
-                    PopupMenuItem::new(t(cx, "sidebar.collapseAll"))
-                        .icon(Icon::new(Lucide::ChevronsDownUp))
-                        .disabled(!open)
-                        .on_click(move |_, _, cx| {
-                            let _ = collapse.update(cx, |tree, cx| tree.collapse_all(cx));
-                        }),
-                )
-                .separator()
-                .item(
-                    PopupMenuItem::new(t(cx, "sidebar.importData"))
-                        .icon(Icon::new(Lucide::Upload))
-                        .disabled(!writable)
-                        .on_click(move |_, window, cx| {
-                            let _ = import.update(cx, |tree, cx| tree.import_default(window, cx));
-                        }),
-                )
-                .when(server_views, |menu| {
-                    let label = t(cx, "sidebar.serverViews");
-                    menu.submenu_with_icon(Some(Icon::new(Lucide::Activity)), label, window, cx, move |menu, _, cx| {
-                        Self::view_items(menu, &views_for, &driver, None, cx)
-                    })
+        let button = form::options_button("schema-options", t(cx, "sidebar.schemaOptions")).disabled(!enabled);
+        form::sidebar_menu(button, move |menu, window, cx| {
+            let (collapse, import, views_for) = (this.clone(), this.clone(), this.clone());
+            let driver = driver.clone();
+            menu.item(
+                PopupMenuItem::new(t(cx, "sidebar.collapseAll"))
+                    .icon(Icon::new(Lucide::ChevronsDownUp))
+                    .disabled(!open)
+                    .on_click(move |_, _, cx| {
+                        let _ = collapse.update(cx, |tree, cx| tree.collapse_all(cx));
+                    }),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new(t(cx, "sidebar.importData"))
+                    .icon(Icon::new(Lucide::Upload))
+                    .disabled(!writable)
+                    .on_click(move |_, window, cx| {
+                        let _ = import.update(cx, |tree, cx| tree.import_default(window, cx));
+                    }),
+            )
+            .when(server_views, |menu| {
+                let label = t(cx, "sidebar.serverViews");
+                menu.submenu_with_icon(Some(Icon::new(Lucide::Activity)), label, window, cx, move |menu, _, cx| {
+                    Self::view_items(menu, &views_for, &driver, None, cx)
                 })
             })
+        })
     }
 
     // A failed connect names the connection and offers Connect again, in place of the Not connected page. A schema

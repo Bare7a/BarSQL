@@ -4,6 +4,7 @@ mod json_file;
 mod saved_queries;
 mod session;
 mod settings;
+mod shared_folders;
 
 use std::io;
 use std::path::Path;
@@ -15,6 +16,7 @@ pub use json_file::{load_json_file, save_json_file, write_file_atomic};
 pub use saved_queries::SavedQueriesStore;
 pub use session::{DiagramRef, EditorSession, EditorTab, SessionStore, StructureRef, TableViewRef};
 pub use settings::SettingsStore;
+pub use shared_folders::{MAX_FILE_BYTES, SharedFolderStore};
 
 pub struct Stores {
     pub connections: ConnectionStore,
@@ -22,6 +24,7 @@ pub struct Stores {
     pub saved_queries: SavedQueriesStore,
     pub session: SessionStore,
     pub settings: SettingsStore,
+    pub shared_folders: SharedFolderStore,
 }
 
 impl Stores {
@@ -32,6 +35,7 @@ impl Stores {
             saved_queries: SavedQueriesStore::open(data_dir)?,
             session: SessionStore::open(data_dir)?,
             settings: SettingsStore::open(data_dir)?,
+            shared_folders: SharedFolderStore::open(data_dir)?,
         })
     }
 }

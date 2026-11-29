@@ -256,6 +256,9 @@ pub struct SavedQuery {
     pub created_at: String,
     #[serde(default)]
     pub updated_at: String,
+    // Empty for library queries.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder_id: String,
 }
 
 fn is_zero(v: &u32) -> bool {

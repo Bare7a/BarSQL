@@ -17,7 +17,7 @@ use gpui_kit::component::input::{
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, InteractiveElementExt as _, RopeExt, h_flex, v_flex,
+    ActiveTheme, Disableable, Icon, IconName, InteractiveElementExt as _, RopeExt, Sizable, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -25,7 +25,7 @@ use lsp_types::{Diagnostic, DiagnosticSeverity, ShowDocumentParams};
 
 use crate::actions::{
     BeginTransaction, CommitTransaction, ExplainAnalyze, ExplainQuery, FormatQuery, RenameSavedQuery,
-    RollbackTransaction, RunAll, RunSelection, SaveQuery, TriggerSuggest,
+    RollbackTransaction, RunAll, RunSelection, SaveQuery, SaveQueryAs, TriggerSuggest,
 };
 use crate::completion::{self, Completion};
 use crate::context_menu::{self, Entry};
@@ -44,7 +44,7 @@ use crate::scrollbars::ScrollbarsOnHover as _;
 use crate::spinner::ProgressLine;
 use crate::sql_language::{self, SqlDefinitions, SqlLanguage, linked_table, lsp_range};
 use crate::status_bar::Caret;
-use crate::tokens::{DOT_SM, ICON_XS, RADIUS, STRIP, TEXT_XS, TINT, TINT_BORDER};
+use crate::tokens::{DOT_SM, ICON_XS, RADIUS, STRIP, TEXT_SM, TEXT_XS, TINT, TINT_BORDER};
 use crate::{params_dialog, shortcuts, state, theme};
 
 const EDITOR_CONTEXT: &str = "QueryEditor CodeEditor";
@@ -150,6 +150,13 @@ pub enum QueryTabEvent {
     Moved,
 }
 
+#[derive(PartialEq)]
+enum Disk {
+    // The file's new text, while the tab has unsaved edits.
+    Changed(String),
+    Gone,
+}
+
 pub struct QueryTab {
     pub id: String,
     pub title: SharedString,
@@ -158,6 +165,8 @@ pub struct QueryTab {
     color: String,
     saved_query_id: String,
     saved_sql_baseline: String,
+    // A shared file that changed or went away under the tab.
+    disk: Option<Disk>,
     editor: Entity<EditorState>,
     completion: Entity<Completion<EditorMode>>,
     hover: Entity<HoverCard>,
@@ -277,6 +286,7 @@ impl QueryTab {
             color: tab.color,
             saved_query_id: tab.saved_query_id,
             saved_sql_baseline: tab.saved_sql_baseline,
+            disk: None,
             editor,
             completion,
             hover,
@@ -370,6 +380,13 @@ impl QueryTab {
         !self.saved_query_id.is_empty() && *self.sql(cx) != *self.saved_sql_baseline
     }
 
+    fn set_disk(&mut self, disk: Option<Disk>, cx: &mut Context<Self>) {
+        if self.disk != disk {
+            self.disk = disk;
+            cx.notify();
+        }
+    }
+
     // Takes edits like name, colour or read-only. A changed driver is ignored, though the results drop their edits.
     // Another id is another database of the same connection, so suggestions follow it.
     pub fn set_connection(&mut self, connection: ConnectionConfig, cx: &mut Context<Self>) {
@@ -461,21 +478,55 @@ impl QueryTab {
         self.link(saved, saved.sql.clone(), cx);
     }
 
-    fn link(&mut self, saved: &SavedQuery, baseline: String, cx: &mut Context<Self>) {
+    // A clean tab reloads; one with edits asks, unless they already match. None is a deleted or moved file.
+    pub fn follow_file(&mut self, saved: Option<&SavedQuery>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(saved) = saved else { return self.set_disk(Some(Disk::Gone), cx) };
+        let lf = |text: &str| text.replace("\r\n", "\n");
+        if lf(&self.saved_sql_baseline) == saved.sql {
+            return self.set_disk(None, cx);
+        }
+        let text = self.sql(cx).to_string();
+        if text == self.saved_sql_baseline {
+            self.load_saved(saved, window, cx);
+        } else if lf(&text) == saved.sql {
+            self.adopt(text, cx);
+        } else {
+            self.set_disk(Some(Disk::Changed(saved.sql.clone())), cx);
+        }
+    }
+
+    // The file now holds `sql`.
+    fn adopt(&mut self, sql: String, cx: &mut Context<Self>) {
+        self.saved_sql_baseline = sql;
+        self.disk = None;
+        cx.emit(QueryTabEvent::Edited);
+        cx.notify();
+    }
+
+    // After a rename or move, which can change the id.
+    pub fn relink(&mut self, saved: &SavedQuery, cx: &mut Context<Self>) {
         self.saved_query_id = saved.id.clone();
-        self.saved_sql_baseline = baseline;
+        self.disk = None;
         self.set_title(saved.name.clone().into(), cx);
+    }
+
+    fn link(&mut self, saved: &SavedQuery, baseline: String, cx: &mut Context<Self>) {
+        self.saved_sql_baseline = baseline;
+        self.relink(saved, cx);
     }
 
     // A linked tab updates its saved query. Any other tab asks for a name and gets linked.
     pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let sql = self.sql(cx).to_string();
-        if !self.saved_query_id.is_empty() {
-            self.persist(sql, window, cx);
-            return;
+        if self.saved_query_id.is_empty() {
+            return self.save_as(window, cx);
         }
-        let this = cx.entity().downgrade();
-        let baseline = sql.clone();
+        let sql = self.sql(cx).to_string();
+        self.persist(sql, window, cx);
+    }
+
+    pub fn save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sql = self.sql(cx).to_string();
+        let (this, baseline) = (cx.entity().downgrade(), sql.clone());
         saved_queries::save_as_new(self.connection.id.clone(), sql, window, cx, move |saved, _, cx| {
             let _ = this.update(cx, |tab, cx| tab.link(&saved, baseline.clone(), cx));
         });
@@ -490,13 +541,14 @@ impl QueryTab {
             sql: sql.clone(),
             created_at,
             updated_at: String::new(),
+            folder_id: saved_queries::folder_of(&self.saved_query_id).unwrap_or_default().to_string(),
         };
         match state::bar(cx).save_saved_query(query) {
-            Ok(_) => {
-                self.saved_sql_baseline = sql;
+            Ok(saved) => {
+                saved_queries::repin(&self.saved_query_id, &saved.id, cx);
+                self.saved_query_id = saved.id;
                 saved_queries::refresh(cx);
-                cx.emit(QueryTabEvent::Edited);
-                cx.notify();
+                self.adopt(sql, cx);
                 true
             }
             Err(error) => {
@@ -550,8 +602,9 @@ impl QueryTab {
         let Some(previous) = saved_queries::get(cx, &self.saved_query_id).cloned() else { return };
         match state::bar(cx).save_saved_query(SavedQuery { name, ..previous }) {
             Ok(saved) => {
+                saved_queries::repin(&self.saved_query_id, &saved.id, cx);
                 saved_queries::refresh(cx);
-                self.set_title(saved.name.into(), cx);
+                self.relink(&saved, cx);
             }
             Err(error) => saved_queries::failed(error.message, "errors.renameQueryFailed", window, cx),
         }
@@ -1124,6 +1177,55 @@ impl QueryTab {
         })
     }
 
+    fn disk_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let changed = matches!(self.disk.as_ref()?, Disk::Changed(_));
+        let theme = cx.theme().clone();
+        let message = t(cx, if changed { "editor.changedOnDisk" } else { "editor.goneFromDisk" });
+        let bar = h_flex()
+            .debug_selector(|| "disk-changed".into())
+            .flex_none()
+            .gap(rems(0.462))
+            .px(rems(0.769))
+            .py(rems(0.308))
+            .bg(theme.warning.opacity(TINT))
+            .border_b_1()
+            .border_color(theme.warning.opacity(TINT_BORDER))
+            .text_size(TEXT_SM)
+            .child(Icon::new(IconName::TriangleAlert).size(ICON_XS).text_color(theme.warning))
+            .child(div().flex_1().min_w_0().truncate().child(message))
+            .when(changed, |bar| {
+                bar.child(
+                    Button::new("disk-reload")
+                        .debug_selector(|| "disk-reload".into())
+                        .small()
+                        .label(t(cx, "editor.reloadFromDisk"))
+                        .on_click(cx.listener(|this, _, window, cx| this.reload_from_disk(window, cx))),
+                )
+                .child(
+                    Button::new("disk-keep")
+                        .debug_selector(|| "disk-keep".into())
+                        .small()
+                        .ghost()
+                        .label(t(cx, "editor.keepMine"))
+                        .on_click(cx.listener(|this, _, _, cx| this.keep_mine(cx))),
+                )
+            });
+        Some(bar)
+    }
+
+    fn reload_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Disk::Changed(sql)) = self.disk.take() else { return };
+        self.set_sql(sql.clone(), window, cx);
+        self.adopt(sql, cx);
+    }
+
+    // The next save overwrites the file's new version.
+    fn keep_mine(&mut self, cx: &mut Context<Self>) {
+        if let Some(Disk::Changed(sql)) = self.disk.take() {
+            self.adopt(sql, cx);
+        }
+    }
+
     // Run and Run all lead, then Explain with Explain analyze in its menu, then saving. Stop stands in for both runs
     // while one is going. The transaction sits at the far end.
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1166,13 +1268,7 @@ impl QueryTab {
         let left = left
             .child(self.explain_button(cx))
             .child(div().w(px(1.)).h(rems(1.231)).mx(rems(0.154)).bg(theme.border))
-            .child(
-                Button::new("save-query")
-                    .debug_selector(|| "save-query".into())
-                    .tool(Icon::new(Lucide::Bookmark), ICON_XS, t(cx, save))
-                    .tooltip(hint(save_hint, "saveQuery", cx))
-                    .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
-            )
+            .child(self.save_button(save, save_hint, cx))
             .when(linked, |el| {
                 el.child(
                     Button::new("rename-query")
@@ -1197,6 +1293,53 @@ impl QueryTab {
             .child(h_flex().gap(rems(0.462)).children(self.database_picker(cx)).child(self.transaction_controls(cx)))
     }
 
+    // A linked tab's caret offers Save as.
+    fn save_button(&self, label: &str, tooltip: &str, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let save = Button::new("save-query")
+            .debug_selector(|| "save-query".into())
+            .tool(Icon::new(Lucide::Bookmark), ICON_XS, t(cx, label))
+            .tooltip(hint(tooltip, "saveQuery", cx))
+            .on_click(cx.listener(|this, _, window, cx| this.save(window, cx)));
+        if self.saved_query_id.is_empty() {
+            return save.into_any_element();
+        }
+        let items: Vec<(&'static str, Box<dyn Action>)> =
+            vec![("editor.update", Box::new(SaveQuery)), ("editor.saveAs", Box::new(SaveQueryAs))];
+        self.split_button(save, "save-menu", t(cx, "editor.saveOptions"), false, items, cx)
+    }
+
+    // The caret's items act on the editor.
+    fn split_button(
+        &self,
+        main: Button,
+        caret: &'static str,
+        tooltip: SharedString,
+        disabled: bool,
+        items: Vec<(&'static str, Box<dyn Action>)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tab = cx.entity().downgrade();
+        h_flex()
+            .child(main.rounded_tr(px(0.)).rounded_br(px(0.)))
+            .child(
+                Button::new(caret)
+                    .debug_selector(move || caret.into())
+                    .tool_icon(Icon::new(IconName::ChevronDown), ICON_XS)
+                    .px(rems(0.308))
+                    .rounded_tl(px(0.))
+                    .rounded_bl(px(0.))
+                    .border_l_0()
+                    .tooltip(tooltip)
+                    .disabled(disabled)
+                    .dropdown_menu(move |menu, _, cx| {
+                        let focus = tab.upgrade().map(|tab| tab.read(cx).editor.read(cx).focus_handle(cx));
+                        let menu = menu.when_some(focus, |menu, focus| menu.action_context(focus));
+                        items.iter().fold(menu, |menu, (key, action)| menu.menu(t(cx, key), action.boxed_clone()))
+                    }),
+            )
+            .into_any_element()
+    }
+
     // Explain, and a caret for Explain analyze where the engine has one. Without it the caret would only repeat the
     // button, so Explain stands alone.
     fn explain_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1210,27 +1353,9 @@ impl QueryTab {
         if !self.can_analyze() {
             return explain.into_any_element();
         }
-        let tab = cx.entity().downgrade();
-        h_flex()
-            .child(explain.rounded_tr(px(0.)).rounded_br(px(0.)))
-            .child(
-                Button::new("explain-menu")
-                    .debug_selector(|| "explain-menu".into())
-                    .tool_icon(Icon::new(IconName::ChevronDown), ICON_XS)
-                    .px(rems(0.308))
-                    .rounded_tl(px(0.))
-                    .rounded_bl(px(0.))
-                    .border_l_0()
-                    .tooltip(t(cx, "editor.explainOptions"))
-                    .disabled(running)
-                    .dropdown_menu(move |menu, _, cx| {
-                        let focus = tab.upgrade().map(|tab| tab.read(cx).editor.read(cx).focus_handle(cx));
-                        menu.when_some(focus, |menu, focus| menu.action_context(focus))
-                            .menu(t(cx, "editor.explain"), Box::new(ExplainQuery))
-                            .menu(t(cx, "editor.explainAnalyze"), Box::new(ExplainAnalyze))
-                    }),
-            )
-            .into_any_element()
+        let items: Vec<(&'static str, Box<dyn Action>)> =
+            vec![("editor.explain", Box::new(ExplainQuery)), ("editor.explainAnalyze", Box::new(ExplainAnalyze))];
+        self.split_button(explain, "explain-menu", t(cx, "editor.explainOptions"), running, items, cx)
     }
 
     fn can_begin(&self) -> bool {
@@ -1409,6 +1534,7 @@ impl Render for QueryTab {
             .on_action(cx.listener(|this, _: &FormatQuery, window, cx| this.format(window, cx)))
             .on_action(cx.listener(|this, _: &TriggerSuggest, window, cx| this.suggest(window, cx)))
             .on_action(cx.listener(|this, _: &SaveQuery, window, cx| this.save(window, cx)))
+            .on_action(cx.listener(|this, _: &SaveQueryAs, window, cx| this.save_as(window, cx)))
             .on_action(cx.listener(|this, _: &RenameSavedQuery, window, cx| this.rename_saved(window, cx)))
             // Only while they apply, so the command palette offers just these.
             .when(self.can_begin(), |el| {
@@ -1433,6 +1559,7 @@ impl Render for QueryTab {
                 }
             }))
             .child(self.toolbar(cx))
+            .children(self.disk_bar(cx))
             .child(
                 completion::handlers(editor_commands::handlers(div(), &self.editor, Some("-- ")), &self.completion)
                     .key_context(if self.completion.read(cx).is_open(cx) { COMPLETING_CONTEXT } else { EDITOR_CONTEXT })

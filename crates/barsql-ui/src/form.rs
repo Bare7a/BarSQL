@@ -2,12 +2,13 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu};
 use gpui_kit::component::progress::Progress;
-use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Side, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -119,6 +120,20 @@ pub fn search_input(state: &Entity<InputState>, window: &Window, cx: &App) -> In
 
 pub fn filter_button(id: impl Into<ElementId>, icon: impl Into<Icon>) -> Button {
     Button::new(id).small().size(rems(FIELD_REM)).p_0().child(icon.into().size(ICON_XS))
+}
+
+pub fn options_button(id: &'static str, tooltip: impl Into<SharedString>) -> Button {
+    filter_button(id, Icon::new(Lucide::SlidersHorizontal)).debug_selector(move || id.into()).tooltip(tooltip)
+}
+
+// Opens into the sidebar, with checks right of the items' icons.
+pub fn sidebar_menu(
+    button: Button,
+    build: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
+) -> impl IntoElement {
+    button.dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
+        build(menu.check_side(Side::Right), window, cx)
+    })
 }
 
 // A footer button with only an icon, as tall as the large ones beside it.

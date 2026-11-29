@@ -1,8 +1,16 @@
-use jiff::ZonedDateTime;
+use std::time::SystemTime;
+
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ZonedDateTime};
 
 // RFC 3339 in local time with whole seconds. A zero offset prints as "Z".
 pub fn now_rfc3339() -> String {
     rfc3339(&ZonedDateTime::now())
+}
+
+// Empty for a time jiff can't hold.
+pub fn file_rfc3339(time: SystemTime) -> String {
+    Timestamp::try_from(time).map(|time| rfc3339(&time.to_zoned_datetime(TimeZone::system()))).unwrap_or_default()
 }
 
 pub fn rfc3339(time: &ZonedDateTime) -> String {

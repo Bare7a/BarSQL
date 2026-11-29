@@ -79,7 +79,13 @@
     "contextFormat": "SQL formatieren",
     "beginTxn": "Transaktion starten",
     "beginTxnHint": "Abfragen in diesem Tab laufen darin, bis Sie committen oder zurückrollen",
-    "contextGoToDefinition": "Gehe zu Definition"
+    "contextGoToDefinition": "Gehe zu Definition",
+    "changedOnDisk": "Die Datei dieser Abfrage wurde auf der Festplatte geändert.",
+    "goneFromDisk": "Die Datei dieser Abfrage wurde gelöscht oder verschoben. Beim Speichern wird sie neu geschrieben.",
+    "reloadFromDisk": "Neu laden",
+    "keepMine": "Meine Änderungen behalten",
+    "saveOptions": "Speicheroptionen",
+    "saveAs": "Speichern unter…"
   },
   "connection": {
     "showAllDatabases": "Alle Datenbanken anzeigen",
@@ -215,7 +221,14 @@
       "identity": "automatisch erzeugt",
       "computed": "berechnet",
       "values": "Werte: {{values}}"
-    }
+    },
+    "personal": "Persönlich",
+    "sharedFolders": "Geteilte Ordner für diese Verbindung",
+    "addSharedFolder": "Geteilten Ordner hinzufügen…",
+    "pickSharedFolder": "Ordner mit SQL-Dateien auswählen",
+    "openFolder": "Ordner öffnen",
+    "removeFromConnection": "Aus dieser Verbindung entfernen",
+    "moveQueryTo": "Verschieben nach"
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",
@@ -304,7 +317,8 @@
   "shortcuts": {
     "items": {
       "runSelection": "Auswahl oder Anweisung ausführen",
-      "commandPalette": "Befehlspalette"
+      "commandPalette": "Befehlspalette",
+      "saveQueryAs": "Abfrage speichern unter"
     }
   },
   "tabs": {
@@ -384,7 +398,9 @@
     "hintLabel": "Tipp",
     "useName": "{{name}} verwenden",
     "didYouMean": "Meinten Sie {{name}}?",
-    "bug": "In BarSQL ist ein interner Fehler aufgetreten. Details stehen in crash.log im Datenordner."
+    "bug": "In BarSQL ist ein interner Fehler aufgetreten. Details stehen in crash.log im Datenordner.",
+    "moveQueryFailed": "Abfrage konnte nicht verschoben werden",
+    "addFolderFailed": "Ordner konnte nicht hinzugefügt werden"
   },
   "goToLine": { "title": "Gehe zu Zeile", "label": "Zeile oder Zeile:Spalte", "go": "Gehe zu" },
   "status": {
@@ -681,5 +697,10 @@
     "navigate": "Navigieren",
     "open": "Öffnen",
     "close": "Schließen"
+  },
+  "dialog": {
+    "saveTo": "Speichern in",
+    "saveToFile": "Erstellt {{file}}",
+    "deleteSharedDescription": "{{file}} von der Festplatte löschen? Verknüpfte Editor-Tabs bleiben offen, sind aber nicht mehr synchronisiert."
   }
 }

@@ -77,6 +77,7 @@ icon_assets!(
         Trash,
         Unplug,
         Upload,
+        Users,
         View,
         Workflow,
         X,
@@ -272,6 +273,11 @@ mod tests {
             Lucide::ArrowUp,
             Lucide::Ellipsis,
             Lucide::Rows3,
+            Lucide::Users,
+            Lucide::FolderPlus,
+            Lucide::FolderOpen,
+            Lucide::ChevronRight,
+            Lucide::ChevronDown,
         ] {
             let path = icon.path();
             assert!(AppAssets.load(&path).ok().flatten().is_some(), "{path}");

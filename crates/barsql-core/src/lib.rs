@@ -7,6 +7,7 @@ pub mod paths;
 pub mod query;
 pub mod schema;
 pub mod scope;
+pub mod shared;
 pub mod structure;
 
 pub use capabilities::Capabilities;
@@ -21,6 +22,7 @@ pub use schema::{
     FunctionSignature, IndexInfo, ObjectKind, ObjectRef, ReferencingKey, RoutineInfo, SchemaBundle, SchemaInfo,
     SchemaTables, TableInfo, TableSize, TriggerInfo,
 };
+pub use shared::SharedFolder;
 pub use structure::{
     Check, Dependent, ForeignKey, Identity, PrimaryKey, RefAction, StructColumn, StructIndex, TableStructure,
 };

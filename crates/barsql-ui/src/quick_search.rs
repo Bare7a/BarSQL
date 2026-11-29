@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use barsql_app::ConnectionFolder;
 use barsql_core::capabilities::DefaultSchema;
-use barsql_core::{ConnectionConfig, SavedQuery, TableInfo, scope};
+use barsql_core::{ConnectionConfig, SavedQuery, SharedFolder, TableInfo, scope};
 use barsql_io::is_space;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::input::{Enter, InputEvent, InputState, MoveDown, MoveUp};
@@ -45,6 +45,7 @@ pub struct Candidates {
     pub folders: Vec<ConnectionFolder>,
     pub tables: Vec<SchemaTables>,
     pub saved: Vec<SavedQuery>,
+    pub shared: Vec<SharedFolder>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -190,14 +191,19 @@ pub fn rank(query: &str, candidates: &Candidates) -> Vec<Item> {
             if is_saved_open(&candidates.tabs, saved) {
                 continue;
             }
-            let detail = (!saved.connection_id.is_empty()).then(|| name(&saved.connection_id)).flatten();
+            // A shared query names its folder where the library's name their connection.
+            let folder = candidates.shared.iter().find(|folder| folder.id == saved.folder_id);
+            let detail = match folder {
+                Some(folder) => Some(folder.label()),
+                None => (!saved.connection_id.is_empty()).then(|| name(&saved.connection_id)).flatten(),
+            };
             let Some(m) = rank_candidate(&q, &saved.name, &[detail.as_deref().unwrap_or_default()]) else { continue };
             items.push(Item {
                 kind: Kind::Saved,
                 label: saved.name.clone(),
                 detail,
                 color: (!saved.connection_id.is_empty()).then(|| color(&saved.connection_id)).flatten(),
-                icon: Lucide::Bookmark,
+                icon: if folder.is_some() { Lucide::Users } else { Lucide::Bookmark },
                 score: m.score,
                 ranges: m.ranges,
                 target: Target::Saved(Box::new(saved.clone())),
@@ -502,6 +508,7 @@ pub fn open(
     let candidates = Candidates {
         tables: loaded_tables(&connections, cx),
         saved: saved_queries::list(cx).to_vec(),
+        shared: saved_queries::folders(cx).to_vec(),
         folders: state::bar(cx).list_folders(),
         tabs,
         connections,

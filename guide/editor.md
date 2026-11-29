@@ -47,6 +47,7 @@ Plans are outputs like any other, so a script can mix them freely - `SELECT …;
 ## 📚 Query Library & History
 
 - **Saved queries** - name, filter, sort, link tabs with dirty-state tracking
-- Save, update, rename (`F2`) and delete from the sidebar or toolbar
+- Save, update, rename (`F2`) and delete from the sidebar or toolbar, or **Save as** (`Ctrl/⌘ + Shift + S`) a copy
+- **Shared folders** - link a folder of `.sql` files, such as a Git repo's `sql/`, from the Saved panel's options menu (**Add shared folder…**), and its files list beside your own queries, one group per folder. Saving can go to the folder (one file per query, `/` in a name makes a subfolder), a query moves between your library and a folder from its menu, and renaming one renames its file. BarSQL only writes the files; commit and pull them with Git. When the window comes back, it reads what changed: a tab with no unsaved edits reloads its file, one with edits asks first, and one whose file was deleted or moved says so (saving writes it again). Which connections show a folder is kept on each machine, never in the folder
 - **Per-connection query history** with success/error and duration, filterable to the failed runs
 - Clear history per connection or delete individual entries

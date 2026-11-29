@@ -7,7 +7,7 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -231,10 +231,9 @@ impl HistoryPanel {
         let this = cx.entity().downgrade();
         let (scope, failed_only) = (self.scope, self.failed_only);
         let empty = self.entries.is_empty();
-        form::filter_button("history-options", Icon::new(Lucide::SlidersHorizontal))
-            .debug_selector(|| "history-options".into())
-            .tooltip(t(cx, "tooltip.queryOptions"))
-            .dropdown_menu(move |menu: PopupMenu, _, cx| {
+        form::sidebar_menu(
+            form::options_button("history-options", t(cx, "tooltip.queryOptions")),
+            move |menu, _, cx| {
                 let pick = |target: Scope| {
                     let this = this.clone();
                     move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -271,7 +270,8 @@ impl HistoryPanel {
                             let _ = clear.update(cx, |this, cx| this.clear_all(window, cx));
                         }),
                 )
-            })
+            },
+        )
     }
 
     fn row_menu(

@@ -10,9 +10,9 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollbarAxis;
-use gpui_kit::component::{ActiveTheme, Icon, IconName, Side, Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -423,7 +423,7 @@ impl DatabasePane {
             .as_ref()
             .filter(|base| Change::CreateDatabase.supported(&base.driver))
             .map(|base| !base.read_only);
-        Button::new("database-options")
+        let button = Button::new("database-options")
             .debug_selector(|| "database-options".into())
             .ghost()
             .small()
@@ -431,38 +431,36 @@ impl DatabasePane {
             .h(rems(form::TOOL_REM))
             .p_0()
             .child(Icon::new(Lucide::Ellipsis).size(ICON_XS))
-            .tooltip(t(cx, "sidebar.databaseOptions"))
-            // Opens into the sidebar, its right edge on the button's.
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu: PopupMenu, _, cx| {
-                let (made, system, refresh) = (this.clone(), this.clone(), this.clone());
-                // Every item has an icon, which would take the check's place on the left.
-                menu.check_side(Side::Right)
-                    .when_some(create, |menu, writable| {
-                        menu.item(
-                            PopupMenuItem::new(t(cx, "sidebar.newDatabase"))
-                                .icon(Icon::new(Lucide::Plus))
-                                .disabled(!writable)
-                                .on_click(move |_, _, cx| {
-                                    let _ = made
-                                        .update(cx, |_, cx| cx.emit(DatabasePaneEvent::Change(Change::CreateDatabase)));
-                                }),
-                        )
-                        .separator()
-                    })
-                    .item(
-                        PopupMenuItem::new(t(cx, "sidebar.showSystemDatabases"))
-                            .icon(Icon::new(Lucide::Eye))
-                            .checked(show_system)
-                            .on_click(move |_, _, cx| {
-                                let _ = system.update(cx, |this, cx| this.set_show_system(!show_system, cx));
-                            }),
-                    )
-                    .item(PopupMenuItem::new(t(cx, "sidebar.refresh")).icon(Icon::new(Lucide::RefreshCw)).on_click(
-                        move |_, _, cx| {
-                            let _ = refresh.update(cx, |this, cx| this.refresh(cx));
-                        },
-                    ))
+            .tooltip(t(cx, "sidebar.databaseOptions"));
+        form::sidebar_menu(button, move |menu, _, cx| {
+            let (made, system, refresh) = (this.clone(), this.clone(), this.clone());
+            menu.when_some(create, |menu, writable| {
+                menu.item(
+                    PopupMenuItem::new(t(cx, "sidebar.newDatabase"))
+                        .icon(Icon::new(Lucide::Plus))
+                        .disabled(!writable)
+                        .on_click(move |_, _, cx| {
+                            let _ = made.update(cx, |_, cx| cx.emit(DatabasePaneEvent::Change(Change::CreateDatabase)));
+                        }),
+                )
+                .separator()
             })
+            .item(
+                PopupMenuItem::new(t(cx, "sidebar.showSystemDatabases"))
+                    .icon(Icon::new(Lucide::Eye))
+                    .checked(show_system)
+                    .on_click(move |_, _, cx| {
+                        let _ = system.update(cx, |this, cx| this.set_show_system(!show_system, cx));
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(t(cx, "sidebar.refresh")).icon(Icon::new(Lucide::RefreshCw)).on_click(
+                    move |_, _, cx| {
+                        let _ = refresh.update(cx, |this, cx| this.refresh(cx));
+                    },
+                ),
+            )
+        })
     }
 
     fn header(&self, count: Option<usize>, cx: &mut Context<Self>) -> impl IntoElement {

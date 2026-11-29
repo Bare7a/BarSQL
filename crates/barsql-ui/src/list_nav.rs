@@ -1,12 +1,62 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::tokens::{ICON_XS, RADIUS};
+use crate::tokens::{ICON_XS, RADIUS, TEXT_SM, TEXT_XS};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle};
-use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, StyledExt, VirtualListScrollHandle, h_flex};
 use gpui_kit::*;
+
+// Callers add the spacing and handlers.
+pub fn group_header(
+    id: impl Into<ElementId>,
+    collapsed: bool,
+    icon: Icon,
+    label: impl Into<SharedString>,
+    count: usize,
+    cx: &App,
+) -> Stateful<Div> {
+    let theme = cx.theme();
+    let (hover_bg, hover_text) = (theme.sidebar_accent, theme.foreground);
+    h_flex()
+        .id(id)
+        .gap(rems(0.462))
+        .rounded(RADIUS)
+        .cursor_pointer()
+        .text_size(TEXT_XS)
+        .font_semibold()
+        .text_color(theme.muted_foreground)
+        .hover(move |s| s.bg(hover_bg).text_color(hover_text))
+        .child(Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown }).size(ICON_XS))
+        .child(icon.size(ICON_XS))
+        .child(div().flex_1().min_w_0().truncate().child(label.into()))
+        .child(div().flex_none().child(count.to_string()))
+}
+
+pub fn drag_chip(label: SharedString, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .px(rems(0.462))
+        .py(rems(0.231))
+        .rounded(RADIUS)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.popover)
+        .text_size(TEXT_SM)
+        .opacity(0.9)
+        .child(label)
+}
+
+pub fn drop_ring(style: StyleRefinement, cx: &App) -> StyleRefinement {
+    style.shadow(vec![BoxShadow {
+        color: cx.theme().primary,
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(1.),
+        inset: true,
+    }])
+}
 
 // Padding of the sidebar lists.
 pub const LIST_INSET: Rems = rems(0.615);
@@ -16,11 +66,16 @@ pub const ROW_INSET: Rems = rems(0.5);
 // Keyboard navigation for the sidebar lists. Delete deletes the row and F2 renames it, where the list allows.
 pub const CONTEXT: &str = "ListNav";
 
-actions!(list_nav, [NavUp, NavDown, NavFirst, NavLast, NavOpen, NavDelete, NavRename]);
+// Around a grouped list: Left closes a group, Right opens it.
+pub const GROUPS: &str = "ListNavGroups";
+
+actions!(list_nav, [NavUp, NavDown, NavFirst, NavLast, NavOpen, NavDelete, NavRename, NavCollapse, NavExpand]);
 
 pub fn init(cx: &mut App) {
     let context = Some(CONTEXT);
     cx.bind_keys([
+        KeyBinding::new("left", NavCollapse, Some(GROUPS)),
+        KeyBinding::new("right", NavExpand, Some(GROUPS)),
         KeyBinding::new("up", NavUp, context),
         KeyBinding::new("down", NavDown, context),
         KeyBinding::new("home", NavFirst, context),
@@ -61,6 +116,12 @@ impl NavScroll for UniformListScrollHandle {
 impl NavScroll for ListState {
     fn reveal(&self, ix: usize) {
         self.scroll_to_reveal_item(ix);
+    }
+}
+
+impl NavScroll for VirtualListScrollHandle {
+    fn reveal(&self, ix: usize) {
+        self.scroll_to_item(ix, ScrollStrategy::Nearest);
     }
 }
 

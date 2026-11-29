@@ -29,6 +29,7 @@ The in-app shortcuts editor remaps all of these except the editor's own keys: go
 | Explain query plan           | `Ctrl/⌘ + Shift + E`                        |
 | Explain query plan (analyze) | `Ctrl/⌘ + Shift + A`                        |
 | Save query                   | `Ctrl/⌘ + S`                                |
+| Save query as                | `Ctrl/⌘ + Shift + S`                        |
 | Rename saved query           | `F2`                                        |
 | New / close tab              | `Ctrl/⌘ + T` / `Ctrl/⌘ + W`                 |
 | Reopen closed tab            | `Ctrl/⌘ + Shift + T`                        |
@@ -50,10 +51,11 @@ BarSQL-data/
   query_history.json
   saved_queries.json
   settings.json
+  shared_folders.json
   themes/
 ```
 
-`settings.json` keeps your UI preferences - theme, language, layout and keyboard shortcuts. `themes/` holds [your own themes](themes.md), once you add one. `mcp.log` appears once an AI assistant has used BarSQL, and `crash.log` if BarSQL ever hits a bug, whether it closes or says so in an error.
+`settings.json` keeps your UI preferences - theme, language, layout and keyboard shortcuts. `shared_folders.json` lists the [shared folders](editor.md#-query-library--history) you've linked and the connections each shows on; their queries stay in the folders themselves. `themes/` holds [your own themes](themes.md), once you add one. `mcp.log` appears once an AI assistant has used BarSQL, and `crash.log` if BarSQL ever hits a bug, whether it closes or says so in an error.
 
 When the app sits somewhere writable, that folder is created **right next to the executable** (beside the `.app` bundle on macOS) - move it to a USB stick, network drive, or another PC and it just works.
 

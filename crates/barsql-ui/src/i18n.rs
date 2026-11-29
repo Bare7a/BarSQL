@@ -319,6 +319,71 @@ mod tests {
         assert!(many.contains('3'), "{many}");
     }
 
+    // serde_json keeps only the last of a repeated key.
+    #[test]
+    fn locale_files_hold_each_key_once() {
+        use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+        struct Unique;
+        impl<'de> Deserialize<'de> for Unique {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                deserializer.deserialize_any(Unique)
+            }
+        }
+        impl<'de> Visitor<'de> for Unique {
+            type Value = Unique;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("JSON")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Unique, A::Error> {
+                let mut seen = std::collections::HashSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(de::Error::custom(format!("\"{key}\" appears twice")));
+                    }
+                    map.next_value::<Unique>()?;
+                }
+                Ok(Unique)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Unique, A::Error> {
+                while seq.next_element::<Unique>()?.is_some() {}
+                Ok(Unique)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Unique, E> {
+                Ok(Unique)
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Unique, E> {
+                Ok(Unique)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Unique, E> {
+                Ok(Unique)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Unique, E> {
+                Ok(Unique)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Unique, E> {
+                Ok(Unique)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Unique, E> {
+                Ok(Unique)
+            }
+        }
+        let files = [
+            ("base/en", EN),
+            ("base/de", DE),
+            ("base/bg", BG),
+            ("base/es", ES),
+            ("en", EN_OWN),
+            ("de", DE_OWN),
+            ("bg", BG_OWN),
+            ("es", ES_OWN),
+        ];
+        for (name, json) in files {
+            if let Err(error) = serde_json::from_str::<Unique>(json) {
+                panic!("locales/{name}.json: {error}");
+            }
+        }
+    }
+
     #[test]
     fn every_language_has_the_english_keys() {
         let en = I18n::new("en");

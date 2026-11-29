@@ -10,6 +10,7 @@ mod plans;
 mod result_edits;
 mod results;
 mod schema;
+mod shared_folders;
 mod shell;
 mod sidebar;
 mod structure;

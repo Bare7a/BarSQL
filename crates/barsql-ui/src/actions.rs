@@ -59,6 +59,7 @@ actions!(
         FormatQuery,
         TriggerSuggest,
         SaveQuery,
+        SaveQueryAs,
         RenameSavedQuery,
         BeginTransaction,
         CommitTransaction,

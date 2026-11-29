@@ -16,6 +16,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{AppMenuBar, ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Root, Sizable, StyledExt, TitleBar, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -47,8 +48,9 @@ use crate::tokens::{
 };
 use crate::window_state::{self, WindowState};
 use crate::{
-    LaunchOptions, about_dialog, command_palette, connection_dialog, context_menu, file_dialogs, form, grid, schema,
-    screenshots, shortcuts, shortcuts_dialog, theme, theme_files, theme_picker, tips_dialog, title_bar, update_dialog,
+    LaunchOptions, about_dialog, command_palette, connection_dialog, context_menu, file_dialogs, form, grid,
+    saved_queries, schema, screenshots, shortcuts, shortcuts_dialog, theme, theme_files, theme_picker, tips_dialog,
+    title_bar, update_dialog,
 };
 
 const SIDEBAR_OPEN_KEY: &str = "barsql-sidebar-open";
@@ -182,6 +184,7 @@ impl TabView {
     fn icon(&self, cx: &App) -> Lucide {
         match self {
             Self::Query(tab) if tab.read(cx).saved_query_id().is_empty() => Lucide::File,
+            Self::Query(tab) if saved_queries::folder_of(tab.read(cx).saved_query_id()).is_some() => Lucide::Users,
             Self::Query(_) => Lucide::Bookmark,
             Self::Table(tab) => {
                 let tab = tab.read(cx);
@@ -600,10 +603,10 @@ impl Workspace {
                         }
                     }
                 }
-                SidebarEvent::SavedRenamed { id, name } => {
+                SidebarEvent::SavedRenamed { from, saved } => {
                     for tab in this.query_tabs() {
-                        if tab.read(cx).saved_query_id() == id {
-                            tab.update(cx, |tab, cx| tab.set_title(name.clone().into(), cx));
+                        if tab.read(cx).saved_query_id() == from {
+                            tab.update(cx, |tab, cx| tab.relink(saved, cx));
                         }
                     }
                 }
@@ -633,7 +636,11 @@ impl Workspace {
                 cx.observe_window_activation(window, |_, window, cx| {
                     if window.is_window_active() {
                         theme_files::refresh(window, cx);
+                        saved_queries::rescan(cx);
                     }
+                }),
+                cx.observe_global_in::<saved_queries::SavedQueries>(window, |this, window, cx| {
+                    this.follow_shared_files(window, cx)
                 }),
             ])
             .collect::<Vec<_>>();
@@ -1301,10 +1308,9 @@ impl Workspace {
     fn open_saved(&mut self, saved: SavedQuery, window: &mut Window, cx: &mut Context<Self>) {
         let fallback = self.active_tab().map(|tab| tab.connection(cx).id.clone());
         let sidebar = self.sidebar.read(cx);
-        let connection = [Some(saved.connection_id.clone()), sidebar.selected().map(|c| c.id), fallback]
-            .into_iter()
-            .flatten()
-            .find_map(|id| sidebar.connection(&id));
+        let preferred = [sidebar.selected().map(|c| c.id), fallback].into_iter().flatten().collect();
+        let order = saved_queries::open_order(&saved, saved_queries::folders(cx), preferred);
+        let connection = order.iter().find_map(|id| sidebar.connection(id));
         let Some(connection) = connection else { return };
         let query = |ix: usize| self.tabs[ix].view.query().map(|tab| tab.read(cx));
         let found = (0..self.tabs.len())
@@ -1338,6 +1344,17 @@ impl Workspace {
                 };
                 self.add_tab(tab, connection, window, cx);
                 self.activate(self.tabs.len() - 1, window, cx);
+            }
+        }
+    }
+
+    // Shared queries' files may have changed on disk. A forgotten folder's files aren't gone.
+    fn follow_shared_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for tab in self.query_tabs() {
+            let id = tab.read(cx).saved_query_id().to_string();
+            if saved_queries::folder_of(&id).is_some_and(|folder| saved_queries::folder(cx, folder).is_some()) {
+                let saved = saved_queries::get(cx, &id).cloned();
+                tab.update(cx, |tab, cx| tab.follow_file(saved.as_ref(), window, cx));
             }
         }
     }
@@ -2027,12 +2044,23 @@ impl Workspace {
                     .when(active, |el| el.child(div().absolute().top_0().left_0().right_0().h(rems(0.154)).bg(color)))
                     .child(
                         div()
+                            .id(("editor-tab-icon", ix))
                             .flex_none()
                             .size(rems(1.077))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(Icon::new(open.view.icon(cx)).size(ICON_XS).text_color(color)),
+                            .child(Icon::new(open.view.icon(cx)).size(ICON_XS).text_color(color))
+                            // A shared query's tab names the file it saves to.
+                            .when_some(
+                                open.view
+                                    .query()
+                                    .and_then(|tab| saved_queries::file_label(cx, tab.read(cx).saved_query_id())),
+                                |el, file| {
+                                    let file = SharedString::from(file);
+                                    el.tooltip(move |window, cx| Tooltip::new(file.clone()).build(window, cx))
+                                },
+                            ),
                     )
                     .when(read_only, |el| {
                         let lock = if active { theme.foreground.opacity(0.7) } else { theme.muted_foreground };

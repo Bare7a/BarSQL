@@ -58,7 +58,8 @@ pub enum SidebarEvent {
     // SQL from history. Goes into the connection's plain query tab.
     OpenSql { connection: ConnectionConfig, sql: String },
     OpenSaved(SavedQuery),
-    SavedRenamed { id: String, name: String },
+    // Renamed or moved, so the id may have changed too.
+    SavedRenamed { from: String, saved: SavedQuery },
     // Open tabs pick up the new settings.
     ConnectionsChanged(Vec<ConnectionConfig>),
     TableChanged { connection_id: String, schema: String, table: String, change: TableChange },
@@ -152,8 +153,8 @@ impl Sidebar {
             cx.subscribe(&saved, |_, _, event: &SavedEvent, cx| {
                 cx.emit(match event {
                     SavedEvent::Open(query) => SidebarEvent::OpenSaved(query.clone()),
-                    SavedEvent::Renamed { id, name } => {
-                        SidebarEvent::SavedRenamed { id: id.clone(), name: name.clone() }
+                    SavedEvent::Renamed { from, saved } => {
+                        SidebarEvent::SavedRenamed { from: from.clone(), saved: saved.clone() }
                     }
                 })
             }),

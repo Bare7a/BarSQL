@@ -1,5 +1,5 @@
 use barsql_app::{ConnectionFolder, EditorSession, EditorTab};
-use barsql_core::{ConnectionConfig, DriverType, SavedQuery, TableInfo};
+use barsql_core::{ConnectionConfig, DriverType, SavedQuery, SharedFolder, TableInfo};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::{Root, WindowExt};
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size};
@@ -51,6 +51,31 @@ fn labels(query: &str, candidates: &Candidates) -> Vec<(Kind, String)> {
     rank(query, candidates).into_iter().map(|item| (item.kind, item.label)).collect()
 }
 
+#[test]
+fn shared_queries_name_their_folder() {
+    let shared = SharedFolder { id: "f1".into(), path: "/home/me/app-repo/sql".into(), connections: vec!["pg".into()] };
+    let candidates = Candidates {
+        connections: vec![connection("pg", "Forum", "")],
+        saved: vec![
+            SavedQuery { folder_id: "f1".into(), ..saved("f1:top.sql", "Top posts", "") },
+            saved("s", "Top tags", "pg"),
+        ],
+        shared: vec![shared],
+        ..Default::default()
+    };
+    let items = rank("top", &candidates);
+    let mut shown: Vec<(String, Option<String>, Lucide)> =
+        items.into_iter().map(|item| (item.label, item.detail, item.icon)).collect();
+    shown.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        shown,
+        [
+            ("Top posts".to_string(), Some("app-repo/sql".to_string()), Lucide::Users),
+            ("Top tags".to_string(), Some("Forum".to_string()), Lucide::Bookmark),
+        ]
+    );
+}
+
 // Connections that share a name say which folder each is in.
 #[test]
 fn twin_connections_show_their_folders() {
@@ -74,6 +99,7 @@ fn an_empty_query_lists_the_tabs_then_the_connections() {
         connections: vec![connection("pg", "Forum", "forum_db"), connection("lite", "Local", "")],
         tables: vec![tables("pg", "public", &["posts"])],
         folders: Vec::new(),
+        shared: Vec::new(),
         saved: vec![saved("s", "Top posts", "pg")],
     };
     let items = rank("  ", &candidates);
@@ -94,6 +120,7 @@ fn tables_and_saved_queries_already_open_are_left_out() {
         connections: vec![connection("pg", "Forum", "")],
         tables: vec![tables("pg", "public", &["posts", "post_tags"]), tables("pg", "archive", &["posts"])],
         folders: Vec::new(),
+        shared: Vec::new(),
         saved: vec![
             saved("s1", "Posts by day", "pg"),
             saved("s2", "Post stats", ""),
@@ -124,6 +151,7 @@ fn categories_break_ties_and_every_match_is_listed() {
         connections: vec![connection("pg", "users", "")],
         tables: vec![tables("pg", "public", &["users"]), tables("pg", "extra", &names)],
         folders: Vec::new(),
+        shared: Vec::new(),
         saved: vec![saved("s", "users", "other")],
     };
     let items = rank("users", &candidates);
@@ -146,6 +174,7 @@ fn tables_match_their_own_name_only() {
         connections: vec![connection("pg", "Warehouse", "")],
         tables: vec![tables("pg", "sales", &["orders"]), tables("pg", "public", &["monthly_sales"])],
         folders: Vec::new(),
+        shared: Vec::new(),
         saved: vec![saved("s", "Top orders", "pg")],
     };
     assert_eq!(labels("sales", &candidates), [(Kind::Table, "monthly_sales".into())], "not by schema");

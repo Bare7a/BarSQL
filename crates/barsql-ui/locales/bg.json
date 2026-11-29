@@ -79,7 +79,13 @@
     "contextFormat": "Форматирай SQL",
     "beginTxn": "Нова транзакция",
     "beginTxnHint": "Заявките в този раздел се изпълняват в нея, докато не я потвърдите или отмените",
-    "contextGoToDefinition": "Към дефиницията"
+    "contextGoToDefinition": "Към дефиницията",
+    "changedOnDisk": "Файлът на тази заявка е променен на диска.",
+    "goneFromDisk": "Файлът на тази заявка е изтрит или преместен. При запазване ще бъде записан отново.",
+    "reloadFromDisk": "Презареди",
+    "keepMine": "Запази моите промени",
+    "saveOptions": "Опции за запазване",
+    "saveAs": "Запази като…"
   },
   "connection": {
     "showAllDatabases": "Показване на всички бази данни",
@@ -215,7 +221,14 @@
       "identity": "генерира се автоматично",
       "computed": "изчислява се",
       "values": "стойности: {{values}}"
-    }
+    },
+    "personal": "Лични",
+    "sharedFolders": "Споделени папки за тази връзка",
+    "addSharedFolder": "Добави споделена папка…",
+    "pickSharedFolder": "Избери папка със SQL файлове",
+    "openFolder": "Отвори папката",
+    "removeFromConnection": "Премахни от тази връзка",
+    "moveQueryTo": "Премести в"
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",
@@ -304,7 +317,8 @@
   "shortcuts": {
     "items": {
       "runSelection": "Изпълни избраното или заявката",
-      "commandPalette": "Палитра с команди"
+      "commandPalette": "Палитра с команди",
+      "saveQueryAs": "Запази заявката като"
     }
   },
   "tabs": {
@@ -383,7 +397,9 @@
     "code": "Код {{code}}",
     "useName": "Използвай {{name}}",
     "didYouMean": "Имахте предвид {{name}}?",
-    "bug": "В BarSQL възникна вътрешна грешка. Подробностите са в crash.log в папката с данни."
+    "bug": "В BarSQL възникна вътрешна грешка. Подробностите са в crash.log в папката с данни.",
+    "moveQueryFailed": "Заявката не можа да бъде преместена",
+    "addFolderFailed": "Папката не можа да бъде добавена"
   },
   "goToLine": { "title": "Отиди на ред", "label": "Ред или ред:колона", "go": "Отиди" },
   "status": {
@@ -680,5 +696,10 @@
     "navigate": "Придвижване",
     "open": "Отваряне",
     "close": "Затваряне"
+  },
+  "dialog": {
+    "saveTo": "Запази в",
+    "saveToFile": "Създава {{file}}",
+    "deleteSharedDescription": "Изтрий {{file}} от диска? Свързаните табове остават отворени, но вече не се синхронизират."
   }
 }

@@ -3,6 +3,21 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::{App, Task};
 
+// The test platform can't open files, so tests read what would have opened here.
+#[cfg(test)]
+#[derive(Default)]
+pub struct Opened(pub Vec<PathBuf>);
+
+#[cfg(test)]
+impl gpui_kit::Global for Opened {}
+
+pub fn open_path(path: &Path, cx: &mut App) {
+    #[cfg(test)]
+    return cx.default_global::<Opened>().0.push(path.to_path_buf());
+    #[cfg(not(test))]
+    cx.open_with_system(path);
+}
+
 use crate::i18n::t_with;
 use crate::toast;
 
@@ -75,6 +90,13 @@ pub fn pick_import_file(kind: crate::import_dialog::Kind, cx: &App) -> Task<Opti
     #[cfg(target_os = "macos")]
     let _ = kind;
     run(dialog.pick_file(), cx)
+}
+
+pub fn pick_folder(title: &str, cx: &App) -> Task<Option<PathBuf>> {
+    if let Some(stub) = stubbed(cx) {
+        return stub;
+    }
+    run(rfd::AsyncFileDialog::new().set_title(title).pick_folder(), cx)
 }
 
 pub fn pick_export_path(ext: &str, cx: &App) -> Task<Option<PathBuf>> {

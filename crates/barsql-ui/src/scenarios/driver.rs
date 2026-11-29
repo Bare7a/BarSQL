@@ -212,7 +212,6 @@ impl Driver<'_> {
 
     // Opens the submenu at item `downs` and picks its item `pick`. A submenu shows once its item is selected, and
     // takes the keys after Right focuses it, so each step draws first.
-    #[cfg(feature = "e2e")]
     pub fn context_submenu(&mut self, selector: &'static str, downs: usize, pick: usize) {
         let position = self.center(selector);
         self.context_submenu_at(position, downs, pick);
