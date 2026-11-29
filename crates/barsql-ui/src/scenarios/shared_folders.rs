@@ -92,7 +92,7 @@ fn the_saved_list_shows_groups_only_while_a_folder_is_linked(cx: &mut TestAppCon
     app.menu_pick("saved-options", 5);
     app.pause();
     let folder = app.cx.update(|_, cx| saved_queries::folders(cx)[0].clone());
-    let label = folder.label();
+    let label = folder.label(&[]);
     assert_eq!(groups(&mut app), [("Personal".to_string(), 1, false), (label.clone(), 2, false)]);
     assert_eq!(names(&mut app), ["Mine", "reports/Churn", "Top"]);
 
@@ -151,7 +151,8 @@ fn a_query_saved_to_a_shared_folder_is_a_file_there(cx: &mut TestAppContext) {
     app.click("save-query");
     app.keys("mod-a");
     app.type_text("Answers/The answer");
-    app.click("prompt-choice-1");
+    app.menu_pick("prompt-choice", 1);
+    assert!(app.dialog_open(), "picking doesn't save");
     app.keys("enter");
     assert!(!app.dialog_open(), "Enter saves after a choice");
     assert_eq!(read(dir.path(), "Answers/The answer.sql"), "SELECT 42 AS answer;");
@@ -301,7 +302,7 @@ fn a_query_moved_to_a_folder_takes_its_tab_along(cx: &mut TestAppContext) {
     app.click("sidebar.saved");
     app.context_submenu("saved-row-0", 4, 0);
     assert_eq!(read(dir.path(), "Movable.sql"), "SELECT 1 AS moved;");
-    assert_eq!(groups(&mut app), [(folder.label(), 1, false)], "the library is empty, so its group hides");
+    assert_eq!(groups(&mut app), [(folder.label(&[]), 1, false)], "the library is empty, so its group hides");
     assert_eq!(linked_id(&mut app), query_id(&folder.id, "Movable.sql"));
     assert!(app.env.bar.list_saved_queries("").iter().all(|query| query.folder_id == folder.id));
 }

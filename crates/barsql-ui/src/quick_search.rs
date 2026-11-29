@@ -194,7 +194,7 @@ pub fn rank(query: &str, candidates: &Candidates) -> Vec<Item> {
             // A shared query names its folder where the library's name their connection.
             let folder = candidates.shared.iter().find(|folder| folder.id == saved.folder_id);
             let detail = match folder {
-                Some(folder) => Some(folder.label()),
+                Some(folder) => Some(folder.label(&candidates.shared)),
                 None => (!saved.connection_id.is_empty()).then(|| name(&saved.connection_id)).flatten(),
             };
             let Some(m) = rank_candidate(&q, &saved.name, &[detail.as_deref().unwrap_or_default()]) else { continue };

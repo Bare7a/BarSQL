@@ -2,11 +2,12 @@ use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme, Disableable, Sizable, StyledExt, WindowExt, v_flex};
+use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, Side, Sizable, StyledExt, WindowExt, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::form;
+use crate::form::{self, SelectMenu as _};
 use crate::i18n::{t, t_count, t_with};
 use crate::modal::{self, Modal};
 use crate::tokens::TEXT_SM;
@@ -26,10 +27,10 @@ pub struct Prompt {
 // A line under a choice, from the typed text and the picked option.
 pub type Hint = Rc<dyn Fn(&str, usize, &App) -> Option<SharedString>>;
 
-// Options under a prompt's field, each a label and a tooltip.
+// A select under a prompt's field, each option with an icon.
 pub struct Choice {
     pub label: SharedString,
-    pub options: Vec<(SharedString, SharedString)>,
+    pub options: Vec<(Icon, SharedString)>,
     pub picked: usize,
     pub hint: Hint,
 }
@@ -51,24 +52,36 @@ impl PromptForm {
         (!value.is_empty()).then(|| (value, picked, self.on_confirm.clone()))
     }
 
-    fn choice(&self, cx: &mut Context<Self>) -> Option<Div> {
+    fn choice(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         let choice = self.choice.as_ref()?;
-        let options = choice.options.iter().enumerate().map(|(ix, (label, tooltip))| {
-            form::toggle(("prompt-choice", ix), label.clone(), ix == choice.picked)
-                .debug_selector(move || format!("prompt-choice-{ix}"))
-                .when(!tooltip.is_empty(), |button| button.tooltip(tooltip.clone()))
-                // Back to the field, so Enter still saves.
-                .on_click(cx.listener(move |form, _, window, cx| {
-                    if let Some(choice) = form.choice.as_mut() {
-                        choice.picked = ix;
-                    }
-                    form.input.update(cx, |input, cx| input.focus(window, cx));
-                    cx.notify();
-                }))
-        });
+        let (icon, label) = choice.options.get(choice.picked)?.clone();
+        let (this, options, picked) = (cx.entity().downgrade(), choice.options.clone(), choice.picked);
+        let select = form::select_with_icon("prompt-choice", icon, label, cx)
+            .debug_selector(|| "prompt-choice".into())
+            .select_menu(window, cx, move |mut menu, _, _| {
+                menu = menu.check_side(Side::Right);
+                for (ix, (icon, label)) in options.iter().cloned().enumerate() {
+                    let this = this.clone();
+                    let item = PopupMenuItem::new(label).icon(icon).checked(ix == picked);
+                    menu = menu.item(item.on_click(move |_, window, cx| {
+                        let _ = this.update(cx, |form, cx| form.pick(ix, window, cx));
+                    }));
+                }
+                menu
+            });
         let text = self.input.read(cx).value().trim().to_string();
         let hint = (choice.hint)(&text, choice.picked, cx).map(|hint| form::hint(hint, cx));
-        Some(form::group(choice.label.clone(), form::toggle_group().children(options), cx).children(hint))
+        Some(form::group(choice.label.clone(), select, cx).children(hint))
+    }
+
+    // Back to the field once the menu has closed, so Enter still saves.
+    fn pick(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(choice) = self.choice.as_mut() {
+            choice.picked = ix;
+        }
+        let input = self.input.clone();
+        window.defer(cx, move |window, cx| input.update(cx, |input, cx| input.focus(window, cx)));
+        cx.notify();
     }
 }
 
@@ -82,7 +95,7 @@ fn submit(entry: Option<(String, usize, OnText)>, window: &mut Window, cx: &mut 
 impl Render for PromptForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let empty = self.value(cx).is_none();
-        let choice = self.choice(cx);
+        let choice = self.choice(window, cx);
         v_flex()
             .child(
                 modal::body()

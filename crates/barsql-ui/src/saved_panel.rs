@@ -182,7 +182,9 @@ impl SavedPanel {
         for section in sections {
             // While filtering, every group with a match shows open.
             let collapsed = !filtering && self.collapsed.contains(&section.key);
-            let label = section.folder.map_or_else(|| t(cx, "sidebar.personal"), |folder| folder.label().into());
+            let label = section
+                .folder
+                .map_or_else(|| t(cx, "sidebar.personal"), |f| f.label(saved_queries::folders(cx)).into());
             let count = section.queries.len();
             rows.push(Row::Group(Group { key: section.key, label, folder: section.folder.cloned(), count, collapsed }));
             if !collapsed {
@@ -362,13 +364,17 @@ impl SavedPanel {
                 div().text_size(TEXT_2XS).text_color(cx.theme().muted_foreground).child(caption.clone())
             });
             menu = menu.separator().item(heading.icon(Icon::new(Lucide::Users)).disabled(true));
-            for folder in saved_queries::folders(cx).to_vec() {
-                let linked = folder.shows_on(&connection_id);
-                let connection_id = connection_id.clone();
+            let folders = saved_queries::folders(cx).to_vec();
+            for folder in &folders {
+                let (linked, folder_id, connection_id) =
+                    (folder.shows_on(&connection_id), folder.id.clone(), connection_id.clone());
                 menu = menu.item(
-                    PopupMenuItem::new(folder.label()).icon(Icon::new(IconName::Folder)).checked(linked).on_click(
-                        move |_, window, cx| saved_queries::link(&folder.id, &connection_id, !linked, window, cx),
-                    ),
+                    PopupMenuItem::new(folder.label(&folders))
+                        .icon(Icon::new(IconName::Folder))
+                        .checked(linked)
+                        .on_click(move |_, window, cx| {
+                            saved_queries::link(&folder_id, &connection_id, !linked, window, cx)
+                        }),
                 );
             }
             let this = this.clone();
@@ -405,8 +411,9 @@ impl SavedPanel {
             if !query.folder_id.is_empty() {
                 places.push((String::new(), t(cx, "sidebar.personal")));
             }
-            let others = saved_queries::folders(cx).iter().filter(|folder| folder.id != query.folder_id);
-            places.extend(others.map(|folder| (folder.id.clone(), folder.label().into())));
+            let folders = saved_queries::folders(cx);
+            let others = folders.iter().filter(|folder| folder.id != query.folder_id);
+            places.extend(others.map(|folder| (folder.id.clone(), folder.label(folders).into())));
             let (mover, moved) = (this.clone(), query.clone());
             menu.item(PopupMenuItem::new(t(cx, "sidebar.openQuery")).on_click(move |_, _, cx| {
                 let event = SavedEvent::Open(open_query.clone());

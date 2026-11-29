@@ -19,14 +19,17 @@ pub struct SharedFolder {
 }
 
 impl SharedFolder {
-    // The folder after its parent, as in "app-repo/sql".
-    pub fn label(&self) -> String {
-        let path = Path::new(&self.path);
-        let name = |path: &Path| path.file_name().map(|name| name.to_string_lossy().into_owned());
-        match (path.parent().and_then(name), name(path)) {
-            (Some(parent), Some(own)) => format!("{parent}/{own}"),
-            (None, Some(own)) => own,
-            _ => self.path.clone(),
+    // Its name, with as many parents as it takes to tell it from the other `folders`, as in "app-repo/sql".
+    pub fn label(&self, folders: &[SharedFolder]) -> String {
+        let names = |folder: &SharedFolder| -> Vec<String> {
+            let path = Path::new(&folder.path);
+            path.ancestors().map_while(Path::file_name).map(|name| name.to_string_lossy().into()).collect()
+        };
+        let own = names(self);
+        let others: Vec<_> = folders.iter().filter(|other| other.path != self.path).map(names).collect();
+        match (1..=own.len()).find(|&depth| others.iter().all(|other| other.get(..depth) != Some(&own[..depth]))) {
+            Some(depth) => own[..depth].iter().rev().map(String::as_str).collect::<Vec<_>>().join("/"),
+            None => self.path.clone(),
         }
     }
 
@@ -123,11 +126,13 @@ mod tests {
     }
 
     #[test]
-    fn labels_name_the_folder_after_its_parent() {
+    fn labels_add_parents_only_to_tell_folders_apart() {
         let folder = |path: &str| SharedFolder { path: path.into(), ..Default::default() };
-        assert_eq!(folder("/home/me/app-repo/sql").label(), "app-repo/sql");
-        assert_eq!(folder("sql").label(), "sql");
-        assert_eq!(folder("/").label(), "/");
+        let folders =
+            [folder("/code/app/sql"), folder("/code/reports/sql"), folder("/code/app"), folder("/sql"), folder("/")];
+        let labels: Vec<String> = folders.iter().map(|folder| folder.label(&folders)).collect();
+        assert_eq!(labels, ["app/sql", "reports/sql", "app", "/sql", "/"]);
+        assert_eq!(folder("/code/app/sql").label(&[]), "sql");
         let linked = SharedFolder { connections: vec!["c1".into()], ..folder("/x") };
         assert!(linked.shows_on("c1") && linked.shows_on("c1/analytics") && !linked.shows_on("c2"));
     }

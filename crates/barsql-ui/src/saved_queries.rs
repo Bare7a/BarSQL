@@ -4,7 +4,9 @@ use std::rc::Rc;
 
 use barsql_core::shared::{self, SharedFolder};
 use barsql_core::{ConnectionConfig, SavedQuery, scope};
-use gpui_kit::{App, AppContext as _, Global, SharedString, Window};
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::component::Icon;
+use gpui_kit::{App, AppContext as _, Global, Window};
 use jiff::Timestamp;
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
@@ -82,7 +84,7 @@ pub fn folder_of(id: &str) -> Option<&str> {
 // As in "app-repo/sql/Monthly revenue.sql".
 pub fn file_label(cx: &App, id: &str) -> Option<String> {
     let (folder, file) = shared::split_query_id(id)?;
-    Some(format!("{}/{file}", self::folder(cx, folder)?.label()))
+    Some(format!("{}/{file}", self::folder(cx, folder)?.label(folders(cx))))
 }
 
 pub fn pinned(cx: &App) -> &[String] {
@@ -203,9 +205,9 @@ pub fn save_as_new(
         return dialogs::prompt(prompt, window, cx, move |name, window, cx| save(name, String::new(), window, cx));
     }
     let last = setting_json::<BTreeMap<String, String>>(cx, SAVE_TO_KEY).remove(&base).unwrap_or_default();
-    let mut options = vec![(t(cx, "sidebar.personal"), SharedString::default())];
-    options.extend(folders.iter().map(|folder| (folder.label().into(), folder.path.clone().into())));
-    let labels: Vec<String> = folders.iter().map(SharedFolder::label).collect();
+    let labels: Vec<String> = folders.iter().map(|folder| folder.label(self::folders(cx))).collect();
+    let mut options = vec![(Icon::new(Lucide::Bookmark), t(cx, "sidebar.personal"))];
+    options.extend(labels.iter().map(|label| (Icon::new(Lucide::Users), label.clone().into())));
     let choice = Choice {
         label: t(cx, "dialog.saveTo"),
         options,

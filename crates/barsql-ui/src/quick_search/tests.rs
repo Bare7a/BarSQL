@@ -54,13 +54,14 @@ fn labels(query: &str, candidates: &Candidates) -> Vec<(Kind, String)> {
 #[test]
 fn shared_queries_name_their_folder() {
     let shared = SharedFolder { id: "f1".into(), path: "/home/me/app-repo/sql".into(), connections: vec!["pg".into()] };
+    let other = SharedFolder { id: "f2".into(), path: "/home/me/analytics/sql".into(), ..Default::default() };
     let candidates = Candidates {
         connections: vec![connection("pg", "Forum", "")],
         saved: vec![
             SavedQuery { folder_id: "f1".into(), ..saved("f1:top.sql", "Top posts", "") },
             saved("s", "Top tags", "pg"),
         ],
-        shared: vec![shared],
+        shared: vec![shared, other],
         ..Default::default()
     };
     let items = rank("top", &candidates);
