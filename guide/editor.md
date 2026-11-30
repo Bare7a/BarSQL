@@ -22,9 +22,10 @@
 - **Pinned transactions** per tab - run `BEGIN` / `COMMIT` / `ROLLBACK` as SQL or from the toolbar; queries run inside the open transaction until you commit or roll back (on every engine that holds one: not ClickHouse or Turso). Closing the tab, quitting or restarting for an update asks before rolling it back. On macOS so do the Dock's Quit, logging out and shutting down, which BarSQL cancels to ask. Renaming a connection or moving it to a folder keeps it open; disconnecting, or changing how it connects, rolls its tabs' transactions back and says so. Savepoints you make last until the transaction ends, across runs
 - **Another database for the tab** - on a connection with **Show all databases** on, the database button in the toolbar moves the tab to another of the server's databases, and suggestions follow it there. It waits while the tab has an open transaction or staged edits
 - **Query plan viewer** (`Ctrl/⌘+Shift+E`) - see below
+- **Relational algebra graph** (`Ctrl/⌘+Shift+R`) - see below
 - `UPDATE` / `DELETE` / `INSERT` with **`RETURNING`** flow back to the Results Grid
 - Gutter icons to run individual statements
-- Right-click menu with run, explain, go to definition, **change all occurrences**, toggle comment and **format SQL**
+- Right-click menu with run, explain, **relational algebra**, go to definition, **change all occurrences**, toggle comment and **format SQL**
 - **Remappable keyboard shortcuts**
 
 ## 🧭 Query Plan Viewer
@@ -43,6 +44,19 @@ Plans are outputs like any other, so a script can mix them freely - `SELECT …;
 - **Node details** - every field the engine reported (sort method, buffer hits, rows removed by filter, …), and the untouched engine output on a raw tab
 - Per engine: PostgreSQL `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`, MySQL `EXPLAIN FORMAT=JSON` and `EXPLAIN ANALYZE`, MariaDB `ANALYZE FORMAT=JSON`, SQL Server's Showplan XML (`SET SHOWPLAN_XML` for an estimate, `SET STATISTICS XML` for actuals), SQLite and libSQL `EXPLAIN QUERY PLAN`, ClickHouse `EXPLAIN PLAN json = 1, indexes = 1` (plan shape and index use only - SQLite and ClickHouse report no cost or timings)
 - **Analyzing a write never leaves data behind** - `EXPLAIN ANALYZE` executes the statement, so a write runs inside a transaction that is always rolled back (and says so). On a tab with an open transaction it runs there, exactly where a plain **Run** would have
+
+## 🧮 Relational Algebra Graph
+
+**Relational algebra** (`Ctrl/⌘+Shift+R`, or the menu on the toolbar's Explain button) draws the selected text, or the statement under the cursor, as a tree of relational algebra operators in the results, where a plan would show. Nothing runs - BarSQL reads the query itself, in your database's dialect, and the graph stays until the next run.
+
+Tables sit along the bottom, and each operator above what it reads: ⋈ joins, × products, σ selections, γ groupings, π projections, δ distinct, τ sorts, `limit`, ρ renames for subqueries and CTEs, and ∪ ∩ − for set operations. A CTE is drawn where it's used.
+
+- **Boxes say what they do** - projections, groupings and sorts list their items as pills, a selection puts each condition of its `AND` on its own row, and a join names its kind (`LEFT`, `CROSS APPLY`, …) in its header with its condition below. Tables show their estimated rows where the engine keeps them
+- **Hover for the columns** - rest the pointer on a box and a card beside it lists the columns that come out of it, with their types
+- **Click to find it in the query** - the text a box comes from is marked in the editor in the box's colour, and the caret moves there. Moving the caret or typing clears the mark; if the statement itself changed since the graph was drawn, the click says so
+- **Get around** as in the ER diagram - drag to pan, zoom with the buttons, `⌘/Ctrl`+scroll or a pinch, and the fit button to see it all. Search finds operators and tables by name or by any text in their boxes, and Enter or Shift+Enter steps through the hits
+- **Save as SVG** writes the graph as drawn
+- Only a single query can be drawn - a `SELECT` with its `WITH` and set operations, or a `VALUES` list. Anything else, or text it can't read, says why
 
 ## 📚 Query Library & History
 

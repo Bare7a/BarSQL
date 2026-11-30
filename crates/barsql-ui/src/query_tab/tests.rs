@@ -4,8 +4,8 @@ use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::{Entity, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px};
 
 use super::{
-    GLYPH_INSET, QueryTab, TxnState, char_offset, dotted_title, glyph_strip, misspelt_range, new_tab_id, results_share,
-    word_range,
+    GLYPH_INSET, QueryTab, TxnState, char_offset, dotted_title, editor_floor, glyph_strip, misspelt_range, new_tab_id,
+    results_share, word_range,
 };
 use crate::results::ResultStatus;
 use crate::schema;
@@ -301,9 +301,16 @@ fn a_run_publishes_the_focused_row_for_the_json_panel(cx: &mut TestAppContext) {
     assert_eq!(row.set.display(0, 1), Some("thing 1"));
 }
 
-// The splitter line is 1px but grabs 4px either side, over both the editor and the results.
+// The editor's height once a frame has drawn, against the least it keeps.
+fn editor_and_floor(cx: &mut VisualTestContext) -> (Pixels, Pixels) {
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let editor = cx.debug_bounds("query-editor").expect("the editor is drawn").size.height;
+    (editor, cx.update(|_, cx| editor_floor(cx)))
+}
+
+// The 1px splitter grabs 4px either side; at the editor's floor the results are maximized.
 #[gpui_kit::test]
-fn the_results_splitter_drags_between_fifteen_and_seventy_percent(cx: &mut TestAppContext) {
+fn the_results_splitter_drags_from_fifteen_percent_to_the_editors_last_lines(cx: &mut TestAppContext) {
     let env = Env::new(cx);
     let (_tab, cx) = open(&env, cx, "SELECT 1");
     cx.run_until_parked();
@@ -321,7 +328,9 @@ fn the_results_splitter_drags_between_fifteen_and_seventy_percent(cx: &mut TestA
     let height = cx.update(|window, _| window.bounds().size.height);
     let half = drag(cx, 0., (height / 2.).as_f32());
     assert!((half - 50.).abs() < 1., "{half}");
-    assert_eq!(drag(cx, -3., 0.), 70.);
+    assert_eq!(drag(cx, -3., 0.), 100.);
+    let (editor, floor) = editor_and_floor(cx);
+    assert!((editor - floor).abs() < px(1.), "{editor:?} tall, keeping {floor:?}");
     assert_eq!(drag(cx, 3., height.as_f32()), 15.);
 }
 
@@ -353,7 +362,9 @@ fn a_double_click_on_the_splitter_maximizes_the_results_and_restores_them(cx: &m
         cx.run_until_parked();
         cx.update(|_, cx| results_share(cx))
     };
-    assert_eq!(double_click(cx), 70.);
+    assert_eq!(double_click(cx), 100.);
+    let (editor, floor) = editor_and_floor(cx);
+    assert!((editor - floor).abs() < px(1.), "{editor:?} tall, keeping {floor:?}");
     assert_eq!(double_click(cx), 40., "back to where they were");
 }
 

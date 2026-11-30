@@ -316,6 +316,7 @@
   },
   "shortcuts": {
     "items": {
+      "showAlgebra": "Mostrar la consulta como álgebra relacional",
       "runSelection": "Ejecutar la selección o la sentencia",
       "commandPalette": "Paleta de comandos",
       "saveQueryAs": "Guardar consulta como"
@@ -543,6 +544,36 @@
     "howAggregate": "Suma, Recuento o Promedio: cómo se combinan las filas que comparten una etiqueta.",
     "noRows": "Aún no hay filas para graficar.",
     "blank": "(vacío)"
+  },
+  "algebra": {
+    "title": "Álgebra relacional",
+    "hint": "Arrastra para desplazarte · {{modifier}}+rueda o pellizca para acercar · Pasa el cursor sobre un operador para ver sus columnas · Haz clic para ubicarlo en la consulta",
+    "moreColumns": "+{{count}} columna más",
+    "moreColumns_other": "+{{count}} columnas más",
+    "noColumns": "Las columnas de esta tabla todavía no se cargaron.",
+    "stale": "La consulta cambió desde que se dibujó este grafo. Vuelve a dibujarlo.",
+    "notQuery": "Solo una consulta SELECT puede mostrarse como álgebra relacional.",
+    "syntax": "No se pudo leer la consulta cerca de \"{{near}}\".",
+    "syntaxEnd": "La consulta termina antes de estar completa.",
+    "search": "Buscar un operador o una tabla",
+    "noMatches": "Ningún operador ni tabla coincide",
+    "operators": "{{count}} operador",
+    "operators_other": "{{count}} operadores",
+    "ops": {
+      "table": "Tabla",
+      "select": "Selección",
+      "project": "Proyección",
+      "join": "Reunión",
+      "cross": "Producto",
+      "group": "Agrupación",
+      "sort": "Orden",
+      "limit": "Límite",
+      "distinct": "Distinto",
+      "union": "Unión",
+      "intersect": "Intersección",
+      "except": "Diferencia",
+      "rename": "Renombrar"
+    }
   },
   "erDiagram": {
     "exportSvg": "Guardar como SVG",

@@ -14,7 +14,7 @@ use gpui_kit::component::input::{
     Editor, EditorMode, EditorState, GoToDefinition, InputEvent, RangeDecoration, RangeDecorationCollection,
     RangeDecorationStyle, Replace, Search, SelectAll,
 };
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, IconName, InteractiveElementExt as _, RopeExt, Sizable, h_flex, v_flex,
@@ -25,8 +25,9 @@ use lsp_types::{Diagnostic, DiagnosticSeverity, ShowDocumentParams};
 
 use crate::actions::{
     BeginTransaction, CommitTransaction, ExplainAnalyze, ExplainQuery, FormatQuery, RenameSavedQuery,
-    RollbackTransaction, RunAll, RunSelection, SaveQuery, SaveQueryAs, TriggerSuggest,
+    RollbackTransaction, RunAll, RunSelection, SaveQuery, SaveQueryAs, ShowAlgebra, TriggerSuggest,
 };
+use crate::algebra_graph::{self, AlgebraEvent, AlgebraGraph};
 use crate::completion::{self, Completion};
 use crate::context_menu::{self, Entry};
 use crate::database_pane;
@@ -45,7 +46,7 @@ use crate::spinner::ProgressLine;
 use crate::sql_language::{self, SqlDefinitions, SqlLanguage, linked_table, lsp_range};
 use crate::status_bar::Caret;
 use crate::tokens::{DOT_SM, ICON_XS, RADIUS, STRIP, TEXT_SM, TEXT_XS, TINT, TINT_BORDER};
-use crate::{params_dialog, shortcuts, state, theme};
+use crate::{params_dialog, shortcuts, state, theme, toast};
 
 const EDITOR_CONTEXT: &str = "QueryEditor CodeEditor";
 const COMPLETING_CONTEXT: &str = "QueryEditor CodeEditor completing";
@@ -53,8 +54,8 @@ const DIAGNOSTICS_DEBOUNCE: Duration = Duration::from_millis(300);
 const STATUS_TICK: Duration = Duration::from_millis(100);
 // How long a run from the caret marks its statement.
 const FLASH: Duration = Duration::from_millis(500);
-// Results pane share of the tab in percent, as (default, min, max).
-const RESULTS_SHARE: (f32, f32, f32) = (40., 15., 70.);
+// Results share in percent (default, min, max); the editor keeps editor_floor.
+const RESULTS_SHARE: (f32, f32, f32) = (40., 15., 100.);
 
 // The run glyphs' column, this far into the gutter, so a hovered glyph's square lines up with the Run button above.
 const GLYPH_INSET: Pixels = px(3.);
@@ -88,6 +89,11 @@ impl Global for ResultsRestore {}
 
 fn results_share(cx: &App) -> f32 {
     cx.try_global::<ResultsShare>().map_or(RESULTS_SHARE.0, |share| share.0)
+}
+
+// About three lines at the editor's text size.
+fn editor_floor(cx: &App) -> Pixels {
+    px(theme::editor_font_size(cx) * 5.)
 }
 
 // The results take all the room they may, or go back to where they were.
@@ -173,6 +179,10 @@ pub struct QueryTab {
     language: Rc<SqlLanguage>,
     _occurrences: Entity<OccurrenceMarks>,
     flash: RangeDecorationCollection,
+    // What the graph in the results has picked, and where that left the caret.
+    marks: RangeDecorationCollection,
+    marked: Option<usize>,
+    graph: Option<(WeakEntity<AlgebraGraph>, [Subscription; 2])>,
     flash_task: Task<()>,
     results: Entity<ResultsPanel>,
     running: Option<Running>,
@@ -235,6 +245,7 @@ impl QueryTab {
         let completion = cx.new(|cx| Completion::new(editor.clone(), Some(language.clone()), window, cx));
         let occurrences = cx.new(|cx| OccurrenceMarks::new(&editor, cx));
         let flash = editor.update(cx, |state, cx| state.create_range_decorations_collection(Vec::new(), cx));
+        let marks = editor.update(cx, |state, cx| state.create_range_decorations_collection(Vec::new(), cx));
         let dialect = connection.driver.dialect();
         let (panel_connection, tab_id) = (connection.clone(), tab.id.clone());
         let results = cx.new(|cx| {
@@ -249,8 +260,16 @@ impl QueryTab {
                 if matches!(event, InputEvent::Change) {
                     sync_glyph_strip(&this.editor, window, cx);
                     this.query_error = None;
+                    if this.marked.is_some() {
+                        this.let_go(cx);
+                    }
                     this.schedule_diagnostics(window, cx);
                     cx.emit(QueryTabEvent::Edited);
+                }
+            }),
+            cx.observe(&editor, |this, editor, cx| {
+                if this.marked.is_some_and(|caret| caret != editor.read(cx).cursor()) {
+                    this.let_go(cx);
                 }
             }),
             cx.subscribe_in(&results, window, |this, _, event: &ResultsEvent, window, cx| match event {
@@ -293,6 +312,9 @@ impl QueryTab {
             language,
             _occurrences: occurrences,
             flash,
+            marks,
+            marked: None,
+            graph: None,
             flash_task: Task::ready(()),
             results,
             running: None,
@@ -1113,15 +1135,68 @@ impl QueryTab {
 
     // Uses the selection, else the statement at the caret, else the whole text.
     fn explain_text(&self, cx: &App) -> String {
+        self.explain_source(cx).0
+    }
+
+    // The text explain takes, and where in the editor it begins.
+    fn explain_source(&self, cx: &App) -> (String, usize) {
         let state = self.editor.read(cx);
         let selected = state.selected_text().to_string();
-        if !selected.trim().is_empty() {
-            return selected.trim().to_string();
+        let (text, base) = match () {
+            _ if !selected.trim().is_empty() => (selected, state.selected_range().start),
+            _ => match self.statement_at_caret(cx) {
+                Some((text, start)) => (text, start),
+                None => (state.value().to_string(), 0),
+            },
+        };
+        let lead = text.len() - text.trim_start().len();
+        (text.trim().to_string(), base + lead)
+    }
+
+    // Where `sql` is now, nearest its old offset.
+    fn statement_at(&self, offset: usize, sql: &str, cx: &App) -> Option<usize> {
+        self.sql(cx).match_indices(sql).map(|(at, _)| at).min_by_key(|at| at.abs_diff(offset))
+    }
+
+    // Marks a graph pick where its statement now is.
+    fn reveal(&mut self, sql: &str, offset: usize, event: &AlgebraEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let AlgebraEvent::Reveal { range, color } = event;
+        let Some(range) = range else { return self.unmark(cx) };
+        let Some(start) = self.statement_at(offset, sql, cx) else {
+            toast::error(t(cx, "algebra.stale"), cx);
+            return self.let_go(cx);
+        };
+        let mark = RangeDecoration::new(start + range.start..start + range.end)
+            .with_style(RangeDecorationStyle::Fill)
+            .with_color(color.opacity(0.3));
+        self.marks.set(vec![mark], cx);
+        let caret = self.editor.update(cx, |state, cx| {
+            let position = state.text().offset_to_position(start + range.start);
+            state.set_cursor_position(position, window, cx);
+            state.cursor()
+        });
+        self.marked = Some(caret);
+        // Keys stay the editor's, so its shortcuts work after a click in the graph.
+        self.focus_editor(window, cx);
+    }
+
+    fn unmark(&mut self, cx: &mut Context<Self>) {
+        if self.marked.take().is_some() {
+            self.marks.clear(cx);
         }
-        match self.statement_at_caret(cx) {
-            Some((text, _)) => text.trim().to_string(),
-            None => state.value().trim().to_string(),
+    }
+
+    // Drops the mark and the graph's pick.
+    fn let_go(&mut self, cx: &mut Context<Self>) {
+        self.unmark(cx);
+        if let Some((graph, _)) = &self.graph {
+            let _ = graph.update(cx, |graph, cx| graph.let_go(cx));
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn marked(&self) -> bool {
+        self.marked.is_some()
     }
 
     // Shares the running state because an analyze takes as long as the query and cancels the same way.
@@ -1139,6 +1214,30 @@ impl QueryTab {
                 true => tab.after_check(sql, window, cx, |tab, sql, window, cx| tab.explain_sql(sql, true, window, cx)),
                 false => tab.explain_sql(sql, false, window, cx),
             })
+        });
+    }
+
+    // Replaces the results like a plan, asking about unsaved edits first.
+    fn show_algebra(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (sql, offset) = self.explain_source(cx);
+        if self.running.is_some() || sql.is_empty() {
+            return;
+        }
+        let root = match algebra_graph::parse(&sql, &self.connection) {
+            Ok(root) => root,
+            Err(error) => return algebra_graph::report(error, &sql, cx),
+        };
+        self.after_discard(window, cx, move |tab, window, cx| {
+            tab.unmark(cx);
+            let (connection, root, sql) = (tab.connection.clone(), root.clone(), sql.clone());
+            let graph = cx.new(|cx| AlgebraGraph::new(connection, root, window, cx));
+            let picks = cx.subscribe_in(&graph, window, move |tab, _, event: &AlgebraEvent, window, cx| {
+                tab.reveal(&sql, offset, event, window, cx)
+            });
+            // Whatever takes the graph's place takes its mark too.
+            let gone = cx.observe_release(&graph, |tab, _, cx| tab.unmark(cx));
+            tab.graph = Some((graph.downgrade(), [picks, gone]));
+            tab.results.update(cx, |results, cx| results.show_algebra(graph, cx));
         });
     }
 
@@ -1303,8 +1402,9 @@ impl QueryTab {
         if self.saved_query_id.is_empty() {
             return save.into_any_element();
         }
-        let items: Vec<(&'static str, Box<dyn Action>)> =
-            vec![("editor.update", Box::new(SaveQuery)), ("editor.saveAs", Box::new(SaveQueryAs))];
+        let items = |menu: PopupMenu, cx: &App| {
+            menu.menu(t(cx, "editor.update"), Box::new(SaveQuery)).menu(t(cx, "editor.saveAs"), Box::new(SaveQueryAs))
+        };
         self.split_button(save, "save-menu", t(cx, "editor.saveOptions"), false, items, cx)
     }
 
@@ -1315,7 +1415,7 @@ impl QueryTab {
         caret: &'static str,
         tooltip: SharedString,
         disabled: bool,
-        items: Vec<(&'static str, Box<dyn Action>)>,
+        items: impl Fn(PopupMenu, &App) -> PopupMenu + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tab = cx.entity().downgrade();
@@ -1333,28 +1433,27 @@ impl QueryTab {
                     .disabled(disabled)
                     .dropdown_menu(move |menu, _, cx| {
                         let focus = tab.upgrade().map(|tab| tab.read(cx).editor.read(cx).focus_handle(cx));
-                        let menu = menu.when_some(focus, |menu, focus| menu.action_context(focus));
-                        items.iter().fold(menu, |menu, (key, action)| menu.menu(t(cx, key), action.boxed_clone()))
+                        items(menu.when_some(focus, |menu, focus| menu.action_context(focus)), cx)
                     }),
             )
             .into_any_element()
     }
 
-    // Explain, and a caret for Explain analyze where the engine has one. Without it the caret would only repeat the
-    // button, so Explain stands alone.
+    // Explain, with Explain analyze and the algebra graph in its menu.
     fn explain_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let running = self.running.is_some();
+        let (running, analyze) = (self.running.is_some(), self.can_analyze());
         let explain = Button::new("explain")
             .debug_selector(|| "explain".into())
             .tool(Icon::new(Lucide::Route), ICON_XS, t(cx, "editor.explain"))
             .tooltip(hint("tooltip.explain", "explainQuery", cx))
             .disabled(running)
             .on_click(cx.listener(|this, _, window, cx| this.explain(false, window, cx)));
-        if !self.can_analyze() {
-            return explain.into_any_element();
-        }
-        let items: Vec<(&'static str, Box<dyn Action>)> =
-            vec![("editor.explain", Box::new(ExplainQuery)), ("editor.explainAnalyze", Box::new(ExplainAnalyze))];
+        let items = move |menu: PopupMenu, cx: &App| {
+            menu.menu(t(cx, "editor.explain"), Box::new(ExplainQuery))
+                .when(analyze, |menu| menu.menu(t(cx, "editor.explainAnalyze"), Box::new(ExplainAnalyze)))
+                .separator()
+                .menu(t(cx, "algebra.title"), Box::new(ShowAlgebra))
+        };
         self.split_button(explain, "explain-menu", t(cx, "editor.explainOptions"), running, items, cx)
     }
 
@@ -1499,6 +1598,7 @@ fn editor_menu(
         if analyze {
             entries.push(Entry::item(t(cx, "editor.explainAnalyze"), ExplainAnalyze, false));
         }
+        entries.push(Entry::item(t(cx, "algebra.title"), ShowAlgebra, false));
         entries.extend([
             Entry::Separator,
             Entry::item(t(cx, "editor.contextGoToDefinition"), GoToDefinition, false),
@@ -1531,6 +1631,7 @@ impl Render for QueryTab {
             .on_action(cx.listener(|this, _: &RunAll, window, cx| this.run_all(window, cx)))
             .on_action(cx.listener(|this, _: &ExplainQuery, window, cx| this.explain(false, window, cx)))
             .on_action(cx.listener(|this, _: &ExplainAnalyze, window, cx| this.explain(true, window, cx)))
+            .on_action(cx.listener(|this, _: &ShowAlgebra, window, cx| this.show_algebra(window, cx)))
             .on_action(cx.listener(|this, _: &FormatQuery, window, cx| this.format(window, cx)))
             .on_action(cx.listener(|this, _: &TriggerSuggest, window, cx| this.suggest(window, cx)))
             .on_action(cx.listener(|this, _: &SaveQuery, window, cx| this.save(window, cx)))
@@ -1550,11 +1651,14 @@ impl Render for QueryTab {
                     this.transaction(TxnControl::Rollback, false, window, cx)
                 }))
             })
-            .on_drag_move(cx.listener(|_, event: &DragMoveEvent<SplitDrag>, _, cx| {
-                let bounds = event.bounds;
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<SplitDrag>, _, cx| {
+                let (bounds, y) = (event.bounds, event.event.position.y);
                 if bounds.size.height > px(0.) {
-                    let share = (bounds.bottom() - event.event.position.y) / bounds.size.height * 100.;
-                    cx.set_global(ResultsShare(share.clamp(RESULTS_SHARE.1, RESULTS_SHARE.2)));
+                    let share = ((bounds.bottom() - y) / bounds.size.height * 100.).max(RESULTS_SHARE.1);
+                    // At the editor's floor counts as maximized, so a double click restores.
+                    let floor = this.editor.read(cx).input_bounds().top() + editor_floor(cx);
+                    let maximized = y <= floor && share > RESULTS_SHARE.1;
+                    cx.set_global(ResultsShare(if maximized { RESULTS_SHARE.2 } else { share }));
                     cx.notify();
                 }
             }))
@@ -1566,7 +1670,7 @@ impl Render for QueryTab {
                     .debug_selector(|| "query-editor".into())
                     .relative()
                     .flex_1()
-                    .min_h_0()
+                    .min_h(editor_floor(cx))
                     .child(
                         Editor::new(&self.editor)
                             .size_full()
@@ -1592,7 +1696,8 @@ impl Render for QueryTab {
                     .id("results-pane")
                     .debug_selector(|| "results-pane".into())
                     .relative()
-                    .flex_none()
+                    // Shrinks past its share to leave the editor its floor.
+                    .flex_shrink_1()
                     .min_h_0()
                     .h(relative(results_share(cx) / 100.))
                     .child(self.results.clone())

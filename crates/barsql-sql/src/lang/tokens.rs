@@ -88,7 +88,10 @@ fn is_ident_char(c: u8, rules: &LexRules) -> bool {
 
 // $tag$ delimiters are ops, so dollar-quoted bodies stay tokenized and completion works inside them.
 pub fn tokenize<'a>(text: &'a str, driver: Option<&DriverType>) -> Vec<Token<'a>> {
-    let rules = LexRules::for_driver(driver);
+    tokenize_with(text, LexRules::for_driver(driver))
+}
+
+pub fn tokenize_with(text: &str, rules: LexRules) -> Vec<Token<'_>> {
     let b = text.as_bytes();
     let len = b.len();
     let mut tokens = Vec::new();
