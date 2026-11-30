@@ -12,7 +12,7 @@ use crate::workspace::QuitRequests;
 // Table menu positions, counted from Browse data at 0.
 const BROWSE: usize = 0;
 const EDIT_STRUCTURE: usize = 1;
-const DROP_TABLE: usize = 13;
+const DROP_TABLE: usize = 14;
 const COLUMN_RENAME: usize = 2;
 
 // The Columns grid's columns on SQLite.

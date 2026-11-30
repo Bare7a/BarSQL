@@ -2,8 +2,9 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use barsql_app::{EditorTab, RunEvent};
+use barsql_app::{BuilderRef, EditorTab, RunEvent, TablePlace};
 use barsql_core::{ConnectionConfig, DatabaseInfo, SavedQuery, scope};
+use barsql_sql::design;
 use barsql_sql::lang::{self, TxnControl, detect_transaction_control};
 use barsql_sql::params::{find_params, param_names, substitute};
 use barsql_sql::{is_read_only, split_statements, unbounded_writes};
@@ -12,7 +13,7 @@ use gpui_kit::base::resize_handle;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{
     Editor, EditorMode, EditorState, GoToDefinition, InputEvent, RangeDecoration, RangeDecorationCollection,
-    RangeDecorationStyle, Replace, Search, SelectAll,
+    RangeDecorationStyle, Redo, Replace, Search, SelectAll, Undo,
 };
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::native_menu::NativeMenu;
@@ -24,7 +25,7 @@ use gpui_kit::*;
 use lsp_types::{Diagnostic, DiagnosticSeverity, ShowDocumentParams};
 
 use crate::actions::{
-    BeginTransaction, CommitTransaction, ExplainAnalyze, ExplainQuery, FormatQuery, RenameSavedQuery,
+    BeginTransaction, CommitTransaction, ExplainAnalyze, ExplainQuery, FormatQuery, OpenQueryBuilder, RenameSavedQuery,
     RollbackTransaction, RunAll, RunSelection, SaveQuery, SaveQueryAs, ShowAlgebra, TriggerSuggest,
 };
 use crate::algebra_graph::{self, AlgebraEvent, AlgebraGraph};
@@ -38,6 +39,7 @@ use crate::grid::{Grid, RowRef, copy};
 use crate::hover_card::HoverCard;
 use crate::i18n::{I18n, t, t_count, t_with};
 use crate::occurrences::{self, OccurrenceMarks};
+use crate::query_builder::{self, BuilderEvent, Place, QueryBuilder};
 use crate::results::{Fix, ResultsEvent, ResultsPanel};
 use crate::saved_queries;
 use crate::schema::{self, Schemas};
@@ -45,7 +47,7 @@ use crate::scrollbars::ScrollbarsOnHover as _;
 use crate::spinner::ProgressLine;
 use crate::sql_language::{self, SqlDefinitions, SqlLanguage, linked_table, lsp_range};
 use crate::status_bar::Caret;
-use crate::tokens::{DOT_SM, ICON_XS, RADIUS, STRIP, TEXT_SM, TEXT_XS, TINT, TINT_BORDER};
+use crate::tokens::{DOT_SM, ICON_XS, RADIUS, STRIP, STRIP_PAD, TEXT_XS, TINT, TINT_BORDER};
 use crate::{params_dialog, shortcuts, state, theme, toast};
 
 const EDITOR_CONTEXT: &str = "QueryEditor CodeEditor";
@@ -122,6 +124,21 @@ impl Render for SplitDrag {
     }
 }
 
+// A builder tab's canvas, the SQL it last wrote or read, and whether the editor shows in its place.
+struct Builder {
+    view: Entity<QueryBuilder>,
+    sql_view: bool,
+    _subscriptions: [Subscription; 2],
+}
+
+const CANVAS_FLOOR: f32 = 14.;
+
+// A statement's code, less leading comments and `;`, as the builder reads it.
+fn code_of(text: &str) -> String {
+    let code = barsql_sql::strip_leading_comments(text).trim_end();
+    code.strip_suffix(';').unwrap_or(code).trim_end().to_string()
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TxnState {
     #[default]
@@ -154,6 +171,10 @@ pub enum QueryTabEvent {
     OpenTable { schema: String, table: String, filter: Option<String> },
     // Now runs on another database of its connection.
     Moved,
+    // The selection or the statement at the caret, in a new builder tab.
+    OpenBuilder,
+    // A builder tab's SQL, in a new SQL tab.
+    OpenSql(String),
 }
 
 #[derive(PartialEq)]
@@ -183,6 +204,7 @@ pub struct QueryTab {
     marks: RangeDecorationCollection,
     marked: Option<usize>,
     graph: Option<(WeakEntity<AlgebraGraph>, [Subscription; 2])>,
+    builder: Option<Builder>,
     flash_task: Task<()>,
     results: Entity<ResultsPanel>,
     running: Option<Running>,
@@ -219,7 +241,7 @@ pub fn new_tab_id() -> String {
 
 impl QueryTab {
     pub fn new(tab: EditorTab, connection: ConnectionConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let sql = tab.sql;
+        let (sql, builder) = (tab.sql, tab.builder);
         let language = Rc::new(SqlLanguage::new(connection.id.clone(), connection.driver.clone()));
         let highlight = crate::syntax::sql_language(&connection.driver);
         let editor = cx.new(|cx| {
@@ -264,11 +286,13 @@ impl QueryTab {
                         this.let_go(cx);
                     }
                     this.schedule_diagnostics(window, cx);
+                    this.reload_builder(cx);
                     cx.emit(QueryTabEvent::Edited);
                 }
             }),
             cx.observe(&editor, |this, editor, cx| {
-                if this.marked.is_some_and(|caret| caret != editor.read(cx).cursor()) {
+                let caret = editor.read(cx).cursor();
+                if this.marked.is_some_and(|marked| marked != caret) {
                     this.let_go(cx);
                 }
             }),
@@ -315,6 +339,7 @@ impl QueryTab {
             marks,
             marked: None,
             graph: None,
+            builder: None,
             flash_task: Task::ready(()),
             results,
             running: None,
@@ -325,6 +350,10 @@ impl QueryTab {
             _subscriptions: subscriptions,
         };
         this.schedule_diagnostics(window, cx);
+        if let Some(builder) = builder {
+            let places = builder.tables.into_iter().map(|t| (t.table, Place::new(t.x as f32 / 10., t.y as f32 / 10.)));
+            this.open_builder(places.collect(), builder.sql_view, window, cx);
+        }
         this
     }
 
@@ -344,8 +373,33 @@ impl QueryTab {
         self.editor.read(cx).focus_handle(cx).contains_focused(window, cx)
     }
 
+    // A builder tab's canvas while it shows.
     pub fn focus_editor(&self, window: &mut Window, cx: &mut App) {
-        self.editor.update(cx, |state, cx| state.focus(window, cx));
+        match self.canvas() {
+            Some(view) => window.focus(&view.read(cx).focus_handle(), cx),
+            None => self.editor.update(cx, |state, cx| state.focus(window, cx)),
+        }
+    }
+
+    // Where the tab's keys go.
+    fn keys(&self, cx: &App) -> FocusHandle {
+        match self.canvas() {
+            Some(view) => view.read(cx).focus_handle(),
+            None => self.editor.read(cx).focus_handle(cx),
+        }
+    }
+
+    pub fn is_builder(&self) -> bool {
+        self.builder.is_some()
+    }
+
+    // The SQL in view: a SQL tab's, or a builder tab's in place of its canvas.
+    pub fn shows_sql(&self) -> bool {
+        self.canvas().is_none()
+    }
+
+    fn canvas(&self) -> Option<&Entity<QueryBuilder>> {
+        self.builder.as_ref().filter(|builder| !builder.sql_view).map(|builder| &builder.view)
     }
 
     pub fn insert(&self, text: &str, window: &mut Window, cx: &mut App) {
@@ -372,6 +426,12 @@ impl QueryTab {
             table_view: None,
             diagram: None,
             structure: None,
+            builder: self.builder.as_ref().map(|builder| {
+                let tenths = |at: f32| (at * 10.).round() as i32;
+                let places = builder.view.read(cx).places().into_iter();
+                let tables = places.map(|(table, at)| TablePlace { table, x: tenths(at.x), y: tenths(at.y) }).collect();
+                BuilderRef { tables, sql_view: builder.sql_view }
+            }),
             // The workspace knows.
             pinned: false,
         }
@@ -413,6 +473,11 @@ impl QueryTab {
     // Another id is another database of the same connection, so suggestions follow it.
     pub fn set_connection(&mut self, connection: ConnectionConfig, cx: &mut Context<Self>) {
         self.results.update(cx, |results, cx| results.set_connection(connection.clone(), cx));
+        if let Some(builder) = &self.builder
+            && connection.driver == self.connection.driver
+        {
+            builder.view.update(cx, |view, cx| view.set_connection(connection.clone(), cx));
+        }
         if connection.driver == self.connection.driver {
             if connection.id != self.connection.id {
                 self.language.set_connection_id(connection.id.clone());
@@ -633,7 +698,9 @@ impl QueryTab {
     }
 
     fn suggest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.completion.update(cx, |completion, cx| completion.request(true, window, cx));
+        if self.shows_sql() {
+            self.completion.update(cx, |completion, cx| completion.request(true, window, cx));
+        }
     }
 
     // Formats the whole text, undoably.
@@ -718,6 +785,9 @@ impl QueryTab {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.canvas().is_some() {
+            self.show_builder_sql(true, window, cx);
+        }
         let Some(offset) = self.error_offset(statement, position, cx) else {
             self.focus_editor(window, cx);
             return;
@@ -739,13 +809,16 @@ impl QueryTab {
         self.editor.update(cx, |state, cx| {
             state.set_selected_range(range, cx);
             state.replace(meant, window, cx);
-            state.focus(window, cx);
         });
+        self.focus_editor(window, cx);
         self.refresh_diagnostics(cx);
     }
 
     // The selection, or with nothing selected the statement holding the caret, as DataGrip's Execute does.
     fn run_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.canvas().is_some() {
+            return self.run_all(window, cx);
+        }
         let state = self.editor.read(cx);
         let (selected, base) = (state.selected_text().to_string(), state.selected_range().start);
         if !selected.trim().is_empty() {
@@ -1143,6 +1216,7 @@ impl QueryTab {
         let state = self.editor.read(cx);
         let selected = state.selected_text().to_string();
         let (text, base) = match () {
+            _ if self.canvas().is_some() => (state.value().to_string(), 0),
             _ if !selected.trim().is_empty() => (selected, state.selected_range().start),
             _ => match self.statement_at_caret(cx) {
                 Some((text, start)) => (text, start),
@@ -1241,6 +1315,95 @@ impl QueryTab {
         });
     }
 
+    // For a new builder tab: the selection, else the statement at the caret, or why the builder can't show it.
+    pub(crate) fn builder_source(&self, cx: &App) -> Result<String, SharedString> {
+        let selected = self.editor.read(cx).selected_text().to_string();
+        let text = match selected.trim().is_empty() {
+            true => self.statement_at_caret(cx).map(|(text, _)| text).unwrap_or_default(),
+            false => selected,
+        };
+        let sql = code_of(&text);
+        match design::import(&sql, &self.connection.driver, &|_| None) {
+            Ok(_) => Ok(sql),
+            Err(problem) => Err(query_builder::problem_text(&problem, &sql, cx)),
+        }
+    }
+
+    fn open_builder(
+        &mut self,
+        places: Vec<(String, Place)>,
+        sql_view: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (connection, text) = (self.connection.clone(), self.sql(cx).to_string());
+        let view = cx.new(|cx| QueryBuilder::new(connection, places, cx));
+        view.update(cx, |view, cx| view.load(&text, cx));
+        let subscriptions = [
+            cx.subscribe_in(&view, window, |this, _, event: &BuilderEvent, window, cx| match event {
+                BuilderEvent::Changed { base, sql } => this.write_builder(base, sql, window, cx),
+                BuilderEvent::Moved => cx.emit(QueryTabEvent::Edited),
+                BuilderEvent::EditSql => this.show_builder_sql(true, window, cx),
+            }),
+            // Its tools are in this tab's toolbar.
+            cx.observe(&view, |_, _, cx| cx.notify()),
+        ];
+        self.builder = Some(Builder { view, sql_view, _subscriptions: subscriptions });
+        self.editor.read(cx).focus_handle(cx).tab_stop(sql_view);
+    }
+
+    pub(crate) fn add_builder_table(&mut self, schema: &str, table: &str, cx: &mut Context<Self>) {
+        if let Some(builder) = &self.builder {
+            builder.view.update(cx, |view, cx| view.add_table(schema, table, None, cx));
+        }
+    }
+
+    pub(crate) fn toggle_builder_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let show = self.canvas().is_some();
+        self.show_builder_sql(show, window, cx);
+    }
+
+    // The canvas, redrawn from any edits to its SQL, or the SQL in its place.
+    pub(crate) fn show_builder_sql(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(builder) = self.builder.as_mut().filter(|builder| builder.sql_view != show) else { return };
+        builder.sql_view = show;
+        // Hidden on the canvas, the editor is no stop for Tab.
+        self.editor.read(cx).focus_handle(cx).tab_stop(show);
+        self.reload_builder(cx);
+        self.focus_editor(window, cx);
+        cx.emit(QueryTabEvent::Edited);
+        cx.notify();
+    }
+
+    // The canvas's Undo and Redo, for the editor, whose edits they are.
+    fn editor_action(&self, action: Box<dyn Action>, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.editor.read(cx).focus_handle(cx);
+        window.defer(cx, move |window, cx| focus.dispatch_action(action.as_ref(), window, cx));
+    }
+
+    // One edit to undo, over only the text it was made from.
+    fn write_builder(&mut self, base: &str, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if *self.sql(cx) != *base {
+            return;
+        }
+        let (end, sql) = (self.editor.read(cx).text().len(), sql.to_string());
+        self.editor.update(cx, |state, cx| editor_commands::replace_range(state, 0..end, sql, window, cx));
+    }
+
+    // At once while the canvas shows, as Undo and Redo change the text under it; edits to the SQL view wait for it.
+    fn reload_builder(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.canvas().cloned() else { return };
+        let sql = self.sql(cx);
+        if view.read(cx).source() != &*sql {
+            view.update(cx, |view, cx| view.load(&sql, cx));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn builder(&self) -> Option<Entity<QueryBuilder>> {
+        self.builder.as_ref().map(|builder| builder.view.clone())
+    }
+
     fn explain_sql(&mut self, sql: String, analyze: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.running.is_some() {
             return;
@@ -1278,37 +1441,24 @@ impl QueryTab {
 
     fn disk_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let changed = matches!(self.disk.as_ref()?, Disk::Changed(_));
-        let theme = cx.theme().clone();
         let message = t(cx, if changed { "editor.changedOnDisk" } else { "editor.goneFromDisk" });
-        let bar = h_flex()
-            .debug_selector(|| "disk-changed".into())
-            .flex_none()
-            .gap(rems(0.462))
-            .px(rems(0.769))
-            .py(rems(0.308))
-            .bg(theme.warning.opacity(TINT))
-            .border_b_1()
-            .border_color(theme.warning.opacity(TINT_BORDER))
-            .text_size(TEXT_SM)
-            .child(Icon::new(IconName::TriangleAlert).size(ICON_XS).text_color(theme.warning))
-            .child(div().flex_1().min_w_0().truncate().child(message))
-            .when(changed, |bar| {
-                bar.child(
-                    Button::new("disk-reload")
-                        .debug_selector(|| "disk-reload".into())
-                        .small()
-                        .label(t(cx, "editor.reloadFromDisk"))
-                        .on_click(cx.listener(|this, _, window, cx| this.reload_from_disk(window, cx))),
-                )
-                .child(
-                    Button::new("disk-keep")
-                        .debug_selector(|| "disk-keep".into())
-                        .small()
-                        .ghost()
-                        .label(t(cx, "editor.keepMine"))
-                        .on_click(cx.listener(|this, _, _, cx| this.keep_mine(cx))),
-                )
-            });
+        let bar = form::warning_bar(message, cx).debug_selector(|| "disk-changed".into()).when(changed, |bar| {
+            bar.child(
+                Button::new("disk-reload")
+                    .debug_selector(|| "disk-reload".into())
+                    .small()
+                    .label(t(cx, "editor.reloadFromDisk"))
+                    .on_click(cx.listener(|this, _, window, cx| this.reload_from_disk(window, cx))),
+            )
+            .child(
+                Button::new("disk-keep")
+                    .debug_selector(|| "disk-keep".into())
+                    .small()
+                    .ghost()
+                    .label(t(cx, "editor.keepMine"))
+                    .on_click(cx.listener(|this, _, _, cx| this.keep_mine(cx))),
+            )
+        });
         Some(bar)
     }
 
@@ -1329,44 +1479,46 @@ impl QueryTab {
     // while one is going. The transaction sits at the far end.
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
+        let bar = h_flex()
+            .debug_selector(|| "query-toolbar".into())
+            .flex_none()
+            .h(STRIP)
+            .px(STRIP_PAD)
+            .gap(rems(0.462))
+            .bg(theme.sidebar)
+            .border_b_1()
+            .border_color(theme.border);
+        let divider = || div().flex_none().w(px(1.)).h(rems(1.231)).mx(rems(0.154)).bg(theme.border);
+        // A builder tab: Run and Explain, the switch between its canvas and its SQL, then that view's tools.
+        if self.builder.is_some() {
+            // The database and a transaction typed into the SQL view, before the canvas's own tools.
+            let picker = self.database_picker(cx);
+            let txn = (self.txn != TxnState::Idle).then(|| self.transaction_controls(cx).into_any_element());
+            let mut lead = (picker.is_some() || txn.is_some())
+                .then(|| h_flex().gap(rems(0.462)).children(picker).children(txn).into_any_element());
+            let tools = match self.canvas().cloned() {
+                Some(view) => view.update(cx, |view, cx| view.tools(lead.take(), cx).into_any_element()),
+                None => self.sql_tools(cx).into_any_element(),
+            };
+            return bar
+                .child(self.run_buttons(cx))
+                .child(self.explain_button(cx))
+                .child(divider())
+                .child(self.view_switch(cx))
+                .child(divider())
+                .child(tools)
+                .children(lead);
+        }
         let linked = !self.saved_query_id.is_empty();
-        let left = h_flex().gap(rems(0.462));
-        let left = match self.running.is_some() {
-            true => left.child(
-                Button::new("stop")
-                    .debug_selector(|| "stop".into())
-                    .danger()
-                    .tool(Icon::new(Lucide::Square), ICON_XS, t(cx, "editor.stop"))
-                    .tooltip(t(cx, "tooltip.stopQuery"))
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-            ),
-            false => {
-                let selected = !self.editor.read(cx).selected_range().is_empty();
-                let run = if selected { "tooltip.runSelection" } else { "tooltip.runStatementAtCaret" };
-                left.child(
-                    Button::new("run")
-                        .debug_selector(|| "run".into())
-                        .primary()
-                        .tool(Icon::new(Lucide::Play), ICON_XS, t(cx, "editor.run"))
-                        .tooltip(hint(run, "runSelection", cx))
-                        .on_click(cx.listener(|this, _, window, cx| this.run_selection(window, cx))),
-                )
-                .child(
-                    Button::new("run-all")
-                        .debug_selector(|| "run-all".into())
-                        .tool(Icon::new(Lucide::SkipForward), ICON_XS, t(cx, "editor.contextRunAll"))
-                        .tooltip(hint("tooltip.runAll", "runAll", cx))
-                        .on_click(cx.listener(|this, _, window, cx| this.run_all(window, cx))),
-                )
-            }
-        };
         let (save, save_hint) = match linked {
             true => ("editor.update", "tooltip.updateSavedQuery"),
             false => ("editor.save", "tooltip.saveQuery"),
         };
-        let left = left
+        let left = self
+            .run_buttons(cx)
             .child(self.explain_button(cx))
-            .child(div().w(px(1.)).h(rems(1.231)).mx(rems(0.154)).bg(theme.border))
+            .child(self.builder_button(cx))
+            .child(divider())
             .child(self.save_button(save, save_hint, cx))
             .when(linked, |el| {
                 el.child(
@@ -1378,18 +1530,96 @@ impl QueryTab {
                         .on_click(cx.listener(|this, _, window, cx| this.rename_saved(window, cx))),
                 )
             });
-        h_flex()
-            .debug_selector(|| "query-toolbar".into())
-            .flex_none()
-            .h(STRIP)
-            .px(rems(0.769))
-            .gap(rems(0.462))
-            .justify_between()
-            .bg(theme.sidebar)
-            .border_b_1()
-            .border_color(theme.border)
+        bar.justify_between()
             .child(left)
             .child(h_flex().gap(rems(0.462)).children(self.database_picker(cx)).child(self.transaction_controls(cx)))
+    }
+
+    fn run_buttons(&self, cx: &mut Context<Self>) -> Div {
+        let buttons = h_flex().gap(rems(0.462));
+        if self.running.is_some() {
+            return buttons.child(
+                Button::new("stop")
+                    .debug_selector(|| "stop".into())
+                    .danger()
+                    .tool(Icon::new(Lucide::Square), ICON_XS, t(cx, "editor.stop"))
+                    .tooltip(t(cx, "tooltip.stopQuery"))
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+            );
+        }
+        let run = match () {
+            _ if self.canvas().is_some() => "queryBuilder.runTooltip",
+            _ if !self.editor.read(cx).selected_range().is_empty() => "tooltip.runSelection",
+            _ => "tooltip.runStatementAtCaret",
+        };
+        buttons
+            .child(
+                Button::new("run")
+                    .debug_selector(|| "run".into())
+                    .primary()
+                    .tool(Icon::new(Lucide::Play), ICON_XS, t(cx, "editor.run"))
+                    .tooltip(hint(run, "runSelection", cx))
+                    .on_click(cx.listener(|this, _, window, cx| this.run_selection(window, cx))),
+            )
+            .when(self.builder.is_none(), |buttons| {
+                buttons.child(
+                    Button::new("run-all")
+                        .debug_selector(|| "run-all".into())
+                        .tool(Icon::new(Lucide::SkipForward), ICON_XS, t(cx, "editor.contextRunAll"))
+                        .tooltip(hint("tooltip.runAll", "runAll", cx))
+                        .on_click(cx.listener(|this, _, window, cx| this.run_all(window, cx))),
+                )
+            })
+    }
+
+    fn builder_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        Button::new("open-builder")
+            .debug_selector(|| "open-builder".into())
+            .tool(Icon::new(Lucide::Blocks), ICON_XS, t(cx, "queryBuilder.open"))
+            .tooltip(hint("queryBuilder.openTooltip", "openQueryBuilder", cx))
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(QueryTabEvent::OpenBuilder)))
+    }
+
+    // A builder tab's canvas or its SQL.
+    fn view_switch(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let sql = self.shows_sql();
+        let tip = hint("queryBuilder.switchTooltip", "openQueryBuilder", cx);
+        form::toggle_group()
+            .flex_none()
+            .child(
+                form::toggle_small("view-builder", t(cx, "queryBuilder.open"), !sql)
+                    .debug_selector(|| "view-builder".into())
+                    .tooltip(tip.clone())
+                    .on_click(cx.listener(|this, _, window, cx| this.show_builder_sql(false, window, cx))),
+            )
+            .child(
+                form::toggle_small("view-sql", t(cx, "queryBuilder.sqlView"), sql)
+                    .debug_selector(|| "view-sql".into())
+                    .tooltip(tip)
+                    .on_click(cx.listener(|this, _, window, cx| this.show_builder_sql(true, window, cx))),
+            )
+    }
+
+    fn sql_tools(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(rems(0.462))
+            .child(
+                Button::new("copy-sql")
+                    .debug_selector(|| "copy-sql".into())
+                    .tool(Icon::new(Lucide::Copy), ICON_XS, t(cx, "common.copy"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(this.sql(cx).to_string()));
+                        toast::success(t(cx, "toast.copiedClipboard"), cx);
+                    })),
+            )
+            .child(
+                Button::new("open-sql")
+                    .debug_selector(|| "open-sql".into())
+                    .tool(Icon::new(Lucide::SquarePen), ICON_XS, t(cx, "queryBuilder.openInEditor"))
+                    .on_click(cx.listener(|this, _, _, cx| cx.emit(QueryTabEvent::OpenSql(this.sql(cx).to_string())))),
+            )
     }
 
     // A linked tab's caret offers Save as.
@@ -1408,7 +1638,7 @@ impl QueryTab {
         self.split_button(save, "save-menu", t(cx, "editor.saveOptions"), false, items, cx)
     }
 
-    // The caret's items act on the editor.
+    // The caret's items act where the tab's keys go.
     fn split_button(
         &self,
         main: Button,
@@ -1432,7 +1662,7 @@ impl QueryTab {
                     .tooltip(tooltip)
                     .disabled(disabled)
                     .dropdown_menu(move |menu, _, cx| {
-                        let focus = tab.upgrade().map(|tab| tab.read(cx).editor.read(cx).focus_handle(cx));
+                        let focus = tab.upgrade().map(|tab| tab.read(cx).keys(cx));
                         items(menu.when_some(focus, |menu, focus| menu.action_context(focus)), cx)
                     }),
             )
@@ -1458,7 +1688,8 @@ impl QueryTab {
     }
 
     fn can_begin(&self) -> bool {
-        self.txn == TxnState::Idle
+        self.builder.is_none()
+            && self.txn == TxnState::Idle
             && !self.connection.read_only
             && self.connection.driver.capabilities().interactive_transactions
     }
@@ -1599,6 +1830,7 @@ fn editor_menu(
             entries.push(Entry::item(t(cx, "editor.explainAnalyze"), ExplainAnalyze, false));
         }
         entries.push(Entry::item(t(cx, "algebra.title"), ShowAlgebra, false));
+        entries.push(Entry::item(t(cx, "queryBuilder.openInBuilder"), OpenQueryBuilder, false));
         entries.extend([
             Entry::Separator,
             Entry::item(t(cx, "editor.contextGoToDefinition"), GoToDefinition, false),
@@ -1623,20 +1855,28 @@ fn editor_menu(
 impl Render for QueryTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let font_size = px(theme::editor_font_size(cx));
+        let canvas = self.canvas().cloned();
+        let (in_builder, on_canvas) = (self.builder.is_some(), canvas.is_some());
+        let floor = editor_floor(cx);
         // Before the editor lays out this frame, so a new text size moves its text once.
-        sync_glyph_strip(&self.editor, window, cx);
+        if !on_canvas {
+            sync_glyph_strip(&self.editor, window, cx);
+        }
         v_flex()
             .size_full()
             .on_action(cx.listener(|this, _: &RunSelection, window, cx| this.run_selection(window, cx)))
             .on_action(cx.listener(|this, _: &RunAll, window, cx| this.run_all(window, cx)))
             .on_action(cx.listener(|this, _: &ExplainQuery, window, cx| this.explain(false, window, cx)))
             .on_action(cx.listener(|this, _: &ExplainAnalyze, window, cx| this.explain(true, window, cx)))
-            .on_action(cx.listener(|this, _: &ShowAlgebra, window, cx| this.show_algebra(window, cx)))
             .on_action(cx.listener(|this, _: &FormatQuery, window, cx| this.format(window, cx)))
             .on_action(cx.listener(|this, _: &TriggerSuggest, window, cx| this.suggest(window, cx)))
-            .on_action(cx.listener(|this, _: &SaveQuery, window, cx| this.save(window, cx)))
-            .on_action(cx.listener(|this, _: &SaveQueryAs, window, cx| this.save_as(window, cx)))
-            .on_action(cx.listener(|this, _: &RenameSavedQuery, window, cx| this.rename_saved(window, cx)))
+            .on_action(cx.listener(|this, _: &ShowAlgebra, window, cx| this.show_algebra(window, cx)))
+            // A builder tab's SQL isn't saved.
+            .when(!in_builder, |el| {
+                el.on_action(cx.listener(|this, _: &SaveQuery, window, cx| this.save(window, cx)))
+                    .on_action(cx.listener(|this, _: &SaveQueryAs, window, cx| this.save_as(window, cx)))
+                    .on_action(cx.listener(|this, _: &RenameSavedQuery, window, cx| this.rename_saved(window, cx)))
+            })
             // Only while they apply, so the command palette offers just these.
             .when(self.can_begin(), |el| {
                 el.on_action(cx.listener(|this, _: &BeginTransaction, window, cx| {
@@ -1651,12 +1891,16 @@ impl Render for QueryTab {
                     this.transaction(TxnControl::Rollback, false, window, cx)
                 }))
             })
-            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<SplitDrag>, _, cx| {
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<SplitDrag>, window, cx| {
                 let (bounds, y) = (event.bounds, event.event.position.y);
                 if bounds.size.height > px(0.) {
                     let share = ((bounds.bottom() - y) / bounds.size.height * 100.).max(RESULTS_SHARE.1);
                     // At the editor's floor counts as maximized, so a double click restores.
-                    let floor = this.editor.read(cx).input_bounds().top() + editor_floor(cx);
+                    let rem = window.rem_size();
+                    let floor = match this.canvas().is_some() {
+                        true => bounds.top() + STRIP.to_pixels(rem) + rem * CANVAS_FLOOR,
+                        false => this.editor.read(cx).input_bounds().top() + editor_floor(cx),
+                    };
                     let maximized = y <= floor && share > RESULTS_SHARE.1;
                     cx.set_global(ResultsShare(if maximized { RESULTS_SHARE.2 } else { share }));
                     cx.notify();
@@ -1665,31 +1909,63 @@ impl Render for QueryTab {
             .child(self.toolbar(cx))
             .children(self.disk_bar(cx))
             .child(
-                completion::handlers(editor_commands::handlers(div(), &self.editor, Some("-- ")), &self.completion)
-                    .key_context(if self.completion.read(cx).is_open(cx) { COMPLETING_CONTEXT } else { EDITOR_CONTEXT })
-                    .debug_selector(|| "query-editor".into())
-                    .relative()
+                v_flex()
+                    .debug_selector(|| "editor-region".into())
                     .flex_1()
-                    .min_h(editor_floor(cx))
+                    .min_h(if on_canvas { window.rem_size() * CANVAS_FLOOR } else { floor })
+                    .children(canvas.map(|view| {
+                        div()
+                            .debug_selector(|| "builder-pane".into())
+                            .flex_1()
+                            .min_h_0()
+                            .on_action(
+                                cx.listener(|this, _: &Undo, window, cx| {
+                                    this.editor_action(Box::new(Undo), window, cx)
+                                }),
+                            )
+                            .on_action(
+                                cx.listener(|this, _: &Redo, window, cx| {
+                                    this.editor_action(Box::new(Redo), window, cx)
+                                }),
+                            )
+                            .child(view)
+                    }))
                     .child(
-                        Editor::new(&self.editor)
-                            .size_full()
-                            .bordered(false)
-                            .text_size(font_size)
-                            .context_menu(editor_menu(self.editor.clone(), self.can_analyze()))
-                            .on_paste({
-                                let editor = self.editor.clone();
-                                move |item, window, cx| {
-                                    let Some(text) = copy::aligned_text(item) else { return false };
-                                    editor.update(cx, |editor, cx| editor.replace(text, window, cx));
-                                    true
-                                }
-                            })
-                            .scrollbars_on_hover(),
-                    )
-                    .child(self.run_glyphs(cx))
-                    .child(self.completion.clone())
-                    .child(self.hover.clone()),
+                        completion::handlers(
+                            editor_commands::handlers(div(), &self.editor, Some("-- ")),
+                            &self.completion,
+                        )
+                        .key_context(if self.completion.read(cx).is_open(cx) {
+                            COMPLETING_CONTEXT
+                        } else {
+                            EDITOR_CONTEXT
+                        })
+                        .debug_selector(|| "query-editor".into())
+                        .relative()
+                        .map(|el| match on_canvas {
+                            true => el.flex_none().h(px(0.)).overflow_hidden(),
+                            false => el.flex_1().min_h(floor),
+                        })
+                        .child(
+                            Editor::new(&self.editor)
+                                .size_full()
+                                .bordered(false)
+                                .text_size(font_size)
+                                .context_menu(editor_menu(self.editor.clone(), self.can_analyze()))
+                                .on_paste({
+                                    let editor = self.editor.clone();
+                                    move |item, window, cx| {
+                                        let Some(text) = copy::aligned_text(item) else { return false };
+                                        editor.update(cx, |editor, cx| editor.replace(text, window, cx));
+                                        true
+                                    }
+                                })
+                                .scrollbars_on_hover(),
+                        )
+                        .children((!on_canvas).then(|| self.run_glyphs(cx)))
+                        .child(self.completion.clone())
+                        .child(self.hover.clone()),
+                    ),
             )
             .child(
                 div()

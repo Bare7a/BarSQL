@@ -449,3 +449,18 @@ fn a_click_selects_a_column_and_its_menu_inserts_the_name(cx: &mut TestAppContex
     cx.run_until_parked();
     assert_eq!(*inserted.borrow(), ["name"]);
 }
+
+// A press that slips a few pixels starts a drag, and letting go on the row still opens it.
+#[gpui_kit::test]
+fn a_click_that_slips_a_little_still_opens_the_table(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (tree, cx) = open(&env, cx);
+    connect(&tree, cx);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let row = cx.debug_bounds("tree:t:main.things").expect("the table's row is drawn").center();
+    let slipped = row + gpui_kit::point(gpui_kit::px(3.), gpui_kit::px(1.));
+    cx.simulate_mouse_down(row, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(slipped, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(slipped, MouseButton::Left, Modifiers::default());
+    settle(cx, has(&tree, "c:main.things.name"));
+}

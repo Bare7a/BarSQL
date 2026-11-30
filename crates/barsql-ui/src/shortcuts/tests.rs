@@ -6,7 +6,7 @@ use super::{
     Binding, SHORTCUTS, binding_from_keystroke, binding_key, effective, find, find_conflict, format_binding,
     keystrokes, reset_all, reset_binding, set_binding,
 };
-use crate::actions::{QuickSearch, ZoomIn};
+use crate::actions::{OpenQueryBuilder, QuickSearch, ZoomIn};
 use crate::test_support::Env;
 
 fn binding(key: &str, ctrl: bool, shift: bool, alt: bool) -> Binding {
@@ -26,7 +26,7 @@ fn default_bindings_are_distinct_and_never_ctrl_alt() {
         let default = def.default_binding();
         assert!(!(default.ctrl && default.alt), "{} defaults to a Ctrl+Alt chord (AltGr on Windows)", def.id);
     }
-    assert_eq!(SHORTCUTS.len(), 23);
+    assert_eq!(SHORTCUTS.len(), 24);
 }
 
 #[test]
@@ -110,4 +110,24 @@ fn overrides_rebuild_the_keymap_and_resets_restore_the_defaults(cx: &mut TestApp
     assert_eq!(env.bar.settings().get(super::OVERRIDES_KEY).map(String::as_str), Some("{}"));
     let zoom = cx.update(|cx| cx.key_bindings().borrow().bindings_for_action(&ZoomIn).count());
     assert!(zoom >= 2, "= and its + alias");
+}
+
+#[gpui_kit::test]
+fn a_default_another_shortcut_saved_stays_unset(cx: &mut TestAppContext) {
+    let _env = Env::new(cx);
+    let builder = find("openQueryBuilder").unwrap();
+    let bound = |cx: &mut TestAppContext| {
+        cx.update(|cx| cx.key_bindings().borrow().bindings_for_action(&OpenQueryBuilder).count())
+    };
+    assert!(bound(cx) > 0);
+
+    cx.update(|cx| set_binding("commandPalette", &binding("B", true, true, false), cx));
+    assert_eq!(cx.update(|cx| effective(builder, cx)), Binding::default());
+    assert_eq!(bound(cx), 0, "Ctrl+Shift+B stays the palette's");
+    let conflict = cx.update(|cx| find_conflict("quickSearch", &builder.default_binding(), cx).map(|d| d.id));
+    assert_eq!(conflict, Some("commandPalette"));
+
+    cx.update(|cx| reset_binding("commandPalette", cx));
+    assert_eq!(cx.update(|cx| effective(builder, cx)), binding("b", true, true, false));
+    assert!(bound(cx) > 0);
 }

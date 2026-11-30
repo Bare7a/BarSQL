@@ -23,9 +23,10 @@
 - **Another database for the tab** - on a connection with **Show all databases** on, the database button in the toolbar moves the tab to another of the server's databases, and suggestions follow it there. It waits while the tab has an open transaction or staged edits
 - **Query plan viewer** (`Ctrl/⌘+Shift+E`) - see below
 - **Relational algebra graph** (`Ctrl/⌘+Shift+R`) - see below
+- **Query builder tabs** (`Ctrl/⌘+Shift+B`) - see below
 - `UPDATE` / `DELETE` / `INSERT` with **`RETURNING`** flow back to the Results Grid
 - Gutter icons to run individual statements
-- Right-click menu with run, explain, **relational algebra**, go to definition, **change all occurrences**, toggle comment and **format SQL**
+- Right-click menu with run, explain, **relational algebra**, **open in builder**, go to definition, **change all occurrences**, toggle comment and **format SQL**
 - **Remappable keyboard shortcuts**
 
 ## 🧭 Query Plan Viewer
@@ -47,7 +48,7 @@ Plans are outputs like any other, so a script can mix them freely - `SELECT …;
 
 ## 🧮 Relational Algebra Graph
 
-**Relational algebra** (`Ctrl/⌘+Shift+R`, or the menu on the toolbar's Explain button) draws the selected text, or the statement under the cursor, as a tree of relational algebra operators in the results, where a plan would show. Nothing runs - BarSQL reads the query itself, in your database's dialect, and the graph stays until the next run.
+**Relational algebra** (`Ctrl/⌘+Shift+R`, or the menu on the toolbar's Explain button) draws the selected text, or the statement under the cursor, as a tree of relational algebra operators in the results, where a plan would show. On a builder tab's canvas it draws the whole query. Nothing runs - BarSQL reads the query itself, in your database's dialect, and the graph stays until the next run.
 
 Tables sit along the bottom, and each operator above what it reads: ⋈ joins, × products, σ selections, γ groupings, π projections, δ distinct, τ sorts, `limit`, ρ renames for subqueries and CTEs, and ∪ ∩ − for set operations. A CTE is drawn where it's used.
 
@@ -57,6 +58,21 @@ Tables sit along the bottom, and each operator above what it reads: ⋈ joins, �
 - **Get around** as in the ER diagram - drag to pan, zoom with the buttons, `⌘/Ctrl`+scroll or a pinch, and the fit button to see it all. Search finds operators and tables by name or by any text in their boxes, and Enter or Shift+Enter steps through the hits
 - **Save as SVG** writes the graph as drawn
 - Only a single query can be drawn - a `SELECT` with its `WITH` and set operations, or a `VALUES` list. Anything else, or text it can't read, says why
+
+## 🧱 Query Builder
+
+**Builder** on the toolbar (`Ctrl/⌘+Shift+B`, also in the right-click menu) opens the selection, or the statement under the cursor, in a **builder tab** of its own: its tables as cards, its joins as lines between their columns, and what it picks, filters, groups and sorts in a panel beside them. It's a copy - the query tab keeps its SQL, and neither changes the other after. With nothing there, or from another kind of tab, it opens an empty builder, and **Open in builder** in a table's right-click menu starts one with that table.
+
+**Builder | SQL** on a builder tab's toolbar (or `Ctrl/⌘+Shift+B` there) swaps the canvas for the query's SQL, to read or edit, with **Copy** and **Open in editor**, which puts it in a new query tab to save. Edits redraw the canvas when you switch back; SQL it can't show greys it out and says why, with **Edit SQL** to fix it. On the canvas, **Run**, **Explain** and **Relational algebra** take the whole query, with the results below as in a query tab, and Undo (`Ctrl/⌘+Z`) steps back through your changes, edits to the SQL included.
+
+- **Add tables** by dragging them from the schema tree onto the canvas, or from **Add table**. A table with a foreign key to one already there joins it on that key
+- **Pick columns** by clicking them; with none picked it's `*`. Drag a column onto another table's column to join on them, and click a join's label to make it `LEFT`, `RIGHT` or `FULL`, or to remove it
+- **Compact cards** - a table read from the SQL lists its keys and the columns the query uses; the row under them lists the rest, or fewer again. One you add lists every column
+- **Right-click a column** to aggregate it (`COUNT`, `COUNT DISTINCT`, `SUM`, `AVG`, `MIN`, `MAX`), sort by it or filter on it. An aggregate groups by the other picked columns
+- **The panel** lists the picked columns in order (drag to reorder) with their aggregates and names, then `DISTINCT`, the filters (a column, an operator and a value, or any SQL condition), the grouping and its group filters, the sort, and how many rows to return and skip. Values are SQL, so text goes in quotes
+- **Each engine's own SQL** - names are quoted only where they need it, and the rows to return become `LIMIT` and `OFFSET`, or `TOP` and `OFFSET … FETCH` on SQL Server
+- **Reads what you write** - a `SELECT` with its joins, `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` and limit comes apart onto the canvas, and expressions it doesn't take apart keep their SQL. A statement it can't show, like a `UNION`, a `WITH` or a subquery in `FROM`, says why and opens no tab. Comments inside the statement are dropped once the builder rewrites it
+- Drag a card by its header to move it, or let **Arrange** lay them out; zoom and pan as in the ER diagram. Drag the panel's edge to widen it (a double-click puts it back), or hide it to give the canvas its room. A builder tab comes back with its cards where you left them, on the view it showed
 
 ## 📚 Query Library & History
 

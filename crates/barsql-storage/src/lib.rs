@@ -14,7 +14,9 @@ pub use history::{HISTORY_LIMIT, HistoryStore};
 pub(crate) use json_file::update;
 pub use json_file::{load_json_file, save_json_file, write_file_atomic};
 pub use saved_queries::SavedQueriesStore;
-pub use session::{DiagramRef, EditorSession, EditorTab, SessionStore, StructureRef, TableViewRef};
+pub use session::{
+    BuilderRef, DiagramRef, EditorSession, EditorTab, SessionStore, StructureRef, TablePlace, TableViewRef,
+};
 pub use settings::SettingsStore;
 pub use shared_folders::{MAX_FILE_BYTES, SharedFolderStore};
 

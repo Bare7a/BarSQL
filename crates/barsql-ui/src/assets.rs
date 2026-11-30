@@ -16,6 +16,7 @@ icon_assets!(
         Activity,
         ArrowDownAZ,
         Binary,
+        Blocks,
         Bookmark,
         BookmarkPlus,
         Box,

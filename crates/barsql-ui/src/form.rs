@@ -37,6 +37,11 @@ pub fn filter_input(state: &Entity<InputState>, window: &Window, cx: &App) -> In
     field(state, rems(0.923), rems(0.615), window, cx)
 }
 
+// As tall as a tool button or select_small. Input's own `h` sizes only multi-line editors.
+pub fn tool_input(state: &Entity<InputState>, window: &Window, cx: &App) -> Input {
+    Styled::h(field(state, TEXT_XS, rems(0.615), window, cx), rems(TOOL_REM))
+}
+
 // Focus thickens the border to 2px, so the padding drops 1px to keep the text still.
 fn field(state: &Entity<InputState>, text: Rems, padding: Rems, window: &Window, cx: &App) -> Input {
     let theme = cx.theme();
@@ -390,6 +395,36 @@ pub fn checkbox(
         .child(div().flex_1().min_w_0().text_size(TEXT_BASE).font_medium().child(label.into()))
 }
 
+// A check box: filled with the colour and ticked when on.
+pub fn check_mark(on: Option<Hsla>, cx: &App) -> Div {
+    let theme = cx.theme();
+    div().flex_none().size(rems(1.077)).flex().items_center().justify_center().rounded(RADIUS_SM).border_1().map(|el| {
+        match on {
+            Some(color) => el
+                .bg(color)
+                .border_color(color)
+                .child(Icon::new(IconName::Check).size(ICON_2XS).text_color(theme.primary_foreground)),
+            None => el.border_color(theme.muted_foreground.opacity(TINT_BORDER)),
+        }
+    })
+}
+
+// A warning strip across a view, its buttons after the message.
+pub fn warning_bar(message: impl Into<SharedString>, cx: &App) -> Div {
+    let theme = cx.theme();
+    h_flex()
+        .flex_none()
+        .gap(rems(0.462))
+        .px(rems(0.769))
+        .py(rems(0.308))
+        .bg(theme.warning.opacity(TINT))
+        .border_b_1()
+        .border_color(theme.warning.opacity(TINT_BORDER))
+        .text_size(TEXT_SM)
+        .child(Icon::new(IconName::TriangleAlert).size(ICON_XS).text_color(theme.warning))
+        .child(div().flex_1().min_w_0().truncate().child(message.into()))
+}
+
 // A 24px row of a column list, which toggles as a whole: a check box filled with the colour when on, the name, and
 // the type faintly after it. The name takes the row's text colour. A row that isn't `enabled` dims.
 pub fn pick_row(
@@ -401,20 +436,11 @@ pub fn pick_row(
     cx: &App,
 ) -> Stateful<Div> {
     let theme = cx.theme();
-    let (hover, check, muted) = (theme.accent, theme.primary_foreground, theme.muted_foreground);
+    let (hover, muted) = (theme.accent, theme.muted_foreground);
     let group = SharedString::from(format!("{id}-row"));
     let type_name: SharedString = type_name.into();
-    let mark =
-        div().flex_none().size(rems(1.077)).flex().items_center().justify_center().rounded(RADIUS_SM).border_1().map(
-            |el| match on {
-                Some(color) => {
-                    el.bg(color).border_color(color).child(Icon::new(IconName::Check).size(ICON_2XS).text_color(check))
-                }
-                None => el
-                    .border_color(muted.opacity(TINT_BORDER))
-                    .when(enabled, |el| el.group_hover(group.clone(), |style| style.border_color(muted))),
-            },
-        );
+    let mark = check_mark(on, cx)
+        .when(on.is_none() && enabled, |el| el.group_hover(group.clone(), |style| style.border_color(muted)));
     h_flex()
         .id(ElementId::Name(id))
         .group(group)

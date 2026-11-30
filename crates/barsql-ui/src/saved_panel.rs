@@ -52,7 +52,7 @@ struct SavedDrag(SavedQuery);
 
 impl Render for SavedDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        list_nav::drag_chip(self.0.name.clone().into(), cx)
+        list_nav::drag_chip(SharedString::from(self.0.name.clone()), cx)
     }
 }
 

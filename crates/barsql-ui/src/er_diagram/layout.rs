@@ -9,8 +9,8 @@ pub const BOX_W: f32 = 16.923;
 pub const HEADER_H: f32 = 2.154;
 pub const ROW_H: f32 = 1.692;
 const GAP_X: f32 = 6.154;
-const GAP_Y: f32 = 1.846;
-const MARGIN: f32 = 1.538;
+pub const GAP_Y: f32 = 1.846;
+pub const MARGIN: f32 = 1.538;
 // The layout aims for a diagram this much wider than tall, like the dialog it opens in.
 const ASPECT: f32 = 1.6;
 // Rounds of reordering, each one across the columns and back.
@@ -92,35 +92,43 @@ pub struct EdgePath {
     pub head: [Spot; 3],
 }
 
+// A line between rows of two boxes at the given corners: its ends, its controls, and its bend, 1 rightwards, -1
+// leftwards or 0 looping out on the right from boxes in one column. It leaves the facing sides, level at both ends.
+pub fn route(from: (Spot, Option<usize>), to: (Spot, Option<usize>)) -> (Spot, Spot, (Spot, Spot), f32) {
+    let row_y = |(_, y): Spot, row: Option<usize>| match row {
+        Some(row) => y + HEADER_H + ROW_H * (row as f32 + 0.5),
+        None => y + HEADER_H / 2.,
+    };
+    let ((a, a_row), (b, b_row)) = (from, to);
+    let (y1, y2) = (row_y(a, a_row), row_y(b, b_row));
+    let (x1, x2, bend) = if b.0 + BOX_W <= a.0 {
+        (a.0, b.0 + BOX_W, -1.)
+    } else if b.0 >= a.0 + BOX_W {
+        (a.0 + BOX_W, b.0, 1.)
+    } else {
+        (a.0 + BOX_W, b.0 + BOX_W, 0.)
+    };
+    let reach = ((x2 - x1).abs() / 2.).max(2.308);
+    let controls = match bend {
+        0. => ((x1 + reach, y1), (x2 + reach, y2)),
+        _ => ((x1 + reach * bend, y1), (x2 - reach * bend, y2)),
+    };
+    ((x1, y1), (x2, y2), controls, bend)
+}
+
 impl Layout {
-    // From the side facing the other box, with horizontal tangents. Both ends in the same column loop out on the right.
     pub fn path(&self, edge: &Edge) -> EdgePath {
-        let row_y = |placed: Placed, row: Option<usize>| match row {
-            Some(row) => placed.y + HEADER_H + ROW_H * (row as f32 + 0.5),
-            None => placed.y + HEADER_H / 2.,
-        };
         let (from, to) = (self.boxes[edge.from.0], self.boxes[edge.to.0]);
-        let (y1, y2) = (row_y(from, edge.from.1), row_y(to, edge.to.1));
+        let ((x1, y1), (x2, y2), controls, bend) = route(((from.x, from.y), edge.from.1), ((to.x, to.y), edge.to.1));
         // `inward` is the way the line arrives: +1 into a box's left side, -1 into its right.
-        let (x1, x2, bend, inward) = if to.x + BOX_W <= from.x {
-            (from.x, to.x + BOX_W, -1., -1.)
-        } else if to.x >= from.x + BOX_W {
-            (from.x + BOX_W, to.x, 1., 1.)
-        } else {
-            (from.x + BOX_W, to.x + BOX_W, 0., -1.)
-        };
-        let reach = ((x2 - x1).abs() / 2.).max(2.308);
-        let (c1, c2) = match bend {
-            0. => (x1 + reach, x2 + reach),
-            _ => (x1 + reach * bend, x2 - reach * bend),
-        };
+        let inward = if bend > 0. { 1. } else { -1. };
         // The prongs meet outside the box and spread to its side. A loop leaves to the right.
         let (out, foot, half) = (if bend == 0. { 1. } else { bend }, 0.692, 0.346);
         let (bar, back) = (x2 - inward * 0.462, x2 - inward * foot);
         EdgePath {
             from: (x1, y1),
             to: (x2, y2),
-            controls: ((c1, y1), (c2, y2)),
+            controls,
             prongs: [-half, 0., half].map(|dy| ((x1 + out * foot, y1), (x1, y1 + dy))),
             bar: ((bar, y2 - half), (bar, y2 + half)),
             head: [(x2, y2), (back, y2 - half), (back, y2 + half)],
