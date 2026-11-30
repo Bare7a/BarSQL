@@ -30,7 +30,8 @@ pub use backup::{BackupOutcome, BackupRequest};
 pub use barsql_db::tls::install_default_provider;
 pub use barsql_io::{CsvOptions, ImportPreview};
 pub use barsql_storage::{
-    ConnectionFolder, DiagramRef, EditorSession, EditorTab, HISTORY_LIMIT, StructureRef, TableViewRef,
+    BuilderRef, ConnectionFolder, DiagramRef, EditorSession, EditorTab, HISTORY_LIMIT, StructureRef, TablePlace,
+    TableViewRef,
 };
 pub use edits::{ApplyError, ResultEdits, ResultTable, traced_beside_run, traced_select};
 pub use events::{

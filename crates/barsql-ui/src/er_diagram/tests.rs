@@ -188,6 +188,32 @@ fn command_wheel_zooms_around_the_pointer_and_a_plain_wheel_scrolls(cx: &mut Tes
     assert!(offset(&view, cx).y < scrolled.y, "it scrolls");
 }
 
+// Zoomed in until it's taller than the view, it still scrolls up to its first tables.
+#[gpui_kit::test]
+fn a_zoomed_in_diagram_scrolls_up_to_its_top(cx: &mut TestAppContext) {
+    let (view, _, cx) = diagram(cx, small());
+    cx.simulate_resize(size(px(1200.), px(160.)));
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.viewport.zoom_to(zoom::MAX, None, window.rem_size());
+            view.viewport.scroll.set_offset(point(px(0.), px(0.)));
+            cx.notify();
+        })
+    });
+    let (area, rem) = (bounds(cx, "er-diagram"), cx.update(|window, _| window.rem_size()));
+    let content = view.read_with(cx, |view, _| view.viewport.content(rem, view.viewport.zoom));
+    assert!(content.height > area.size.height * 1.5, "{content:?} overflows {area:?}");
+    let tables = ["er-table-0", "er-table-1", "er-table-2", "er-table-3"].map(|table| bounds(cx, table));
+    let top = tables.iter().map(|table| table.top()).fold(area.bottom(), |a, b| a.min(b));
+    assert!(top >= area.top(), "the first tables start at {top:?}, above the view's top {:?}", area.top());
+    let expected = view.read_with(cx, |view, _| {
+        let at = view.layout.boxes[0];
+        view.viewport.in_window((at.x, at.y), rem)
+    });
+    let drawn = tables[0].origin;
+    assert!((drawn - expected).x.abs() < px(1.) && (drawn - expected).y.abs() < px(1.), "{drawn:?}, not {expected:?}");
+}
+
 #[gpui_kit::test]
 fn a_pinch_zooms(cx: &mut TestAppContext) {
     let (view, _, cx) = diagram(cx, small());

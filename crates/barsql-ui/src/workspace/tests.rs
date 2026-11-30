@@ -11,12 +11,13 @@ use gpui_kit::{
 
 use super::Workspace;
 use crate::actions::{ToggleEnterAcceptsSuggestions, ToggleJsonPanel, ToggleSidebar};
-use crate::query_tab::{QueryTab, TxnState};
+use crate::query_tab::{QueryTab, QueryTabEvent, TxnState};
 use crate::saved_queries;
 use crate::schema_actions::{Applied, Change, Options};
 use crate::schema_tree::TableChange;
+use crate::sidebar::SidebarEvent;
 use crate::test_support::{Env, settle};
-use crate::window_state;
+use crate::{toast, window_state};
 
 fn tab(id: &str, connection_id: &str, sql: &str) -> EditorTab {
     EditorTab {
@@ -480,6 +481,67 @@ fn history_sql_lands_in_the_plain_query_tab(cx: &mut TestAppContext) {
     workspace.update_in(cx, |ws, window, cx| ws.open_sql(connection.clone(), "SELECT 3".into(), window, cx));
     let (count, kept) = cx.update(|_, cx| (workspace.read(cx).tabs.len(), tab.read(cx).sql(cx).to_string()));
     assert_eq!((count, kept.as_str()), (2, "SELECT 2 -- mine"));
+}
+
+fn shown(tab: &Entity<QueryTab>, cx: &mut VisualTestContext) -> (String, String, bool) {
+    cx.update(|_, cx| {
+        let tab = tab.read(cx);
+        (tab.title.to_string(), tab.sql(cx).to_string(), tab.is_builder())
+    })
+}
+
+// Mod+Shift+B copies a SQL tab's statement into a builder tab; Insert and Open in editor go to SQL tabs.
+#[gpui_kit::test]
+fn the_builder_opens_in_a_tab_of_its_own(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let id = env.connection.id.clone();
+    let session = EditorSession { tabs: vec![tab("a", &id, "SELECT name FROM things")], active_tab: "a".into() };
+    env.bar.save_editor_session(session).unwrap();
+    let (workspace, cx) = open(cx);
+    cx.run_until_parked();
+    let sql_tab = active(&workspace, cx);
+    let shortcut = format!("{}-shift-b", modifier());
+    cx.update(|window, cx| sql_tab.update(cx, |tab, cx| tab.focus_editor(window, cx)));
+    cx.simulate_keystrokes(&shortcut);
+    cx.run_until_parked();
+    let builder = active(&workspace, cx);
+    assert_eq!(shown(&builder, cx), ("Builder 1 · Local".into(), "SELECT name FROM things".into(), true));
+    assert_eq!(shown(&sql_tab, cx).1, "SELECT name FROM things", "the SQL tab keeps its statement");
+    cx.simulate_keystrokes(&shortcut);
+    cx.run_until_parked();
+    let sql = cx.update(|_, cx| builder.read(cx).shows_sql());
+    assert!(sql && active(&workspace, cx) == builder, "in a builder tab it shows the SQL");
+    cx.simulate_keystrokes(&shortcut);
+    cx.run_until_parked();
+    assert!(!cx.update(|_, cx| builder.read(cx).shows_sql()), "and the canvas again");
+    workspace.update_in(cx, |ws, window, cx| ws.insert_into_editor("things", window, cx));
+    assert_eq!(active(&workspace, cx), sql_tab, "Insert goes to a SQL tab");
+    builder.update(cx, |_, cx| cx.emit(QueryTabEvent::OpenSql("SELECT 2".into())));
+    cx.run_until_parked();
+    let opened = active(&workspace, cx);
+    assert_eq!(shown(&opened, cx), ("Query 2 · Local".into(), "SELECT 2".into(), false), "numbered among SQL tabs");
+    opened.update_in(cx, |tab, window, cx| tab.set_sql("SELECT 1 UNION SELECT 2".into(), window, cx));
+    cx.update(|window, cx| opened.update(cx, |tab, cx| tab.focus_editor(window, cx)));
+    let before = cx.update(|_, cx| workspace.read(cx).tabs.len());
+    cx.simulate_keystrokes(&shortcut);
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| workspace.read(cx).tabs.len()), before, "a UNION opens nothing");
+    let toasts = cx.update(|_, cx| toast::messages(cx));
+    assert!(toasts.iter().any(|(_, message)| message.contains("UNION")), "{toasts:?}");
+}
+
+#[gpui_kit::test]
+fn a_table_from_the_tree_opens_a_builder_tab_on_it(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (workspace, cx) = open(cx);
+    cx.run_until_parked();
+    let sidebar = cx.update(|_, cx| workspace.read(cx).sidebar.clone());
+    let event =
+        SidebarEvent::OpenBuilder { connection: env.connection.clone(), schema: "main".into(), table: "things".into() };
+    sidebar.update(cx, |_, cx| cx.emit(event));
+    cx.run_until_parked();
+    let builder = active(&workspace, cx);
+    assert_eq!(shown(&builder, cx), ("Builder 1 · Local".into(), "SELECT *\nFROM things".into(), true));
 }
 
 #[gpui_kit::test]

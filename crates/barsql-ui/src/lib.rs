@@ -33,6 +33,7 @@ mod occurrences;
 mod params_dialog;
 mod plan_tree;
 mod plan_view;
+mod query_builder;
 mod query_tab;
 mod quick_search;
 mod relative_time;
@@ -147,6 +148,7 @@ pub fn run(bar: BarApp, options: LaunchOptions) {
         schema_tree::init(cx);
         list_nav::init(cx);
         editor_commands::init(cx);
+        query_builder::init(cx);
         completion::init(cx);
         shortcuts::init(cx);
         cx.on_app_quit(move |_| {

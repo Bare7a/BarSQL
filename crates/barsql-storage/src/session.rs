@@ -31,6 +31,23 @@ pub struct DiagramRef {
     pub schema: String,
 }
 
+// A builder tab, with where its tables sit, in tenths of a rem, and whether it shows its SQL.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuilderRef {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<TablePlace>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sql_view: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TablePlace {
+    pub table: String,
+    pub x: i32,
+    pub y: i32,
+}
+
 // A Structure tab, by the table it shows. A new table's tab has none, so it isn't restored.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,6 +81,9 @@ pub struct EditorTab {
     pub diagram: Option<DiagramRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structure: Option<StructureRef>,
+    // Not `builder`, so tabs saved with the earlier in-tab builder open as SQL tabs.
+    #[serde(default, rename = "builderTab", skip_serializing_if = "Option::is_none")]
+    pub builder: Option<BuilderRef>,
     // Pinned tabs sit first and stay open through Close Others, To the Right and All.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
@@ -176,6 +196,24 @@ mod tests {
         assert_eq!(body.matches("\"diagram\"").count(), 1, "{body}");
         assert!(body.contains("\"schema\": \"public\""), "{body}");
         assert_eq!(SessionStore::open(tmp.path()).unwrap().get(), session);
+    }
+
+    // A builder tab keeps its tables' places; an in-tab builder's entry is ignored.
+    #[test]
+    fn a_builder_tab_persists_its_tables() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(tmp.path()).unwrap();
+        let builder = BuilderRef { tables: vec![TablePlace { table: "users".into(), x: 15, y: -2 }], sql_view: true };
+        let open = EditorTab { id: "q1".into(), sql: "SELECT 1".into(), builder: Some(builder), ..Default::default() };
+        let plain = EditorTab { id: "q2".into(), ..Default::default() };
+        let session = EditorSession { tabs: vec![open, plain], active_tab: "q1".into() };
+        store.save(session.clone()).unwrap();
+        let body = fs::read_to_string(tmp.path().join("editor_session.json")).unwrap();
+        assert_eq!(body.matches("\"builderTab\"").count(), 1, "{body}");
+        assert_eq!(SessionStore::open(tmp.path()).unwrap().get(), session);
+        let old = r#"{"tabs":[{"id":"q3","sql":"SELECT 1","builder":{"hidden":true}}],"activeTab":"q3"}"#;
+        fs::write(tmp.path().join("editor_session.json"), old).unwrap();
+        assert_eq!(SessionStore::open(tmp.path()).unwrap().get().tabs[0].builder, None);
     }
 
     #[test]

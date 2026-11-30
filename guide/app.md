@@ -29,6 +29,7 @@ The in-app shortcuts editor remaps all of these except the editor's own keys: go
 | Explain query plan           | `Ctrl/⌘ + Shift + E`                        |
 | Explain query plan (analyze) | `Ctrl/⌘ + Shift + A`                        |
 | Relational algebra graph     | `Ctrl/⌘ + Shift + R`                        |
+| Query builder (or its SQL)   | `Ctrl/⌘ + Shift + B`                        |
 | Save query                   | `Ctrl/⌘ + S`                                |
 | Save query as                | `Ctrl/⌘ + Shift + S`                        |
 | Rename saved query           | `F2`                                        |

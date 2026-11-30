@@ -23,6 +23,7 @@ use gpui_kit::*;
 use crate::form::{LargeButton as _, ToolButton as _};
 use crate::i18n::{I18n, bytes, count, t, t_count, t_with};
 use crate::list_nav::{self, BarClearance, LIST_INSET};
+use crate::query_builder::TableDrag;
 use crate::schema::{self, Schemas};
 use crate::schema_actions::{self, Applied, Change};
 use crate::schema_objects::{
@@ -74,6 +75,8 @@ pub enum SchemaTreeEvent {
     Browse { schema: String, table: String },
     // The ER diagram of a schema, in its own tab.
     OpenDiagram { schema: String },
+    // A builder tab with the table on its canvas.
+    OpenBuilder { schema: String, table: String },
     // A table's Structure tab, or a new table's without `table`.
     OpenStructure { schema: String, table: Option<String> },
     // SQL for another connection, like a schema comparison's sync script. Opens without running.
@@ -158,6 +161,8 @@ pub struct SchemaTree {
     cursor: Option<SharedString>,
     keyed: bool,
     active_table: Option<ActiveTable>,
+    // Where a press on a table row began.
+    press: Option<Point<Pixels>>,
     search_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -204,6 +209,7 @@ impl SchemaTree {
             cursor: None,
             keyed: false,
             active_table: None,
+            press: None,
             search_task: Task::ready(()),
             _subscriptions: subscriptions,
         }
@@ -1006,6 +1012,7 @@ impl SchemaTree {
                 run: false,
             };
             let browse = SchemaTreeEvent::Browse { schema: schema_name.clone(), table: table.name.clone() };
+            let build = SchemaTreeEvent::OpenBuilder { schema: schema_name.clone(), table: table.name.clone() };
             let (schema, name) = (schema_name.clone(), table.name.clone());
             let rename = Change::RenameTable { schema: schema.clone(), table: name.clone(), kind: kind.clone() };
             let truncate = Change::Truncate { schema: schema.clone(), table: name.clone() };
@@ -1023,6 +1030,7 @@ impl SchemaTree {
             menu.item(PopupMenuItem::new(t(cx, "sidebar.browseData")).on_click(emit(browse)))
                 .when(is_table, |menu| menu.item(PopupMenuItem::new(t(cx, structure_label)).on_click(emit(structure))))
                 .item(PopupMenuItem::new(t(cx, "sidebar.selectInNewTab")).on_click(emit(select)))
+                .item(PopupMenuItem::new(t(cx, "queryBuilder.openInBuilder")).on_click(emit(build)))
                 .item(PopupMenuItem::new(t(cx, "sidebar.countRows")).on_click(count))
                 .when(table_views, |menu| menu.submenu(t(cx, "sidebar.systemViews"), window, cx, system_views))
                 .when(is_table, |menu| {
@@ -1387,10 +1395,17 @@ impl SchemaTree {
                     });
                     let menu = self.table_menu(schema.clone(), table.clone(), cx);
                     let name = table.name.clone();
+                    let (jitter_schema, jitter_name) = (schema.clone(), name.clone());
                     let group = SharedString::from(format!("schema-table-{}-{}", schema, table.name));
                     let browse = self.browse_action(&schema, &table.name, group.clone(), ring, clearance, cx);
+                    let drag = self.connection.as_ref().map(|c| TableDrag {
+                        connection_id: c.id.clone(),
+                        schema: schema.clone(),
+                        table: table.name.clone(),
+                    });
                     clickable(base)
                         .group(group)
+                        .when_some(drag, |el, drag| el.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone())))
                         .child(chevron(expanded, ICON_SM))
                         .child(Icon::new(relation_icon).size(ICON_SM).text_color(if relation_badge.is_some() {
                             theme.primary
@@ -1414,6 +1429,20 @@ impl SchemaTree {
                         })
                         .child(browse)
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_table(&schema, &name, cx)))
+                        // A press that slipped into a drag is still a click.
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, _, _| this.press = Some(event.position)),
+                        )
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |this, event: &MouseUpEvent, _, cx| {
+                                let near = this.press.take().is_some_and(|at| (event.position - at).magnitude() < 6.);
+                                if near && cx.has_active_drag() {
+                                    this.toggle_table(&jitter_schema, &jitter_name, cx);
+                                }
+                            }),
+                        )
                         .context_menu(menu)
                         .into_any_element()
                 }

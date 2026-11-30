@@ -76,6 +76,7 @@ impl Env {
             schema_tree::init(cx);
             list_nav::init(cx);
             crate::editor_commands::init(cx);
+            crate::query_builder::init(cx);
             crate::completion::init(cx);
             shortcuts::init(cx);
         });

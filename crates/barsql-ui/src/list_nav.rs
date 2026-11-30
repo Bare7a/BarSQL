@@ -34,7 +34,7 @@ pub fn group_header(
         .child(div().flex_none().child(count.to_string()))
 }
 
-pub fn drag_chip(label: SharedString, cx: &App) -> Div {
+pub fn drag_chip(content: impl IntoElement, cx: &App) -> Div {
     let theme = cx.theme();
     div()
         .px(rems(0.462))
@@ -45,7 +45,7 @@ pub fn drag_chip(label: SharedString, cx: &App) -> Div {
         .bg(theme.popover)
         .text_size(TEXT_SM)
         .opacity(0.9)
-        .child(label)
+        .child(content)
 }
 
 pub fn drop_ring(style: StyleRefinement, cx: &App) -> StyleRefinement {

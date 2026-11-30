@@ -53,6 +53,7 @@ pub enum SidebarEvent {
     OpenQuery { connection: ConnectionConfig, sql: String, title: String, run: bool },
     Browse { connection: ConnectionConfig, schema: String, table: String },
     OpenDiagram { connection: ConnectionConfig, schema: String },
+    OpenBuilder { connection: ConnectionConfig, schema: String, table: String },
     // No `table` for a new one.
     OpenStructure { connection: ConnectionConfig, schema: String, table: Option<String> },
     // SQL from history. Goes into the connection's plain query tab.
@@ -115,6 +116,10 @@ impl Sidebar {
                     SchemaTreeEvent::OpenDiagram { schema } => {
                         let Some(connection) = this.selected() else { return };
                         SidebarEvent::OpenDiagram { connection, schema: schema.clone() }
+                    }
+                    SchemaTreeEvent::OpenBuilder { schema, table } => {
+                        let Some(connection) = this.selected() else { return };
+                        SidebarEvent::OpenBuilder { connection, schema: schema.clone(), table: table.clone() }
                     }
                     SchemaTreeEvent::OpenStructure { schema, table } => {
                         let Some(connection) = this.selected() else { return };

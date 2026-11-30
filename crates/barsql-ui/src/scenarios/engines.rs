@@ -23,9 +23,9 @@ use crate::schema_actions::Change;
 use crate::status_bar::server::Detail;
 use crate::table_tab::TableTab;
 
-// In a table's menu, after Browse data, Edit structure, SELECT in new tab and Count rows.
+// In a table's menu, after Browse data, Edit structure, SELECT in new tab, Open in builder and Count rows.
 const SELECT_IN_NEW_TAB: usize = 2;
-const SYSTEM_VIEWS: usize = 4;
+const SYSTEM_VIEWS: usize = 5;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Engine {
@@ -201,7 +201,7 @@ fn browse(app: &mut Driver, name: &str) {
 
 // Drop is a table menu's last item, one further down where the System views submenu comes first.
 fn drop_item(engine: Engine) -> usize {
-    13 + usize::from(views(&engine.driver(), ViewScope::Table).next().is_some())
+    14 + usize::from(views(&engine.driver(), ViewScope::Table).next().is_some())
 }
 
 fn label(app: &mut Driver, view: &SystemView) -> String {

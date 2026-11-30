@@ -24,6 +24,8 @@ pub const RADIUS_LG: Rems = rems(0.615);
 // under them is a STRIP.
 pub const TOP_BAR: Rems = rems(2.769);
 pub const STRIP: Rems = rems(3.077);
+// A strip's padding at either end.
+pub const STRIP_PAD: Rems = rems(0.769);
 
 // A connection's state beside its name, and smaller marks like an unsaved tab's.
 pub const DOT: Rems = rems(0.538);

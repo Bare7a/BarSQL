@@ -62,3 +62,18 @@ fn a_taken_combination_is_refused_and_escape_cancels(cx: &mut TestAppContext) {
     assert!(cx.update(gpui_kit::component::WindowExt::has_active_dialog), "Esc cancelled only the recording");
     assert_eq!(quick_search(cx), Binding { key: "p".into(), ctrl: true, ..Default::default() });
 }
+
+#[gpui_kit::test]
+fn resetting_a_default_another_shortcut_holds_names_it(cx: &mut TestAppContext) {
+    let _env = Env::new(cx);
+    let (dialog, cx) = dialog(cx);
+    let palette = Binding { key: "b".into(), ctrl: true, shift: true, alt: false };
+    cx.update(|_, cx| shortcuts::set_binding("commandPalette", &palette, cx));
+    let builder = shortcuts::find("openQueryBuilder").unwrap();
+    dialog.update(cx, |dialog, cx| dialog.reset(builder, cx));
+    let error = cx.update(|_, cx| dialog.read(cx).error.clone());
+    assert_eq!(error.as_deref(), Some("Already used by “Command palette”. Choose a different combination."));
+
+    dialog.update(cx, |dialog, cx| dialog.reset(shortcuts::find("quickSearch").unwrap(), cx));
+    assert_eq!(cx.update(|_, cx| dialog.read(cx).error.clone()), None);
+}

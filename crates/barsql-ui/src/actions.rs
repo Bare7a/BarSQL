@@ -55,6 +55,7 @@ actions!(
         ExplainQuery,
         ExplainAnalyze,
         ShowAlgebra,
+        OpenQueryBuilder,
         NextTab,
         PrevTab,
         FormatQuery,

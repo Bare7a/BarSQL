@@ -178,7 +178,7 @@ fn edit(
 }
 
 // Unlike selecting the range and calling `replace`, this leaves the caret where it was for undo to put back.
-fn replace_range(
+pub(crate) fn replace_range(
     state: &mut EditorState,
     range: Range<usize>,
     new: String,
