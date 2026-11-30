@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use gpui_kit::base::input::{AddCursorAbove, AddCursorBelow};
+use gpui_kit::base::input::{AddCursorAbove, AddCursorBelow, SelectToEnd, SelectToStart};
 use gpui_kit::component::RopeExt as _;
 use gpui_kit::component::input::{
     Backspace, Copy, Cut, DeleteToNextWordEnd, DeleteToPreviousWordStart, EditorState, Escape, GoToDefinition, Paste,
@@ -70,6 +70,11 @@ pub fn init(cx: &mut App) {
             KeyBinding::new("ctrl-shift-down", AddCursorBelow, context),
         ]);
     }
+    // GPUI Kit leaves Shift+PageUp/PageDown unbound; they select to the top/bottom of the query.
+    cx.bind_keys([
+        KeyBinding::new("shift-pageup", SelectToStart, context),
+        KeyBinding::new("shift-pagedown", SelectToEnd, context),
+    ]);
 }
 
 // `comment` is the language's line comment prefix. None disables Toggle Comment.

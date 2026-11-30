@@ -7,6 +7,7 @@
 - **Function completion and hover** for every engine - each dialect's built-in functions (from about 150 on SQLite to over 400 on ClickHouse) plus the server's own (user functions, extensions, ClickHouse combinators like `sumIf`), each with its signatures, return type and a short description
 - Driver-correct identifier quoting (PostgreSQL, MySQL, SQLite, SQL Server `[brackets]`, ClickHouse)
 - **VS Code-style multiple cursors** - `Ctrl/⌘+D` adds a cursor at the next occurrence of the word or selection, `Ctrl/⌘+Shift+L` at every one, `Ctrl/⌘+K Ctrl/⌘+D` skips one and `Ctrl/⌘+U` takes the last back
+- **Select to the top or bottom** - `Shift+PageUp` / `Shift+PageDown` select from the caret to the start or end of the query, as `Shift+Home` / `Shift+End` do for the line
 - **Occurrence highlighting** - the word at the caret, or the selected text, is marked wherever else it appears
 - **VS Code-style line commands** - copy, cut and paste whole lines, move and duplicate lines, toggle comments
 - **Run selection** (`Ctrl/⌘+Enter`) - with nothing selected it runs the statement under the caret, briefly highlighting it / **run all** (`Ctrl/⌘+Shift+Enter`) / **stop** long-running queries
