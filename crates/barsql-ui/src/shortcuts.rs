@@ -69,6 +69,7 @@ impl ShortcutDef {
             "runAll" => Box::new(RunAll),
             "explainQuery" => Box::new(ExplainQuery),
             "explainAnalyze" => Box::new(ExplainAnalyze),
+            "showAlgebra" => Box::new(ShowAlgebra),
             "saveQuery" => Box::new(SaveQuery),
             "saveQueryAs" => Box::new(SaveQueryAs),
             "renameSavedQuery" => Box::new(RenameSavedQuery),
@@ -113,7 +114,7 @@ const VIEW: Category = Category::View;
 const GLOBAL: Scope = Scope::Global;
 const EDITOR: Scope = Scope::Editor;
 
-pub const SHORTCUTS: [ShortcutDef; 22] = [
+pub const SHORTCUTS: [ShortcutDef; 23] = [
     def("quickSearch", TABS, GLOBAL, "p", CTRL),
     def("commandPalette", VIEW, GLOBAL, "p", CTRL_SHIFT),
     def("runSelection", QUERY, EDITOR, "Enter", CTRL),
@@ -121,6 +122,7 @@ pub const SHORTCUTS: [ShortcutDef; 22] = [
     def("explainQuery", QUERY, EDITOR, "e", CTRL_SHIFT),
     // Not Ctrl+Alt, since Windows reports AltGr as Ctrl+Alt and German AltGr+E types the euro sign.
     def("explainAnalyze", QUERY, EDITOR, "a", CTRL_SHIFT),
+    def("showAlgebra", QUERY, EDITOR, "r", CTRL_SHIFT),
     def("saveQuery", QUERY, EDITOR, "s", CTRL),
     def("saveQueryAs", QUERY, EDITOR, "s", CTRL_SHIFT),
     def("renameSavedQuery", QUERY, EDITOR, "F2", NONE),

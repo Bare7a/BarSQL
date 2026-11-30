@@ -316,6 +316,7 @@
   },
   "shortcuts": {
     "items": {
+      "showAlgebra": "Die Abfrage als relationale Algebra anzeigen",
       "runSelection": "Auswahl oder Anweisung ausführen",
       "commandPalette": "Befehlspalette",
       "saveQueryAs": "Abfrage speichern unter"
@@ -534,6 +535,36 @@
     "howAggregate": "Summe, Anzahl oder Durchschnitt: wie Zeilen mit derselben Beschriftung zusammengefasst werden.",
     "noRows": "Noch keine Zeilen für ein Diagramm.",
     "blank": "(leer)"
+  },
+  "algebra": {
+    "title": "Relationale Algebra",
+    "hint": "Ziehen zum Verschieben · {{modifier}}+Scrollen oder Zoomgeste zum Zoomen · Mit der Maus über einen Operator fahren, um seine Spalten zu sehen · Klicken, um ihn in der Abfrage zu finden",
+    "moreColumns": "+{{count}} weitere Spalte",
+    "moreColumns_other": "+{{count}} weitere Spalten",
+    "noColumns": "Die Spalten dieser Tabelle sind noch nicht geladen.",
+    "stale": "Die Abfrage hat sich seit dem Zeichnen dieses Graphen geändert. Zeichne ihn neu.",
+    "notQuery": "Nur ein einzelnes SELECT kann als relationale Algebra angezeigt werden.",
+    "syntax": "Die Abfrage ist bei „{{near}}“ nicht lesbar.",
+    "syntaxEnd": "Die Abfrage endet, bevor sie vollständig ist.",
+    "search": "Operator oder Tabelle suchen",
+    "noMatches": "Kein Operator und keine Tabelle passt",
+    "operators": "{{count}} Operator",
+    "operators_other": "{{count}} Operatoren",
+    "ops": {
+      "table": "Tabelle",
+      "select": "Selektion",
+      "project": "Projektion",
+      "join": "Verbund",
+      "cross": "Produkt",
+      "group": "Gruppierung",
+      "sort": "Sortierung",
+      "limit": "Limit",
+      "distinct": "Distinct",
+      "union": "Vereinigung",
+      "intersect": "Schnitt",
+      "except": "Differenz",
+      "rename": "Umbenennung"
+    }
   },
   "erDiagram": {
     "exportSvg": "Als SVG speichern",

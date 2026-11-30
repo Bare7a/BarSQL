@@ -338,6 +338,7 @@
   },
   "shortcuts": {
     "items": {
+      "showAlgebra": "Show the query as relational algebra",
       "runSelection": "Run selection or statement",
       "commandPalette": "Command palette",
       "saveQueryAs": "Save query as"
@@ -559,6 +560,36 @@
     "howAggregate": "Sum, Count or Average: how rows that share a label combine.",
     "noRows": "No rows to chart yet.",
     "blank": "(empty)"
+  },
+  "algebra": {
+    "title": "Relational algebra",
+    "hint": "Drag to pan · {{modifier}}+scroll or pinch to zoom · Hover an operator to see its columns · Click to find it in the query",
+    "moreColumns": "+{{count}} more column",
+    "moreColumns_other": "+{{count}} more columns",
+    "noColumns": "The columns of this table haven't loaded yet.",
+    "stale": "The query has changed since this graph was drawn. Draw it again.",
+    "notQuery": "Only a single SELECT can be shown as relational algebra.",
+    "syntax": "Couldn't read the query near \"{{near}}\".",
+    "syntaxEnd": "The query ends before it's complete.",
+    "search": "Find an operator or table",
+    "noMatches": "No operator or table matches",
+    "operators": "{{count}} operator",
+    "operators_other": "{{count}} operators",
+    "ops": {
+      "table": "Table",
+      "select": "Selection",
+      "project": "Projection",
+      "join": "Join",
+      "cross": "Product",
+      "group": "Grouping",
+      "sort": "Sort",
+      "limit": "Limit",
+      "distinct": "Distinct",
+      "union": "Union",
+      "intersect": "Intersection",
+      "except": "Difference",
+      "rename": "Rename"
+    }
   },
   "erDiagram": {
     "exportSvg": "Save as SVG",

@@ -91,11 +91,11 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
 }
 
 fn zoom_of(view: &Entity<ErDiagram>, cx: &mut VisualTestContext) -> f32 {
-    view.read_with(cx, |view, _| view.zoom)
+    view.read_with(cx, |view, _| view.viewport.zoom)
 }
 
 fn offset(view: &Entity<ErDiagram>, cx: &mut VisualTestContext) -> Point<Pixels> {
-    view.read_with(cx, |view, _| view.scroll.offset())
+    view.read_with(cx, |view, _| view.viewport.scroll.offset())
 }
 
 fn wheel(cx: &mut VisualTestContext, at: Point<Pixels>, dy: f32, modifiers: Modifiers) {
@@ -112,9 +112,10 @@ fn wheel(cx: &mut VisualTestContext, at: Point<Pixels>, dy: f32, modifiers: Modi
 fn under(view: &Entity<ErDiagram>, at: Point<Pixels>, cx: &mut VisualTestContext) -> Point<Pixels> {
     let rem = cx.update(|window, _| window.rem_size());
     view.read_with(cx, |view, _| {
-        let origin = view.scroll.bounds().origin + view.margin(rem, view.zoom) + view.scroll.offset();
+        let viewport = &view.viewport;
+        let origin = viewport.scroll.bounds().origin + viewport.margin(rem, viewport.zoom) + viewport.scroll.offset();
         let local = at - origin;
-        point(local.x / view.zoom, local.y / view.zoom)
+        point(local.x / viewport.zoom, local.y / viewport.zoom)
     })
 }
 
@@ -153,8 +154,9 @@ fn a_big_schema_opens_readable_and_fit_shows_it_all(cx: &mut TestAppContext) {
     assert_eq!(zoom_of(&view, cx), zoom::READABLE);
     click(cx, "er-fit");
     let rem = cx.update(|window, _| window.rem_size());
-    let (zoom, content, viewport) =
-        view.read_with(cx, |view, _| (view.zoom, view.content(rem, view.zoom), view.scroll.bounds().size));
+    let (zoom, content, viewport) = view.read_with(cx, |view, _| {
+        (view.viewport.zoom, view.viewport.content(rem, view.viewport.zoom), view.viewport.scroll.bounds().size)
+    });
     assert!(zoom < zoom::READABLE, "Fit goes further");
     assert!(content.width <= viewport.width + px(1.) && content.height <= viewport.height + px(1.));
 }
@@ -269,7 +271,7 @@ fn search_picks_the_best_match_and_enter_steps_through_the_rest(cx: &mut TestApp
     click(cx, "er-search");
     cx.simulate_input("t01");
     draw(cx);
-    let picked = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| (view.selected, view.matches.len()));
+    let picked = |cx: &mut VisualTestContext| view.read_with(cx, |view, _| (view.selected, view.search.matches.len()));
     assert_eq!(picked(cx), (Some(10), 10), "t010 to t019, by name");
     assert!(cx.debug_bounds("er-matches").is_some());
     cx.simulate_keystrokes("enter");

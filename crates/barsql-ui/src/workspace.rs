@@ -57,8 +57,9 @@ const SIDEBAR_OPEN_KEY: &str = "barsql-sidebar-open";
 const JSON_OPEN_KEY: &str = "barsql-json-open";
 const SIDEBAR_WIDTH_KEY: &str = "barsql-sidebar-w";
 const JSON_WIDTH_KEY: &str = "barsql-json-w";
-const SIDEBAR_WIDTHS: (f32, f32, f32) = (280., 200., 520.);
-const JSON_WIDTHS: (f32, f32, f32) = (320., 220., 640.);
+// Default and least widths; the most leaves the editor CENTER_MIN.
+const SIDEBAR_WIDTHS: (f32, f32) = (280., 200.);
+const JSON_WIDTHS: (f32, f32) = (320., 220.);
 // Below this the JSON viewer steps aside until the window widens again.
 const CENTER_MIN: f32 = 400.;
 const CLOSED_TABS_LIMIT: usize = 10;
@@ -269,6 +270,9 @@ pub struct Workspace {
     json_panel: Entity<JsonPanel>,
     json_open: bool,
     json_width: Pixels,
+    // The window width the panels last laid out at, and the side panels' widths then.
+    laid_out_at: Pixels,
+    drawn: (Pixels, Pixels),
     window_state: Option<WindowState>,
     window_save: Task<()>,
     focus: FocusHandle,
@@ -685,6 +689,8 @@ impl Workspace {
             json_panel,
             json_open: setting_bool(cx, JSON_OPEN_KEY, false),
             json_width: panel_width(cx, JSON_WIDTH_KEY, JSON_WIDTHS),
+            laid_out_at: px(0.),
+            drawn: (px(0.), px(0.)),
             window_state: None,
             window_save: Task::ready(()),
             focus,
@@ -790,8 +796,11 @@ impl Workspace {
 
     fn panels_resized(&mut self, sizes: &[Pixels], cx: &mut Context<Self>) {
         let store = |key: &str, width: Pixels| set_setting(cx, key, &(width.as_f32().round() as i64).to_string());
+        // Only the panel the drag moved, so the other keeps a width the window cut short.
+        let moved = |width: Pixels, drawn: Pixels| (width - drawn).abs() > px(0.5);
         if self.sidebar_open
             && let Some(&width) = sizes.first()
+            && moved(width, self.drawn.0)
         {
             self.sidebar_width = width;
             store(SIDEBAR_WIDTH_KEY, width);
@@ -799,6 +808,7 @@ impl Workspace {
         // The JSON panel is in the group only while it's open and has room.
         if sizes.len() == usize::from(self.sidebar_open) + 2
             && let Some(&width) = sizes.last()
+            && moved(width, self.drawn.1)
         {
             self.json_width = width;
             store(JSON_WIDTH_KEY, width);
@@ -2587,8 +2597,8 @@ fn snapshot_update_state(panel: &str) -> update_dialog::UpdateState {
     }
 }
 
-fn panel_width(cx: &App, key: &str, (default, min, max): (f32, f32, f32)) -> Pixels {
-    window_state::stored_width(cx, key, default, min, max)
+fn panel_width(cx: &App, key: &str, (default, min): (f32, f32)) -> Pixels {
+    window_state::stored_width(cx, key, default, min)
 }
 
 // A tab takes its connection's new settings. Where the connection lists every database, a tab stays on the
@@ -2605,8 +2615,20 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let title = SharedString::from("BarSQL");
-        let sidebar = if self.sidebar_open { self.sidebar_width } else { px(0.) };
-        let json_shown = self.json_open && window.viewport_size().width - sidebar - self.json_width >= px(CENTER_MIN);
+        let width = window.viewport_size().width;
+        // A panel keeps a width the window cut short, so a wider window lays them out again.
+        let cut = (self.sidebar_open && self.drawn.0 < self.sidebar_width)
+            || (self.drawn.1 > px(0.) && self.drawn.1 < self.json_width);
+        if width > self.laid_out_at && cut {
+            self.reset_panels(cx);
+        }
+        self.laid_out_at = width;
+        // Room for the side panels, sidebar first.
+        let room = width - px(CENTER_MIN);
+        let sidebar = if self.sidebar_open { self.sidebar_width.min(room.max(px(SIDEBAR_WIDTHS.1))) } else { px(0.) };
+        let json_shown = self.json_open && room - sidebar >= px(JSON_WIDTHS.1);
+        let json = if json_shown { self.json_width.min(room - sidebar) } else { px(0.) };
+        self.drawn = (sidebar, json);
         let main = match self.active_tab() {
             Some(tab) => v_flex()
                 .size_full()
@@ -2744,7 +2766,7 @@ impl Render for Workspace {
                             panels.child(
                                 resizable_panel()
                                     .size(self.sidebar_width)
-                                    .size_range(px(SIDEBAR_WIDTHS.1)..px(SIDEBAR_WIDTHS.2))
+                                    .size_range(px(SIDEBAR_WIDTHS.1)..(room - json).max(px(SIDEBAR_WIDTHS.1)))
                                     .fixed()
                                     .child(self.sidebar.clone()),
                             )
@@ -2754,7 +2776,7 @@ impl Render for Workspace {
                             panels.child(
                                 resizable_panel()
                                     .size(self.json_width)
-                                    .size_range(px(JSON_WIDTHS.1)..px(JSON_WIDTHS.2))
+                                    .size_range(px(JSON_WIDTHS.1)..(room - sidebar).max(px(JSON_WIDTHS.1)))
                                     .fixed()
                                     .child(self.json_panel.clone()),
                             )
