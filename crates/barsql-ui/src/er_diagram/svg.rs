@@ -9,9 +9,9 @@ use gpui_kit::{Hsla, Rgba};
 use super::layout::{BOX_W, ErTable, HEADER_H, Layout, ROW_H, Spot};
 
 // One rem at the default zoom, and the margin around the diagram, in px.
-const REM: f32 = 13.;
+pub(crate) const REM: f32 = 13.;
 const MARGIN: f32 = 24.;
-const FONT: &str = "Inter, -apple-system, 'Segoe UI', sans-serif";
+pub(crate) const FONT: &str = "Inter, -apple-system, 'Segoe UI', sans-serif";
 
 pub struct Palette {
     pub background: Hsla,
@@ -175,7 +175,7 @@ fn edges(out: &mut String, layout: &Layout, palette: &Palette) {
 }
 
 // Cut to `room` px with an ellipsis, as the canvas truncates.
-fn fit(text: &str, room: f32, size: f32, bold: bool, measure: &dyn Fn(&str, f32, bool) -> f32) -> String {
+pub(crate) fn fit(text: &str, room: f32, size: f32, bold: bool, measure: &dyn Fn(&str, f32, bool) -> f32) -> String {
     if measure(text, size, bold) <= room {
         return text.to_string();
     }
@@ -192,14 +192,14 @@ fn fit(text: &str, room: f32, size: f32, bold: bool, measure: &dyn Fn(&str, f32,
 }
 
 // What a Lucide file holds inside its <svg> element.
-fn inner(icon: &str) -> &str {
+pub(crate) fn inner(icon: &str) -> &str {
     let start = icon.find('>').map_or(0, |ix| ix + 1);
     let end = icon.rfind("</svg>").unwrap_or(icon.len());
     icon.get(start..end).unwrap_or_default()
 }
 
 // SVG 1.1 has no #rrggbbaa, so alpha goes in its own attribute.
-fn paint(attribute: &str, color: Hsla) -> String {
+pub(crate) fn paint(attribute: &str, color: Hsla) -> String {
     let alpha = color.to_rgb().a;
     match alpha < 1. {
         true => format!(r#"{attribute}="{}" {attribute}-opacity="{alpha:.2}""#, hex(color)),
@@ -207,13 +207,13 @@ fn paint(attribute: &str, color: Hsla) -> String {
     }
 }
 
-fn hex(color: Hsla) -> String {
+pub(crate) fn hex(color: Hsla) -> String {
     let Rgba { r, g, b, .. } = color.to_rgb();
     let byte = |v: f32| (v * 255.).round() as u8;
     format!("#{:02x}{:02x}{:02x}", byte(r), byte(g), byte(b))
 }
 
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 

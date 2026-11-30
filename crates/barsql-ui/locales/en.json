@@ -338,6 +338,7 @@
   },
   "shortcuts": {
     "items": {
+      "showAlgebra": "Show the query as relational algebra",
       "runSelection": "Run selection or statement",
       "commandPalette": "Command palette",
       "saveQueryAs": "Save query as"
@@ -561,15 +562,19 @@
     "blank": "(empty)"
   },
   "algebra": {
-    "button": "Algebra",
-    "tooltip": "Show the query as relational algebra",
     "title": "Relational algebra",
-    "hint": "Drag to pan · {{modifier}}+scroll or pinch to zoom · Hover an operator to preview its table · Click to find it in the query",
-    "moreColumns": "+{{count}} more columns",
+    "hint": "Drag to pan · {{modifier}}+scroll or pinch to zoom · Hover an operator to see its columns · Click to find it in the query",
+    "moreColumns": "+{{count}} more column",
+    "moreColumns_other": "+{{count}} more columns",
     "noColumns": "The columns of this table haven't loaded yet.",
-    "stale": "The query has changed since this graph was drawn. Open it again.",
-    "sourceGone": "The query this graph came from is closed.",
+    "stale": "The query has changed since this graph was drawn. Draw it again.",
     "notQuery": "Only a single SELECT can be shown as relational algebra.",
+    "syntax": "Couldn't read the query near \"{{near}}\".",
+    "syntaxEnd": "The query ends before it's complete.",
+    "search": "Find an operator or table",
+    "noMatches": "No operator or table matches",
+    "operators": "{{count}} operator",
+    "operators_other": "{{count}} operators",
     "ops": {
       "table": "Table",
       "select": "Selection",

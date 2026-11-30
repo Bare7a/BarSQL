@@ -118,11 +118,12 @@ fn normal(last: &WindowState, bounds: Bounds<Pixels>, work: Option<Bounds<Pixels
     }
 }
 
-pub fn stored_width(cx: &App, key: &str, default: f32, min: f32, max: f32) -> Pixels {
+// No ceiling: the window decides how much of a wide one fits.
+pub fn stored_width(cx: &App, key: &str, default: f32, min: f32) -> Pixels {
     let width = setting(cx, key)
         .and_then(|raw| raw.trim().parse::<f64>().ok())
         .filter(|width| width.is_finite())
-        .map_or(default, |width| (width as f32).clamp(min, max));
+        .map_or(default, |width| (width as f32).max(min));
     px(width)
 }
 

@@ -1,5 +1,5 @@
 use barsql_core::SqlDialect;
-use barsql_sql::{AlgebraError, AlgebraNode, algebra, columns};
+use barsql_sql::{AlgebraError, AlgebraNode, TableRef, algebra, columns};
 
 fn show(node: &AlgebraNode) -> String {
     let head =
@@ -28,7 +28,7 @@ fn join_filter_group_sort_limit() {
 fn cte_is_inlined_and_set_operations_branch() {
     assert_eq!(
         tree("WITH a AS (SELECT id FROM t) SELECT id FROM a UNION ALL SELECT id FROM b"),
-        "∪ ALL(π id(π id(t)), π id(b))"
+        "∪ ALL(π id(ρ a(π id(t))), π id(b))"
     );
 }
 
@@ -41,14 +41,17 @@ fn subquery_alias_and_distinct() {
 fn rejects_what_is_not_a_query() {
     assert_eq!(algebra("DELETE FROM t", SqlDialect::Sqlite), Err(AlgebraError::NotQuery));
     assert_eq!(algebra("SELECT 1; SELECT 2", SqlDialect::Sqlite), Err(AlgebraError::NotQuery));
-    assert!(matches!(algebra("SELEC 1", SqlDialect::Sqlite), Err(AlgebraError::Parse(_))));
+    assert_eq!(algebra("SELEC 1", SqlDialect::Sqlite), Err(AlgebraError::Syntax(0)));
 }
 
 fn find<'a>(node: &'a AlgebraNode, symbol: &str) -> &'a AlgebraNode {
-    match node.symbol == symbol {
-        true => node,
-        false => node.children.iter().map(|c| find(c, symbol)).find(|n| n.symbol == symbol).expect(symbol),
+    fn walk<'a>(node: &'a AlgebraNode, symbol: &str) -> Option<&'a AlgebraNode> {
+        if node.symbol == symbol {
+            return Some(node);
+        }
+        node.children.iter().find_map(|child| walk(child, symbol))
     }
+    walk(node, symbol).expect(symbol)
 }
 
 #[test]
@@ -59,8 +62,12 @@ fn operators_point_at_their_text() {
     assert_eq!(text("σ"), "u.active");
     assert_eq!(text("π"), "u.name, count(*) AS n");
     assert_eq!(text("⋈"), "orders o ON o.user_id = u.id");
-    assert_eq!(text("τ"), "n");
+    assert_eq!(text("τ"), "n DESC");
     assert_eq!(text("limit"), "5");
+    let sql = "SELECT 1 FROM a, b UNION SELECT 2";
+    let root = algebra(sql, SqlDialect::Postgres).unwrap();
+    let text = |symbol: &str| &sql[find(&root, symbol).span.clone().unwrap()];
+    assert_eq!((text("∪"), text("×")), (sql, "a, b"));
 }
 
 #[test]
@@ -72,7 +79,7 @@ fn projections_list_their_items_by_alias() {
 
 #[test]
 fn columns_follow_the_operators() {
-    let lookup = |table: &str| match table {
+    let lookup = |table: &TableRef| match table.parts.last()?.to_lowercase().as_str() {
         "users" => Some(vec![("id".to_string(), "integer".to_string()), ("name".to_string(), "text".to_string())]),
         "orders" => Some(vec![("id".to_string(), "integer".to_string()), ("total".to_string(), "real".to_string())]),
         _ => None,
@@ -84,6 +91,85 @@ fn columns_follow_the_operators() {
     let sql = "SELECT u.name, o.total AS t, count(*) FROM users u JOIN orders o ON o.id = u.id";
     assert_eq!(names(sql, "⋈"), ["u.id", "u.name", "o.id", "o.total"]);
     assert_eq!(names(sql, "π"), ["u.name", "o.t", ".count(*)"]);
+    assert_eq!(names("WITH u(a, b) AS (SELECT id, name FROM users) SELECT u.* FROM u", "π"), ["u.a", "u.b"]);
+    assert_eq!(names("SELECT x.* FROM (SELECT id, name FROM users) AS x(k, v)", "π"), ["x.k", "x.v"]);
+    assert_eq!(names("SELECT \"Users\".* FROM main.\"Users\"", "π"), ["Users.id", "Users.name"]);
+    let sql = "SELECT count(*) OVER (PARTITION BY id) AS n, sum(total)::int AS s FROM orders";
+    let types: Vec<_> =
+        columns(&algebra(sql, SqlDialect::Postgres).unwrap(), &lookup).into_iter().map(|c| c.data_type).collect();
+    assert_eq!(types, ["number", "number"]);
+}
+
+#[test]
+fn recursive_ctes_inline_once_and_read_themselves_as_a_leaf() {
+    let sql = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r";
+    let root = algebra(sql, SqlDialect::Postgres).unwrap();
+    assert_eq!(show(&root), "π n(ρ r(∪ ALL(π 1(()), π n + 1(σ n < 3(r)))))");
+    let inner = &find(&root, "σ").children[0];
+    assert_eq!((inner.detail.as_str(), inner.table.as_ref()), ("r", None));
+}
+
+#[test]
+fn copies_of_ctes_stop_adding_up() {
+    let mut sql = "WITH c0 AS (SELECT * FROM t)".to_string();
+    for n in 1..30 {
+        sql += &format!(", c{n} AS (SELECT * FROM c{p} x, c{p} y)", p = n - 1);
+    }
+    sql += " SELECT * FROM c29";
+    fn size(node: &AlgebraNode) -> usize {
+        1 + node.children.iter().map(size).sum::<usize>()
+    }
+    assert!(size(&algebra(&sql, SqlDialect::Postgres).unwrap()) < 5000);
+}
+
+// On a stack the size of the app's main thread, which the graph is built on.
+#[test]
+fn nesting_up_to_the_limit_builds_without_running_out_of_stack() {
+    let nested = |depth: usize| format!("SELECT * FROM {}t{}", "(SELECT * FROM ".repeat(depth), ") s".repeat(depth));
+    let calls = |depth: usize| format!("SELECT {}1{}", "f(".repeat(depth), ")".repeat(depth));
+    let deep = [nested(120), calls(120), vec!["SELECT 1"; 1000].join(" UNION ")];
+    let main = std::thread::Builder::new().stack_size(8 << 20);
+    main.spawn(move || deep.iter().for_each(|sql| drop(algebra(sql, SqlDialect::Postgres).unwrap())))
+        .unwrap()
+        .join()
+        .unwrap();
+    for sql in [nested(150), calls(150)] {
+        assert!(matches!(algebra(&sql, SqlDialect::Postgres), Err(AlgebraError::Syntax(_))));
+    }
+}
+
+#[test]
+fn engine_clauses_take_their_place_in_the_tree() {
+    let tree = |sql: &str, dialect| show(&algebra(sql, dialect).unwrap());
+    assert_eq!(tree("SELECT TOP 5 name FROM t ORDER BY name", SqlDialect::TSql), "limit 5(τ name(π name(t)))");
+    assert_eq!(
+        tree(
+            "SELECT d, count() FROM hits PREWHERE x = 1 WHERE y = 2 GROUP BY d ORDER BY d LIMIT 3 BY d LIMIT 10",
+            SqlDialect::ClickHouse
+        ),
+        "limit 10(limit 3 BY d(τ d(π d, count()(γ d(σ y = 2(σ x = 1(hits)))))))"
+    );
+    assert_eq!(
+        tree("SELECT * FROM u CROSS APPLY (SELECT 1 AS x) a", SqlDialect::TSql),
+        "π *(⋈ CROSS APPLY(u, ρ a(π 1 AS x(()))))"
+    );
+    assert_eq!(tree("SELECT * FROM a LIMIT 5, 10", SqlDialect::MySql), "limit 10 OFFSET 5(π *(a))");
+    assert_eq!(tree("SELECT * FROM \"My Table\" t", SqlDialect::Postgres), "π *(\"My Table\" t)");
+    assert_eq!(
+        tree("SELECT * FROM t ORDER BY a FETCH FIRST 3 ROWS WITH TIES", SqlDialect::Postgres),
+        "limit 3 WITH TIES(τ a(π *(t)))"
+    );
+    assert_eq!(tree("SELECT * FROM t LIMIT 1, 2 BY d", SqlDialect::ClickHouse), "limit 2 OFFSET 1 BY d(π *(t))");
+    assert_eq!(
+        tree(
+            "SELECT a FROM t LIMIT 1 UNION ALL SELECT b FROM u LIMIT 1 UNION ALL SELECT c FROM v",
+            SqlDialect::ClickHouse
+        ),
+        "∪ ALL(∪ ALL(limit 1(π a(t)), limit 1(π b(u))), π c(v))"
+    );
+    let root = algebra("SELECT * FROM (VALUES (1), (2), (3)) v(x)", SqlDialect::Postgres).unwrap();
+    let values = &find(&root, "ρ").children[0];
+    assert_eq!((values.detail.as_str(), values.rows), ("VALUES", Some(3)));
 }
 
 #[test]

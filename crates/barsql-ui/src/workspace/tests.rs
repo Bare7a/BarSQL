@@ -483,16 +483,16 @@ fn history_sql_lands_in_the_plain_query_tab(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn panel_widths_come_back_clamped_and_drags_store_them(cx: &mut TestAppContext) {
+fn panel_widths_come_back_no_narrower_than_their_least_and_drags_store_them(cx: &mut TestAppContext) {
     let env = Env::new(cx);
-    env.bar.set_setting("barsql-sidebar-w", "700").unwrap();
+    env.bar.set_setting("barsql-sidebar-w", "150").unwrap();
     env.bar.set_setting("barsql-json-w", "wide").unwrap();
     let (workspace, cx) = open(cx);
     let widths = cx.update(|_, cx| {
         let workspace = workspace.read(cx);
         (workspace.sidebar_width, workspace.json_width)
     });
-    assert_eq!(widths, (px(520.), px(320.)));
+    assert_eq!(widths, (px(200.), px(320.)));
 
     workspace.update(cx, |workspace, cx| {
         workspace.json_open = true;
@@ -529,6 +529,37 @@ fn the_side_panels_keep_their_widths_when_the_window_resizes(cx: &mut TestAppCon
         cx.simulate_resize(size(px(width), px(800.)));
         assert_eq!(panel_widths(cx), given, "at {width}px");
     }
+}
+
+// Side panels grow while the editor keeps 400px; a width that doesn't fit waits for a wider window.
+#[gpui_kit::test]
+fn side_panels_grow_as_long_as_the_editor_keeps_its_room(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    env.bar.set_setting("barsql-sidebar-w", "1500").unwrap();
+    env.bar.set_setting("barsql-json-w", "2000").unwrap();
+    let (workspace, cx) = open(cx);
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    assert_eq!(panel_widths(cx), (Some(px(800.)), None), "all but the editor's 400px");
+    cx.simulate_resize(size(px(2400.), px(800.)));
+    assert_eq!(panel_widths(cx), (Some(px(1500.)), None), "its own width once there's room");
+    workspace.update_in(cx, |workspace, window, cx| workspace.toggle_json_panel(window, cx));
+    // 500px, and its header is inside its 1px border.
+    assert_eq!(panel_widths(cx), (Some(px(1500.)), Some(px(499.))), "the JSON panel takes what's left");
+}
+
+// A drag saves only the panel it moved, so the other keeps a width the window cut short.
+#[gpui_kit::test]
+fn a_drag_leaves_the_other_panels_saved_width_alone(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    env.bar.set_setting("barsql-json-w", "2000").unwrap();
+    let (workspace, cx) = open(cx);
+    workspace.update_in(cx, |workspace, window, cx| workspace.toggle_json_panel(window, cx));
+    cx.simulate_resize(size(px(1600.), px(800.)));
+    assert_eq!(panel_widths(cx).1, Some(px(919.)), "920px, all the editor leaves");
+    workspace.update(cx, |workspace, cx| workspace.panels_resized(&[px(300.), px(400.), px(920.)], cx));
+    let settings = env.bar.settings();
+    let saved = |key: &str| settings.get(key).map(String::as_str);
+    assert_eq!((saved("barsql-sidebar-w"), saved("barsql-json-w")), (Some("300"), Some("2000")));
 }
 
 // Without room for the editor beside both side panels, the JSON panel steps aside, and comes back at its own width.

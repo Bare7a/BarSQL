@@ -8,7 +8,6 @@ publish.workspace = true
 [dependencies]
 regex.workspace = true
 roxmltree.workspace = true
-sqlparser.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 barsql-core.workspace = true

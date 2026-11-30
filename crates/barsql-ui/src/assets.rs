@@ -180,6 +180,12 @@ fn raster(svg: &'static [u8], pixels: Size<DevicePixels>, cx: &mut App) -> Optio
 
 pub struct AppAssets;
 
+// An icon's SVG text, for an export.
+pub(crate) fn icon_svg(name: Lucide) -> String {
+    let bytes = AppAssets.load(&name.path()).ok().flatten();
+    bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default()
+}
+
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         if let Some((_, bytes)) = ENGINES.iter().find(|(at, _)| *at == path) {

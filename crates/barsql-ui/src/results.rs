@@ -17,6 +17,7 @@ use gpui_kit::component::{ActiveTheme, Disableable, Icon, Selectable, StyledExt,
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::algebra_graph::AlgebraGraph;
 use crate::cell_viewer;
 use crate::chart_view::ChartView;
 use crate::dialogs;
@@ -196,6 +197,7 @@ struct ResultSetView {
     rows_in: bool,
     summary: Option<ResultSummary>,
     plan: Option<Entity<PlanView>>,
+    algebra: Option<Entity<AlgebraGraph>>,
     error: Option<ShownError>,
     statement: Option<String>,
     // Set once the rows turn out to be one table's, for its keys.
@@ -244,7 +246,7 @@ impl ResultSetView {
 
     // Nothing to look at but the summary line.
     fn is_plain(&self) -> bool {
-        self.grid.is_none() && self.plan.is_none() && self.error.is_none()
+        self.grid.is_none() && self.plan.is_none() && self.algebra.is_none() && self.error.is_none()
     }
 
     // Row count for a grid, affected rows for a write, and no badge for errors, plans or DDL.
@@ -368,6 +370,9 @@ impl ResultsPanel {
                 }
             }
             self.shown_changed(shown, cx);
+        }
+        for graph in self.sets.iter().filter_map(|set| set.algebra.as_ref()) {
+            graph.update(cx, |graph, cx| graph.set_connection(connection.clone(), cx));
         }
         self.connection = Some(connection);
     }
@@ -501,6 +506,15 @@ impl ResultsPanel {
     pub fn show_plan(&mut self, plan: QueryPlan, cx: &mut Context<Self>) {
         let plan = cx.new(|cx| PlanView::new(plan, cx));
         self.show(ResultSetView { plan: Some(plan), ..Default::default() }, cx);
+    }
+
+    pub fn show_algebra(&mut self, graph: Entity<AlgebraGraph>, cx: &mut Context<Self>) {
+        self.show(ResultSetView { algebra: Some(graph), ..Default::default() }, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn algebra(&self) -> Option<&Entity<AlgebraGraph>> {
+        self.sets.get(self.active)?.algebra.as_ref()
     }
 
     // A batch's later results carry its whole text too, and only its first can be traced.
@@ -656,7 +670,7 @@ impl ResultsPanel {
         if let Some(error) = &set.error {
             return ResultStatus::Error(error.message.clone());
         }
-        if set.plan.is_some() {
+        if set.plan.is_some() || set.algebra.is_some() {
             return ResultStatus::Empty;
         }
         if set.streaming {
@@ -1590,7 +1604,10 @@ impl Render for ResultsPanel {
                 // As before any result, while the tab's progress line says more is coming.
                 (None, None, Some(_)) if set.grid_waits() => self.empty(None, cx),
                 (None, None, Some(grid)) => self.grid(set, grid, cx),
-                (None, None, None) => self.empty(Some(set), cx),
+                (None, None, None) => match &set.algebra {
+                    Some(graph) => graph.clone().into_any_element(),
+                    None => self.empty(Some(set), cx),
+                },
             },
         };
         // Panel colour behind the tabs, the grid toolbar and everything around the grid.

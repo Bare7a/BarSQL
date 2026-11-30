@@ -35,6 +35,7 @@ fn catalog(cx: &App) -> Vec<(String, Box<dyn Action>)> {
         (item("shortcuts.items.runAll"), Box::new(RunAll)),
         (item("shortcuts.items.explainQuery"), Box::new(ExplainQuery)),
         (item("shortcuts.items.explainAnalyze"), Box::new(ExplainAnalyze)),
+        (item("shortcuts.items.showAlgebra"), Box::new(ShowAlgebra)),
         (item("editor.contextFormat"), Box::new(FormatQuery)),
         (item("editor.contextToggleComment"), Box::new(ToggleComment)),
         (item("editor.contextGoToDefinition"), Box::new(GoToDefinition)),

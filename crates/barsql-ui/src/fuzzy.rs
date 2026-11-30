@@ -128,6 +128,17 @@ pub fn rank_candidate(query: &str, primary: &str, secondary: &[&str]) -> Option<
     score.is_finite().then(|| FuzzyResult { score, ranges: primary_match.map(|m| m.ranges).unwrap_or_default() })
 }
 
+// A plain search's rank, ignoring case: 0 for the whole text, 1 for its start, 2 anywhere. `query` is lowercase.
+pub fn substring_rank(text: &str, query: &str) -> Option<u8> {
+    let text = text.to_lowercase();
+    match () {
+        _ if text == query => Some(0),
+        _ if text.starts_with(query) => Some(1),
+        _ if text.contains(query) => Some(2),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{FuzzyResult, fuzzy_match, rank_candidate};
