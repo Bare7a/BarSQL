@@ -1,9 +1,15 @@
-// The diagram's zoom: the steps its buttons take, the zoom that fits it all, and the scroll offsets that keep the
-// point under the pointer still or bring a table to the middle. GPUI can't scale a subtree, so Zoomed lays its child
-// out at a larger or smaller rem instead. Every size in the diagram is in rems, text and icons too.
+// The diagrams' pan and zoom: the steps the buttons take, the zoom that fits it all, and the scroll offsets that keep
+// the point under the pointer still or bring a box to the middle. GPUI can't scale a subtree, so Zoomed lays its child
+// out at a larger or smaller rem instead. Every size in a diagram is in rems, text and icons too.
 use std::panic::Location;
 
+use gpui_kit::component::button::Button;
+use gpui_kit::component::{Disableable, Icon, IconName, Sizable, h_flex};
 use gpui_kit::*;
+
+use crate::form;
+use crate::i18n::t;
+use crate::tokens::TEXT_XS;
 
 pub const MIN: f32 = 0.1;
 pub const MAX: f32 = 2.;
@@ -12,6 +18,174 @@ pub const READABLE: f32 = 0.5;
 const STEPS: [f32; 14] = [0.1, 0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1., 1.1, 1.25, 1.5, 1.75, 2.];
 // A wheel or trackpad scroll this far doubles or halves the zoom.
 const WHEEL_DOUBLING: f32 = 240.;
+// A press that moves further pans, and doesn't count as a click.
+const PAN_SLOP: Pixels = px(4.);
+
+// What a pan drags; GPUI draws it, so it draws nothing.
+pub struct Pan;
+
+impl Render for Pan {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+// The zoom and scroll over content `size` rems across, which is centred while smaller than the view.
+pub struct Viewport {
+    pub zoom: f32,
+    pub scroll: ScrollHandle,
+    size: Size<f32>,
+    fitted: bool,
+    // Where the pointer and the scroll were when a press started, and whether it moved far enough to be a pan.
+    pan: Option<(Point<Pixels>, Point<Pixels>)>,
+    pub panned: bool,
+}
+
+impl Viewport {
+    pub fn new(width: f32, height: f32) -> Self {
+        let size = size(width, height);
+        Self { zoom: 1., scroll: ScrollHandle::new(), size, fitted: false, pan: None, panned: false }
+    }
+
+    // New content, fitted again on the next frame when `refit`.
+    pub fn resize(&mut self, width: f32, height: f32, refit: bool) {
+        self.size = size(width, height);
+        self.fitted &= !refit;
+    }
+
+    #[cfg(feature = "snapshot")]
+    pub fn fitted(&self) -> bool {
+        self.fitted
+    }
+
+    pub fn content(&self, rem: Pixels, zoom: f32) -> Size<Pixels> {
+        size(rem * self.size.width * zoom, rem * self.size.height * zoom)
+    }
+
+    // The empty room around content smaller than the view.
+    pub fn margin(&self, rem: Pixels, zoom: f32) -> Point<Pixels> {
+        let (view, content) = (self.scroll.bounds().size, self.content(rem, zoom));
+        point(((view.width - content.width) / 2.).max(px(0.)), ((view.height - content.height) / 2.).max(px(0.)))
+    }
+
+    // Opens with all of it in view, unless that would make it too small to read.
+    pub fn fit_once(&mut self, window: &Window) {
+        if self.fitted {
+            return;
+        }
+        let view = self.scroll.bounds().size;
+        if view.width > px(0.) && view.height > px(0.) {
+            self.zoom = fit(self.content(window.rem_size(), 1.), view).clamp(READABLE, 1.);
+            self.fitted = true;
+        } else {
+            window.request_animation_frame();
+        }
+    }
+
+    pub fn fit(&mut self, rem: Pixels) {
+        self.zoom = fit(self.content(rem, 1.), self.scroll.bounds().size);
+        self.scroll.set_offset(point(px(0.), px(0.)));
+    }
+
+    // Keeps `anchor`, or else the view's middle, over the same content; false if unchanged.
+    pub fn zoom_to(&mut self, zoom: f32, anchor: Option<Point<Pixels>>, rem: Pixels) -> bool {
+        let zoom = zoom.clamp(MIN, MAX);
+        if (zoom - self.zoom).abs() < 1e-4 {
+            return false;
+        }
+        let view = self.scroll.bounds();
+        let anchor = anchor.map_or(point(view.size.width / 2., view.size.height / 2.), |at| at - view.origin);
+        let from = self.scroll.offset() + self.margin(rem, self.zoom);
+        let offset = anchored(from, anchor, self.zoom, zoom) - self.margin(rem, zoom);
+        self.zoom = zoom;
+        self.scroll.set_offset(offset);
+        true
+    }
+
+    // Scrolls the content's point `(x, y)`, in rems, to the middle of the view.
+    pub fn centre_on(&mut self, (x, y): (f32, f32), rem: Pixels) {
+        let scale = rem * self.zoom;
+        let target = point(scale * x, scale * y);
+        self.scroll.set_offset(centred(target, self.scroll.bounds().size, self.content(rem, self.zoom)));
+    }
+
+    // Where the content's point `(x, y)`, in rems, is in the window.
+    pub fn in_window(&self, (x, y): (f32, f32), rem: Pixels) -> Point<Pixels> {
+        let scale = rem * self.zoom;
+        self.scroll.bounds().origin + self.scroll.offset() + self.margin(rem, self.zoom) + point(scale * x, scale * y)
+    }
+
+    fn press(&mut self, at: Point<Pixels>) {
+        self.pan = Some((at, self.scroll.offset()));
+        self.panned = false;
+    }
+
+    fn drag(&mut self, at: Point<Pixels>) -> bool {
+        let Some((start, offset)) = self.pan else { return false };
+        let moved = at - start;
+        self.panned |= moved.x.abs().max(moved.y.abs()) > PAN_SLOP;
+        self.scroll.set_offset(offset + moved);
+        true
+    }
+}
+
+// The scrolling area, where a drag pans and a pinch zooms about the pointer.
+pub fn area<V: 'static>(
+    id: &'static str,
+    viewport: &Viewport,
+    get: fn(&mut V) -> &mut Viewport,
+    cx: &mut Context<V>,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size_full()
+        .flex()
+        .overflow_scroll()
+        .track_scroll(&viewport.scroll)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _, _| get(this).press(event.position)),
+        )
+        .on_drag(Pan, |_, _, _, cx| cx.new(|_| Pan))
+        .on_drag_move(cx.listener(move |this, event: &DragMoveEvent<Pan>, _, cx| {
+            if get(this).drag(event.event.position) {
+                cx.notify();
+            }
+        }))
+        .on_pinch(cx.listener(move |this, event: &PinchEvent, window, cx| {
+            let viewport = get(this);
+            if viewport.zoom_to(viewport.zoom * (1. + event.delta), Some(event.position), window.rem_size()) {
+                cx.notify();
+            }
+        }))
+}
+
+// Laid over the area: ⌘ or Ctrl with the wheel zooms about the pointer instead of scrolling.
+pub fn wheel_zoom<V: 'static>(get: fn(&mut V) -> &mut Viewport, cx: &mut Context<V>) -> impl IntoElement + use<V> {
+    let this = cx.entity().downgrade();
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let this = this.clone();
+            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                let zooming = event.modifiers.platform || event.modifiers.control;
+                if phase != DispatchPhase::Capture || !zooming || !bounds.contains(&event.position) {
+                    return;
+                }
+                cx.stop_propagation();
+                let dy = event.delta.pixel_delta(window.line_height()).y;
+                let _ = this.update(cx, |view, cx| {
+                    let viewport = get(view);
+                    if viewport.zoom_to(wheel(viewport.zoom, dy), Some(event.position), window.rem_size()) {
+                        cx.notify();
+                    }
+                });
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
 
 // The next step in or out from `zoom`, which may sit between steps after a pinch.
 pub fn step(zoom: f32, inward: bool) -> f32 {
@@ -48,6 +222,57 @@ pub fn centred(target: Point<Pixels>, viewport: Size<Pixels>, content: Size<Pixe
         (view / 2. - target).max(lowest).min(px(0.))
     };
     point(axis(target.x, viewport.width, content.width), axis(target.y, viewport.height, content.height))
+}
+
+// Zoom out, reset and in; the reset keeps one width so nothing shifts.
+pub fn buttons<V: 'static>(
+    id: &'static str,
+    viewport: &Viewport,
+    enabled: bool,
+    get: fn(&mut V) -> &mut Viewport,
+    cx: &mut Context<V>,
+) -> impl IntoElement + use<V> {
+    let zoom = viewport.zoom;
+    let set = move |this: &mut V, to: f32, window: &mut Window, cx: &mut Context<V>| {
+        if get(this).zoom_to(to, None, window.rem_size()) {
+            cx.notify();
+        }
+    };
+    let name = move |part: &str| format!("{id}-zoom-{part}");
+    h_flex()
+        .child(
+            form::filter_button(ElementId::Name(name("out").into()), Icon::new(IconName::Minus))
+                .debug_selector(move || name("out"))
+                .rounded_tr(px(0.))
+                .rounded_br(px(0.))
+                .disabled(!enabled || zoom <= MIN)
+                .tooltip(t(cx, "erDiagram.zoomOut"))
+                .on_click(cx.listener(move |this, _, window, cx| set(this, step(zoom, false), window, cx))),
+        )
+        .child(
+            Button::new(ElementId::Name(name("reset").into()))
+                .debug_selector(move || name("reset"))
+                .small()
+                .h(rems(form::FIELD_REM))
+                .w(rems(3.692))
+                .p_0()
+                .rounded(px(0.))
+                .border_l_0()
+                .child(div().text_size(TEXT_XS).child(format!("{}%", (zoom * 100.).round())))
+                .disabled(!enabled)
+                .tooltip(t(cx, "erDiagram.zoomReset"))
+                .on_click(cx.listener(move |this, _, window, cx| set(this, 1., window, cx))),
+        )
+        .child(
+            form::filter_button(ElementId::Name(name("in").into()), Icon::new(IconName::Plus))
+                .debug_selector(move || name("in"))
+                .rounded_tl(px(0.))
+                .rounded_bl(px(0.))
+                .border_l_0()
+                .disabled(!enabled || zoom >= MAX)
+                .tooltip(t(cx, "erDiagram.zoomIn"))
+                .on_click(cx.listener(move |this, _, window, cx| set(this, step(zoom, true), window, cx))),
+        )
 }
 
 pub struct Zoomed {

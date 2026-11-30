@@ -54,6 +54,7 @@ actions!(
         RunAll,
         ExplainQuery,
         ExplainAnalyze,
+        ShowAlgebra,
         NextTab,
         PrevTab,
         FormatQuery,

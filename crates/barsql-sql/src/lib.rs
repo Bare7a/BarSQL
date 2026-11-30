@@ -1,3 +1,4 @@
+pub mod algebra;
 pub mod alter;
 pub mod ddl;
 pub mod dialect;
@@ -13,6 +14,7 @@ mod plan_showplan;
 pub mod quote;
 pub mod readonly;
 pub mod schema_diff;
+pub mod select;
 pub mod select_source;
 pub mod split;
 pub mod sql_text;
@@ -20,6 +22,7 @@ pub mod structure;
 pub mod system_views;
 pub mod type_name;
 
+pub use algebra::{AlgebraError, AlgebraNode, Column, Item, Source, TableColumns, TableRef, algebra, columns};
 pub use dialect::Dialect;
 pub use explain::{
     ExplainStrategy, PlanRequest, SHOWPLAN_COLUMN, ServerVersion, build_explain, build_explain_sql,

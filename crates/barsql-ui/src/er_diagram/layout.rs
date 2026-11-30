@@ -3,6 +3,8 @@ use std::collections::{HashMap, HashSet};
 
 use barsql_core::ColumnInfo;
 
+use crate::fuzzy::substring_rank;
+
 pub const BOX_W: f32 = 16.923;
 pub const HEADER_H: f32 = 2.154;
 pub const ROW_H: f32 = 1.692;
@@ -375,16 +377,7 @@ pub fn find(tables: &[ErTable], query: &str) -> Vec<usize> {
     let mut hits: Vec<(u8, String, usize)> = tables
         .iter()
         .enumerate()
-        .filter_map(|(ix, table)| {
-            let name = table.name.to_lowercase();
-            let rank = match () {
-                _ if name == query => 0,
-                _ if name.starts_with(&query) => 1,
-                _ if name.contains(&query) => 2,
-                _ => return None,
-            };
-            Some((rank, name, ix))
-        })
+        .filter_map(|(ix, table)| Some((substring_rank(&table.name, &query)?, table.name.to_lowercase(), ix)))
         .collect();
     hits.sort();
     hits.into_iter().map(|(_, _, ix)| ix).collect()

@@ -304,7 +304,7 @@ impl<'t, 'a> Parser<'t, 'a> {
 }
 
 // The text of a string literal: 'it''s', N'x' and, where backslashes escape, 'it\'s'.
-fn unquote(literal: &str, backslash_escapes: bool) -> String {
+pub(crate) fn unquote(literal: &str, backslash_escapes: bool) -> String {
     let literal = literal.strip_prefix(['N', 'n']).unwrap_or(literal);
     let mut chars = literal.chars();
     let Some(quote) = chars.next() else { return String::new() };

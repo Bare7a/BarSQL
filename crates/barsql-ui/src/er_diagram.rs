@@ -1,26 +1,29 @@
 mod layout;
-mod svg;
+pub(crate) mod search;
+pub(crate) mod svg;
 #[cfg(test)]
 mod tests;
-mod zoom;
+pub(crate) mod zoom;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use barsql_app::{DiagramRef, EditorTab};
 use barsql_core::{ColumnInfo, ConnectionConfig};
 use barsql_sql::display_type;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollbarAxis;
-use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Selectable, StyledExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use self::layout::{BOX_W, ErTable, HEADER_H, Layout, ROW_H, Spot, arrange, find, key_count};
-use crate::assets::AppAssets;
+use self::search::Search;
+use self::zoom::Viewport;
+use crate::assets::icon_svg;
 use crate::form::{self, ToolButton as _};
 use crate::i18n::{I18n, compact, t, t_count, t_with};
 use crate::schema;
@@ -31,9 +34,7 @@ use crate::{file_dialogs, theme, toast};
 // Tables a diagram loads.
 pub const MAX_TABLES: usize = 200;
 // Boxes away from the picked table fade to this.
-const FADED: f32 = 0.3;
-// A press that moves further pans, and doesn't count as a click.
-const PAN_SLOP: Pixels = px(4.);
+pub(crate) const FADED: f32 = 0.3;
 
 enum State {
     Loading,
@@ -44,13 +45,40 @@ enum State {
 
 pub(crate) type OnOpen = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
-// A drag on the diagram pans it. GPUI draws a dragged value, so this one draws nothing.
-struct Pan;
+// Text widths as the canvas shapes them, fallback fonts included.
+pub(crate) struct TextWidths {
+    text_system: Arc<TextSystem>,
+    faces: Vec<FontId>,
+    cache: RefCell<HashMap<(char, usize, u32), f32>>,
+}
 
-impl Render for Pan {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        Empty
+impl TextWidths {
+    pub(crate) fn new(fonts: &[Font], cx: &App) -> Self {
+        let text_system = cx.text_system().clone();
+        let faces = fonts.iter().map(|font| text_system.resolve_font(font)).collect();
+        Self { text_system, faces, cache: RefCell::default() }
     }
+
+    pub(crate) fn of(&self, face: usize, text: &str, size: f32) -> f32 {
+        let mut cache = self.cache.borrow_mut();
+        let shape = |ch| f32::from(self.text_system.layout_width(self.faces[face], px(size), ch));
+        text.chars().map(|ch| *cache.entry((ch, face, size.to_bits())).or_insert_with(|| shape(ch))).sum()
+    }
+}
+
+// Asks where to save `text` as `name`.svg, and says how that went.
+pub(crate) fn save_svg(text: String, name: &str, cx: &App) {
+    let picked = file_dialogs::pick_save_path(&format!("{name}.svg"), cx);
+    cx.spawn(async move |cx| {
+        let Some(path) = picked.await else { return };
+        let file_name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let written = std::fs::write(&path, text);
+        cx.update(|cx| match written {
+            Ok(()) => toast::success(t_with(cx, "toast.savedFile", &[("fileName", &file_name)]), cx),
+            Err(error) => toast::error(format!("{}: {error}", t(cx, "errors.exportFailed")), cx),
+        });
+    })
+    .detach();
 }
 
 // The tables of a schema and the keys between them, in a tab of their own. Drag to pan, ⌘ or Ctrl with the wheel, a
@@ -65,20 +93,10 @@ pub struct ErDiagram {
     total: usize,
     keys_only: bool,
     layout: Rc<Layout>,
-    zoom: f32,
-    // Fitted once the viewport's size is known.
-    fitted: bool,
+    viewport: Viewport,
     hovered: Option<usize>,
     selected: Option<usize>,
-    search: Entity<InputState>,
-    query: String,
-    matches: Vec<usize>,
-    hit: usize,
-    scroll: ScrollHandle,
-    // Where the pointer and the scroll were when a press started, for a drag to pan from, and whether it moved far
-    // enough to be a pan rather than a click.
-    pan: Option<(Point<Pixels>, Point<Pixels>)>,
-    panned: bool,
+    search: Search,
     // So only the row estimates' arrival redraws it, not every schema change.
     sized: bool,
     // Empty until the next frame builds it again, as the tables or the language changed.
@@ -98,19 +116,10 @@ impl ErDiagram {
         cx: &mut Context<Self>,
     ) -> Self {
         let placeholder = t(cx, "erDiagram.search");
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let (search, searching) =
+            Search::new(placeholder, |this: &mut Self| &mut this.search, Self::rank, Self::show, window, cx);
         let subscriptions = vec![
-            // The input also reports a change after Enter, with the same text, which mustn't start the hits over.
-            cx.subscribe_in(&search, window, |this, input, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
-                    let query = input.read(cx).value().to_string();
-                    if query != this.query {
-                        this.find(query, window, cx);
-                    }
-                }
-                InputEvent::PressEnter { shift, .. } => this.step_hit(if *shift { -1 } else { 1 }, window, cx),
-                _ => {}
-            }),
+            searching,
             cx.observe_global_in::<I18n>(window, |this, _, cx| {
                 this.placeholder_shown = SharedString::default();
                 cx.notify();
@@ -127,6 +136,7 @@ impl ErDiagram {
                 }
             }),
         ];
+        let layout = arrange(&[], false);
         Self {
             id,
             connection,
@@ -135,18 +145,11 @@ impl ErDiagram {
             state: State::Loading,
             total: 0,
             keys_only: false,
-            layout: Rc::new(arrange(&[], false)),
-            zoom: 1.,
-            fitted: false,
+            viewport: Viewport::new(layout.width, layout.height),
+            layout: Rc::new(layout),
             hovered: None,
             selected: None,
             search,
-            query: String::new(),
-            matches: Vec::new(),
-            hit: 0,
-            scroll: ScrollHandle::new(),
-            pan: None,
-            panned: false,
             sized: false,
             placeholder_shown: SharedString::default(),
             on_open,
@@ -195,8 +198,7 @@ impl ErDiagram {
         self.total = total;
         self.placeholder_shown = SharedString::default();
         self.state = State::Ready(Rc::new(tables));
-        self.fitted = false;
-        self.relayout();
+        self.relayout(true);
     }
 
     pub(crate) fn title(&self, cx: &App) -> SharedString {
@@ -224,78 +226,39 @@ impl ErDiagram {
         window.focus(&self.focus, cx);
     }
 
-    fn relayout(&mut self) {
+    fn relayout(&mut self, refit: bool) {
         if let State::Ready(tables) = &self.state {
             self.layout = Rc::new(arrange(tables, self.keys_only));
+            self.viewport.resize(self.layout.width, self.layout.height, refit);
         }
     }
 
-    fn content(&self, rem: Pixels, zoom: f32) -> Size<Pixels> {
-        size(rem * self.layout.width * zoom, rem * self.layout.height * zoom)
-    }
-
-    // The empty room a diagram smaller than the viewport is centred in.
-    fn margin(&self, rem: Pixels, zoom: f32) -> Point<Pixels> {
-        let (view, content) = (self.scroll.bounds().size, self.content(rem, zoom));
-        point(((view.width - content.width) / 2.).max(px(0.)), ((view.height - content.height) / 2.).max(px(0.)))
-    }
-
-    // `anchor`, in the window, stays over the same part of the diagram. Without one, the middle of the view does.
-    fn zoom_to(&mut self, zoom: f32, anchor: Option<Point<Pixels>>, window: &Window, cx: &mut Context<Self>) {
-        let zoom = zoom.clamp(zoom::MIN, zoom::MAX);
-        if (zoom - self.zoom).abs() < 1e-4 {
-            return;
-        }
-        let (view, rem) = (self.scroll.bounds(), window.rem_size());
-        let anchor = anchor.map_or(point(view.size.width / 2., view.size.height / 2.), |at| at - view.origin);
-        let from = self.scroll.offset() + self.margin(rem, self.zoom);
-        let offset = zoom::anchored(from, anchor, self.zoom, zoom) - self.margin(rem, zoom);
-        self.zoom = zoom;
-        self.scroll.set_offset(offset);
-        cx.notify();
-    }
-
-    fn fit(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.zoom = zoom::fit(self.content(window.rem_size(), 1.), self.scroll.bounds().size);
-        self.scroll.set_offset(point(px(0.), px(0.)));
-        cx.notify();
+    fn viewport(this: &mut Self) -> &mut Viewport {
+        &mut this.viewport
     }
 
     fn centre_on(&mut self, ix: usize, window: &Window) {
-        let Some(placed) = self.layout.boxes.get(ix) else { return };
-        let scale = window.rem_size() * self.zoom;
-        let (x, y) = placed.center();
-        let target = point(scale * x, scale * y);
-        let content = self.content(window.rem_size(), self.zoom);
-        self.scroll.set_offset(zoom::centred(target, self.scroll.bounds().size, content));
+        if let Some(placed) = self.layout.boxes.get(ix) {
+            self.viewport.centre_on(placed.center(), window.rem_size());
+        }
     }
 
-    fn find(&mut self, query: String, window: &Window, cx: &mut Context<Self>) {
-        let State::Ready(tables) = &self.state else { return };
-        self.matches = find(tables, &query);
-        self.query = query;
-        self.hit = 0;
-        if let Some(&first) = self.matches.first() {
-            self.selected = Some(first);
-            self.centre_on(first, window);
+    fn rank(&self, query: &str, _: &App) -> Vec<usize> {
+        match &self.state {
+            State::Ready(tables) => find(tables, query),
+            _ => Vec::new(),
         }
-        cx.notify();
     }
 
-    fn step_hit(&mut self, by: isize, window: &Window, cx: &mut Context<Self>) {
-        if self.matches.is_empty() {
-            return;
-        }
-        self.hit = (self.hit as isize + by).rem_euclid(self.matches.len() as isize) as usize;
-        let ix = self.matches[self.hit];
+    // A search hit is picked as well as brought into view.
+    fn show(&mut self, ix: usize, window: &Window, _: &mut Context<Self>) {
         self.selected = Some(ix);
         self.centre_on(ix, window);
-        cx.notify();
     }
 
     fn toggle_keys(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.keys_only = !self.keys_only;
-        self.relayout();
+        self.relayout(false);
         if let Some(ix) = self.selected {
             self.centre_on(ix, window);
         }
@@ -315,25 +278,9 @@ impl ErDiagram {
         window.defer(cx, move |window, cx| on_open(name, window, cx));
     }
 
-    fn pan_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some((start, offset)) = self.pan else { return };
-        let moved = position - start;
-        self.panned |= moved.x.abs().max(moved.y.abs()) > PAN_SLOP;
-        self.scroll.set_offset(offset + moved);
-        cx.notify();
-    }
-
     fn toolbar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let ready = matches!(self.state, State::Ready(_));
-        let found = match (!self.query.trim().is_empty(), self.matches.len()) {
-            (false, _) => None,
-            (true, 0) => Some(t(cx, "erDiagram.noMatches")),
-            (true, count) => {
-                let (index, count) = ((self.hit + 1).to_string(), count.to_string());
-                Some(t_with(cx, "erDiagram.matches", &[("index", &index), ("count", &count)]))
-            }
-        };
         // Only a cut diagram has something to say along the toolbar. How to get around waits behind the "?".
         let note = (self.total > MAX_TABLES).then(|| {
             let (shown, total) = (MAX_TABLES.to_string(), self.total.to_string());
@@ -341,16 +288,7 @@ impl ErDiagram {
         });
         let modifier = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
         let hint = t_with(cx, "erDiagram.hint", &[("modifier", modifier)]);
-        // The hit count sits inside the field, so typing moves nothing.
-        let search = form::search_input(&self.search, window, cx).when_some(found, |input, found| {
-            input.suffix(
-                div()
-                    .debug_selector(|| "er-matches".into())
-                    .text_size(TEXT_XS)
-                    .text_color(theme.muted_foreground)
-                    .child(found),
-            )
-        });
+        let search = self.search.field("erDiagram.noMatches", "er-matches", window, cx);
         h_flex()
             .debug_selector(|| "er-toolbar".into())
             .flex_none()
@@ -386,13 +324,16 @@ impl ErDiagram {
                     .tooltip(t(cx, "erDiagram.keysOnlyTooltip"))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_keys(window, cx))),
             )
-            .child(self.zoom_buttons(ready, cx))
+            .child(zoom::buttons("er", &self.viewport, ready, Self::viewport, cx))
             .child(
                 form::filter_button("er-fit", Icon::new(Lucide::Scan))
                     .debug_selector(|| "er-fit".into())
                     .disabled(!ready)
                     .tooltip(t(cx, "erDiagram.fitTooltip"))
-                    .on_click(cx.listener(|this, _, window, cx| this.fit(window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.viewport.fit(window.rem_size());
+                        cx.notify();
+                    })),
             )
             .child(
                 form::filter_button("er-export", Icon::new(Lucide::Download))
@@ -428,35 +369,14 @@ impl ErDiagram {
             link: theme.primary,
             edge: theme.muted_foreground.opacity(0.6),
         };
-        let icon = |name: Lucide| {
-            AppAssets.load(&name.path()).ok().flatten().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        };
-        let (key, link) = (icon(Lucide::KeyRound).unwrap_or_default(), icon(Lucide::Link).unwrap_or_default());
-        let text_system = cx.text_system().clone();
-        let regular = text_system.resolve_font(&font(theme.font_family.clone()));
-        let bold = text_system.resolve_font(&Font { weight: FontWeight::SEMIBOLD, ..font(theme.font_family.clone()) });
-        // Shaped with fallback fonts, as the canvas is, so a character Inter lacks still has a width.
-        let widths = RefCell::new(HashMap::new());
-        let measure = |text: &str, size: f32, heavy: bool| {
-            let id = if heavy { bold } else { regular };
-            let mut widths = widths.borrow_mut();
-            let width = |ch| f32::from(text_system.layout_width(id, px(size), ch));
-            text.chars().map(|ch| *widths.entry((ch, heavy, size.to_bits())).or_insert_with(|| width(ch))).sum()
-        };
+        let (key, link) = (icon_svg(Lucide::KeyRound), icon_svg(Lucide::Link));
+        let family = font(theme.font_family.clone());
+        let widths = TextWidths::new(&[family.clone(), Font { weight: FontWeight::SEMIBOLD, ..family }], cx);
+        let measure = |text: &str, size: f32, heavy: bool| widths.of(usize::from(heavy), text, size);
         let look = svg::Look { palette, icons: [&key, &link], measure: &measure };
         let rows = |table: &str| self.rows_estimate(table, cx);
         let text = svg::render(tables, &self.layout, self.keys_only, self.connection.driver.dialect(), &look, rows);
-        let picked = file_dialogs::pick_save_path(&format!("{}.svg", self.schema), cx);
-        cx.spawn(async move |_, cx| {
-            let Some(path) = picked.await else { return };
-            let file_name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-            let written = std::fs::write(&path, text);
-            cx.update(|cx| match written {
-                Ok(()) => toast::success(t_with(cx, "toast.savedFile", &[("fileName", &file_name)]), cx),
-                Err(error) => toast::error(format!("{}: {error}", t(cx, "errors.exportFailed")), cx),
-            });
-        })
-        .detach();
+        save_svg(text, &self.schema, cx);
     }
 
     // The counts ride in the placeholder, so they never crowd what's typed.
@@ -467,49 +387,6 @@ impl ErDiagram {
         let tables = t_count(cx, "erDiagram.tables", tables.len() as i64, &[("count", &tables.len().to_string())]);
         let keys = t_count(cx, "erDiagram.foreignKeys", keys as i64, &[("count", &keys.to_string())]);
         format!("{find} ({tables} · {keys})").into()
-    }
-
-    // Joined as Explain and its menu are. The zoom keeps one width, so nothing shifts as it changes.
-    fn zoom_buttons(&self, ready: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let percent = format!("{}%", (self.zoom * 100.).round());
-        h_flex()
-            .child(
-                form::filter_button("er-zoom-out", Icon::new(IconName::Minus))
-                    .debug_selector(|| "er-zoom-out".into())
-                    .rounded_tr(px(0.))
-                    .rounded_br(px(0.))
-                    .disabled(!ready || self.zoom <= zoom::MIN)
-                    .tooltip(t(cx, "erDiagram.zoomOut"))
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.zoom_to(zoom::step(this.zoom, false), None, window, cx)),
-                    ),
-            )
-            .child(
-                Button::new("er-zoom-reset")
-                    .debug_selector(|| "er-zoom-reset".into())
-                    .small()
-                    .h(rems(form::FIELD_REM))
-                    .w(rems(3.692))
-                    .p_0()
-                    .rounded(px(0.))
-                    .border_l_0()
-                    .child(div().text_size(TEXT_XS).child(percent))
-                    .disabled(!ready)
-                    .tooltip(t(cx, "erDiagram.zoomReset"))
-                    .on_click(cx.listener(|this, _, window, cx| this.zoom_to(1., None, window, cx))),
-            )
-            .child(
-                form::filter_button("er-zoom-in", Icon::new(IconName::Plus))
-                    .debug_selector(|| "er-zoom-in".into())
-                    .rounded_tl(px(0.))
-                    .rounded_bl(px(0.))
-                    .border_l_0()
-                    .disabled(!ready || self.zoom >= zoom::MAX)
-                    .tooltip(t(cx, "erDiagram.zoomIn"))
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.zoom_to(zoom::step(this.zoom, true), None, window, cx)),
-                    ),
-            )
     }
 
     fn diagram(&self, tables: &[ErTable], cx: &mut Context<Self>) -> impl IntoElement {
@@ -542,7 +419,7 @@ impl ErDiagram {
                 .absolute()
                 .inset_0(),
             );
-        zoom::zoomed(self.zoom, content)
+        zoom::zoomed(self.viewport.zoom, content)
     }
 
     // The focused table has an accent border and header, and the open button. Its neighbours' borders are tinted, as
@@ -559,7 +436,7 @@ impl ErDiagram {
         let theme = cx.theme().clone();
         let at = self.layout.boxes[ix];
         let focused = focus == Some(ix);
-        let marked = near.contains(&ix) || self.matches.contains(&ix);
+        let marked = near.contains(&ix) || self.search.matches.contains(&ix);
         let faded = focus.is_some() && !focused && !near.contains(&ix);
         let lit_rows: Vec<usize> = lit
             .iter()
@@ -659,7 +536,7 @@ impl ErDiagram {
             }))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 cx.stop_propagation();
-                if this.panned {
+                if this.viewport.panned {
                     return;
                 }
                 match event.click_count() {
@@ -747,7 +624,7 @@ fn paint_edges(layout: &Layout, only: Option<&[usize]>, bounds: Bounds<Pixels>, 
 #[cfg(feature = "snapshot")]
 impl ErDiagram {
     pub(crate) fn fitted(&self) -> bool {
-        self.fitted
+        self.viewport.fitted()
     }
 
     // Lights up a table's keys, as a click on it does.
@@ -768,7 +645,9 @@ impl ErDiagram {
 
     // As the zoom buttons do, past Fit's 100% cap.
     pub(crate) fn set_zoom(&mut self, zoom: f32, window: &Window, cx: &mut Context<Self>) {
-        self.zoom_to(zoom, None, window, cx);
+        if self.viewport.zoom_to(zoom, None, window.rem_size()) {
+            cx.notify();
+        }
     }
 }
 
@@ -777,18 +656,10 @@ impl Render for ErDiagram {
         let theme = cx.theme().clone();
         if self.placeholder_shown.is_empty() {
             self.placeholder_shown = self.placeholder(cx);
-            let placeholder = self.placeholder_shown.clone();
-            self.search.update(cx, |search, cx| search.set_placeholder(placeholder, window, cx));
+            self.search.set_placeholder(self.placeholder_shown.clone(), window, cx);
         }
-        // Opens with all of it in view, unless that would make it too small to read.
-        if matches!(self.state, State::Ready(_)) && !self.fitted {
-            let view = self.scroll.bounds().size;
-            if view.width > px(0.) && view.height > px(0.) {
-                self.zoom = zoom::fit(self.content(window.rem_size(), 1.), view).clamp(zoom::READABLE, 1.);
-                self.fitted = true;
-            } else {
-                cx.on_next_frame(window, |_, _, cx| cx.notify());
-            }
+        if matches!(self.state, State::Ready(_)) {
+            self.viewport.fit_once(window);
         }
         let body = match &self.state {
             State::Ready(tables) => self.diagram(&tables.clone(), cx).into_any_element(),
@@ -796,56 +667,16 @@ impl Render for ErDiagram {
             State::Empty => form::empty_state(None, t(cx, "erDiagram.empty"), cx).m_auto().into_any_element(),
             _ => form::loading_state(t(cx, "erDiagram.loading"), cx).m_auto().into_any_element(),
         };
-        let viewport = div()
-            .id("er-diagram")
+        let area = zoom::area("er-diagram", &self.viewport, Self::viewport, cx)
             .debug_selector(|| "er-diagram".into())
-            .size_full()
-            .flex()
-            .overflow_scroll()
-            .track_scroll(&self.scroll)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, _| {
-                    this.pan = Some((event.position, this.scroll.offset()));
-                    this.panned = false;
-                }),
-            )
-            .on_drag(Pan, |_, _, _, cx| cx.new(|_| Pan))
-            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<Pan>, _, cx| this.pan_to(event.event.position, cx)))
             .on_click(cx.listener(|this, _, _, cx| {
-                if !this.panned {
+                if !this.viewport.panned {
                     this.selected = None;
                     cx.notify();
                 }
             }))
-            .on_pinch(cx.listener(|this, event: &PinchEvent, window, cx| {
-                let zoom = this.zoom * (1. + event.delta);
-                this.zoom_to(zoom, Some(event.position), window, cx);
-            }))
             .child(body);
-        // ⌘ or Ctrl with the wheel zooms, ahead of the viewport scrolling. A plain wheel scrolls.
-        let this = cx.entity().downgrade();
-        let wheel = canvas(
-            |_, _, _| {},
-            move |bounds, _, window, _| {
-                let this = this.clone();
-                window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-                    let zooming = event.modifiers.platform || event.modifiers.control;
-                    if phase != DispatchPhase::Capture || !zooming || !bounds.contains(&event.position) {
-                        return;
-                    }
-                    cx.stop_propagation();
-                    let dy = event.delta.pixel_delta(window.line_height()).y;
-                    let _ = this.update(cx, |view, cx| {
-                        let zoom = zoom::wheel(view.zoom, dy);
-                        view.zoom_to(zoom, Some(event.position), window, cx);
-                    });
-                });
-            },
-        )
-        .absolute()
-        .inset_0();
-        let (scroll, zoom, dot) = (self.scroll.clone(), self.zoom, theme.border);
+        let (scroll, zoom, dot) = (self.viewport.scroll.clone(), self.viewport.zoom, theme.border);
         let dots =
             canvas(|_, _, _| {}, move |bounds, _, window, _| paint_dots(bounds, scroll.offset(), zoom, dot, window))
                 .absolute()
@@ -856,9 +687,9 @@ impl Render for ErDiagram {
                 .flex_1()
                 .min_h_0()
                 .child(dots)
-                .child(viewport)
-                .child(wheel)
-                .hover_scrollbar(&self.scroll, ScrollbarAxis::Both),
+                .child(area)
+                .child(zoom::wheel_zoom(Self::viewport, cx))
+                .hover_scrollbar(&self.viewport.scroll, ScrollbarAxis::Both),
         )
     }
 }
