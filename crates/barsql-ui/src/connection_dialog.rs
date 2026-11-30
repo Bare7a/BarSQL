@@ -613,9 +613,15 @@ impl ConnectionForm {
                 this.saving = false;
                 match result {
                     Some(Ok(saved)) => {
-                        // That save closed the connection, so what was read through it may be stale.
+                        // That save closed the connection, so what was read through it may be stale. A schema the
+                        // sidebar showed loads again, as Refresh does, which connects again.
                         if !this.original.id.is_empty() && !this.original.connects_like(&saved) {
+                            let shown =
+                                schema::get(cx, &saved.id).is_some_and(|d| d.schemas().is_some() || d.loading());
                             schema::forget_family(&saved.id, cx);
+                            if shown {
+                                schema::reload(&saved.id, saved.driver.clone(), cx);
+                            }
                         }
                         window.close_dialog(cx);
                         (this.on_saved.clone())(saved, window, cx);
