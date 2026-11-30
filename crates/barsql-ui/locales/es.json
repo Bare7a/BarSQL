@@ -228,7 +228,9 @@
     "pickSharedFolder": "Elige una carpeta de archivos SQL",
     "openFolder": "Abrir carpeta",
     "removeFromConnection": "Quitar de esta conexión",
-    "moveQueryTo": "Mover a"
+    "moveQueryTo": "Mover a",
+    "filterSchemas": "Filtrar esquemas…",
+    "schemasFiltered": "El filtro de esquemas oculta todos los esquemas. Cámbialo en Opciones del esquema."
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",
@@ -711,5 +713,14 @@
     "saveTo": "Guardar en",
     "saveToFile": "Crea {{file}}",
     "deleteSharedDescription": "¿Eliminar {{file}} del disco? Las pestañas del editor vinculadas siguen abiertas, pero dejan de sincronizarse."
+  },
+  "schemaFilter": {
+    "title": "Filtrar esquemas",
+    "enabled": "Filtrar los esquemas listados",
+    "include": "Incluir (regex)",
+    "exclude": "Excluir (regex)",
+    "hint": "| significa «o»: ^test.*|-\\d$ mantiene los nombres que empiezan por test o terminan en guion y dígito. Sin distinguir mayúsculas, coincide en cualquier parte del nombre salvo que se ancle con ^ o $. Deja Incluir vacío para mantener todos los esquemas. Excluir tiene prioridad.",
+    "invalid": "Regex no válida: {{error}}",
+    "failed": "No se pudo guardar el filtro de esquemas"
   }
 }

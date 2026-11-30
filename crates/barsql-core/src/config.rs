@@ -156,8 +156,29 @@ pub struct ConnectionConfig {
     pub ssh: SshConfig,
     #[serde(default, skip_serializing_if = "ExtensionsConfig::is_empty")]
     pub extensions: ExtensionsConfig,
+    #[serde(default, skip_serializing_if = "SchemaFilter::is_empty")]
+    pub schema_filter: SchemaFilter,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+// The schemas the schema tree lists. Each pattern is a case-insensitive regex found anywhere in the name: an empty
+// include keeps every schema, and exclude wins. Switching it off keeps the patterns.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaFilter {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub include: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub exclude: String,
+}
+
+impl SchemaFilter {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

@@ -126,6 +126,7 @@ impl Sidebar {
                         title: title.clone(),
                         run: false,
                     },
+                    SchemaTreeEvent::ConnectionSaved => return this.reload_connections(cx),
                     SchemaTreeEvent::TableChanged { connection_id, schema, table, change } => {
                         SidebarEvent::TableChanged {
                             connection_id: connection_id.clone(),

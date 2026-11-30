@@ -228,7 +228,9 @@
     "pickSharedFolder": "Ordner mit SQL-Dateien auswählen",
     "openFolder": "Ordner öffnen",
     "removeFromConnection": "Aus dieser Verbindung entfernen",
-    "moveQueryTo": "Verschieben nach"
+    "moveQueryTo": "Verschieben nach",
+    "filterSchemas": "Schemas filtern…",
+    "schemasFiltered": "Der Schemafilter blendet alle Schemas aus. Ändern Sie ihn in den Schema-Optionen."
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",
@@ -702,5 +704,14 @@
     "saveTo": "Speichern in",
     "saveToFile": "Erstellt {{file}}",
     "deleteSharedDescription": "{{file}} von der Festplatte löschen? Verknüpfte Editor-Tabs bleiben offen, sind aber nicht mehr synchronisiert."
+  },
+  "schemaFilter": {
+    "title": "Schemas filtern",
+    "enabled": "Aufgelistete Schemas filtern",
+    "include": "Einschließen (Regex)",
+    "exclude": "Ausschließen (Regex)",
+    "hint": "| bedeutet „oder“: ^test.*|-\\d$ behält Namen, die mit test beginnen oder mit Bindestrich und Ziffer enden. Ohne Beachtung der Groß-/Kleinschreibung, Treffer irgendwo im Namen, außer mit ^ oder $ verankert. Ein leeres Einschließen behält alle Schemas. Ausschließen hat Vorrang.",
+    "invalid": "Kein gültiger Regex: {{error}}",
+    "failed": "Der Schemafilter konnte nicht gespeichert werden"
   }
 }

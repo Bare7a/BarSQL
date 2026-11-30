@@ -44,6 +44,7 @@ mod scenarios;
 mod schema;
 mod schema_actions;
 mod schema_diff_view;
+mod schema_filter_dialog;
 mod schema_objects;
 mod schema_tree;
 mod screenshots;

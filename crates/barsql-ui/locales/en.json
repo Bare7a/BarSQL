@@ -250,7 +250,9 @@
     "pickSharedFolder": "Select a folder of SQL files",
     "openFolder": "Open folder",
     "removeFromConnection": "Remove from this connection",
-    "moveQueryTo": "Move to"
+    "moveQueryTo": "Move to",
+    "filterSchemas": "Filter schemas…",
+    "schemasFiltered": "The schema filter hides every schema. Change it in Schema options."
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",
@@ -731,5 +733,14 @@
     "saveTo": "Save to",
     "saveToFile": "Creates {{file}}",
     "deleteSharedDescription": "Delete {{file}} from disk? Editor tabs linked to it stay open but are no longer synced."
+  },
+  "schemaFilter": {
+    "title": "Filter schemas",
+    "enabled": "Filter the schemas listed",
+    "include": "Include (regex)",
+    "exclude": "Exclude (regex)",
+    "hint": "Use | for “or”: ^test.*|-\\d$ keeps names that start with test or end with a dash and a digit. Case-insensitive, matched anywhere in the name unless anchored with ^ or $. Leave Include empty to keep every schema. Exclude wins.",
+    "invalid": "Not a valid regex: {{error}}",
+    "failed": "Could not save the schema filter"
   }
 }

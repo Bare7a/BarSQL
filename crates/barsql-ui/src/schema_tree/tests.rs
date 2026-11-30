@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use barsql_core::{ColumnInfo, DriverType, ObjectKind, SqlDialect};
+use barsql_core::{ColumnInfo, ConnectionConfig, DriverType, ObjectKind, SchemaFilter, SqlDialect};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Entity, Modifiers, MouseButton, MouseDownEvent, TestAppContext, VisualTestContext};
@@ -251,6 +251,24 @@ fn searching_filters_tables_by_column_and_counts_them(cx: &mut TestAppContext) {
 
     tree.update(cx, |tree, cx| tree.set_needle("nothing matches this".into(), cx));
     settle(cx, |cx| ids(&tree, cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn the_schema_filter_hides_schemas_until_it_is_switched_off(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (tree, cx) = open(&env, cx);
+    connect(&tree, cx);
+    let schema_filter = SchemaFilter { enabled: true, include: String::new(), exclude: "^MAIN$".into() };
+    let filtered = ConnectionConfig { schema_filter, ..env.connection.clone() };
+    tree.update(cx, |tree, cx| tree.set_connection(Some(filtered.clone()), cx));
+    settle(cx, |cx| ids(&tree, cx).is_empty());
+
+    let off = ConnectionConfig {
+        schema_filter: SchemaFilter { enabled: false, ..filtered.schema_filter.clone() },
+        ..filtered
+    };
+    tree.update(cx, |tree, cx| tree.set_connection(Some(off), cx));
+    settle(cx, has(&tree, "s:main"));
 }
 
 #[gpui_kit::test]

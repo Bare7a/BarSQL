@@ -789,6 +789,7 @@ dependencies = [
  "jiff",
  "lsp-types",
  "objc2 0.6.5",
+ "regex",
  "rfd",
  "serde",
  "serde_json",
