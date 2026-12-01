@@ -78,10 +78,12 @@ mod script {
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
     use image::{DynamicImage, RgbaImage};
 
+    use crate::algebra_graph::AlgebraGraph;
     use crate::grid::Grid;
+    use crate::schema_diff_view::{self, SchemaDiffView};
     use crate::schema_objects::Group;
     use crate::workspace::Workspace;
-    use crate::{connection_dialog, export_dialog, import_dialog, query_tab, theme};
+    use crate::{connection_dialog, export_dialog, import_dialog, query_tab, schema, state, theme};
 
     // In points; shots come out at 1920 × 1080 pixels on any display.
     pub(super) const SIZE: (f32, f32) = (1920., 1080.);
@@ -118,12 +120,24 @@ FROM posts
 WHERE created_at >= '2025-01-01' AND created_at < '2026-06-01'
 GROUP BY 1
 ORDER BY 1;";
+    // By month, as the fixture's posts share one author and one category.
+    const BUILDER_SQL: &str = "SELECT date_trunc('month', p.created_at)::date AS month,
+       COUNT(*) AS posts, SUM(p.views) AS views, MAX(p.score) AS top_score
+FROM posts p
+JOIN users u ON u.id = p.author_id
+JOIN categories c ON c.id = p.category_id
+WHERE c.name = 'Databases'
+GROUP BY 1
+ORDER BY 1 DESC
+LIMIT 25;";
     // Column indexes in `public.users`.
     const USERNAME: usize = 1;
     const DISPLAY_NAME: usize = 3;
     const PREFERENCES: usize = 10;
     // Relative so the dialog shows a short path. The xtask runs the app from the repo root.
     pub(super) const IMPORT_CSV: &str = "fixtures/screenshots/users.csv";
+    pub(super) const IMPORT_JSON: &str = "fixtures/screenshots/users.json";
+    const STAGING_SQL: &str = include_str!("../../../fixtures/demo-video/staging.sql");
 
     pub struct WindowsTitleBar;
 
@@ -406,6 +420,27 @@ ORDER BY 1;";
 
     fn query_busy(workspace: &Entity<Workspace>, cx: &App) -> bool {
         workspace.read(cx).query_tab().is_some_and(|tab| !tab.read(cx).idle(cx))
+    }
+
+    pub(super) fn graph(workspace: &Entity<Workspace>, cx: &App) -> Option<Entity<AlgebraGraph>> {
+        workspace.read(cx).query_tab()?.read(cx).results().read(cx).algebra().cloned()
+    }
+
+    // The last opened schema compare.
+    pub(super) fn diff_view(cx: &App) -> Option<Entity<SchemaDiffView>> {
+        cx.try_global::<schema_diff_view::Opened>().and_then(|opened| opened.0.upgrade())
+    }
+
+    // As the sidebar runs its own statements, one at a time on a session of their own.
+    async fn seed(cx: &mut AsyncApp, connection_id: &str, sql: &'static str) -> Res<()> {
+        let (bar, id) = (cx.update(|cx| state::bar(cx)), connection_id.to_string());
+        let task =
+            cx.update(|cx| state::spawn(cx, async move { bar.execute_statement(&id, "screenshots", sql).await }));
+        match task.await {
+            Some(Ok(())) => Ok(()),
+            Some(Err(error)) => Err(format!("seeding {connection_id}: {}", error.message)),
+            None => Err(format!("seeding {connection_id} stopped")),
+        }
     }
 
     // Area averaging: a 2x render comes down in exact 2 × 2 blocks, a 125% one weighs pixels by overlap.
@@ -860,7 +895,89 @@ ORDER BY 1;";
         robot.act(cx, |_, _, cx| query_tab::set_results_share(40., cx))?;
         robot.workspace(cx, |workspace, window, cx| workspace.close_active(window, cx))?;
 
-        // 15: light theme with View > Theme > Dark theme open, over the users table.
+        // 15: posts a month in a builder tab, run, with its rows under the canvas.
+        robot.act(cx, |_, _, cx| query_tab::set_results_share(45., cx))?;
+        robot.open_query(cx, "Query 3 · Forum", BUILDER_SQL).await?;
+        let open = robot.center(cx, "open-builder")?;
+        robot.click(cx, open, Modifiers::none(), 1).await;
+        robot
+            .settle(cx, "the builder", |workspace, _, cx| {
+                let builder = workspace.read(cx).query_tab().and_then(|tab| tab.read(cx).builder());
+                builder.is_some_and(|builder| builder.read(cx).fitted())
+            })
+            .await?;
+        robot.act(cx, |workspace, window, cx| {
+            let tab = workspace.read(cx).query_tab()?;
+            tab.update(cx, |tab, cx| tab.run_all(window, cx));
+            Some(())
+        })?;
+        robot
+            .settle(cx, "the builder's rows", |workspace, _, cx| {
+                !query_busy(workspace, cx)
+                    && workspace.read(cx).active_grid(cx).is_some_and(|grid| grid.read(cx).rows_shown() > 0)
+            })
+            .await?;
+        robot.capture(cx, &shot(15)).await?;
+
+        // 16: the same query as relational algebra, with its first join marked in the SQL.
+        robot.act(cx, |_, _, cx| query_tab::set_results_share(68., cx))?;
+        robot.activate(cx, "Query 3 · Forum").await?;
+        robot.act(cx, |workspace, window, cx| {
+            let tab = workspace.read(cx).query_tab()?;
+            tab.update(cx, |tab, cx| tab.focus_editor(window, cx));
+            Some(())
+        })?;
+        robot.keys(cx, "mod-shift-r").await?;
+        robot
+            .settle(cx, "the graph", |workspace, _, cx| {
+                graph(workspace, cx).is_some_and(|graph| graph.read(cx).fitted())
+            })
+            .await?;
+        let join = robot.act(cx, |workspace, _, cx| graph(workspace, cx)?.read(cx).join_index())?;
+        let join = robot.center(cx, ("ra-node", join.ok_or("the graph has no join")?))?;
+        robot.click(cx, join, Modifiers::none(), 1).await;
+        robot.capture(cx, &shot(16)).await?;
+
+        // 17: public compared with staging, which only joins the database now so the earlier trees stay as they were.
+        let forum = robot.workspace(cx, |workspace, _, cx| workspace.sidebar().read(cx).connection("forum"))?;
+        let forum = forum.ok_or("no forum connection")?;
+        seed(cx, &forum.id, STAGING_SQL).await?;
+        robot.act(cx, |_, _, cx| schema::reload(&forum.id, forum.driver.clone(), cx))?;
+        robot
+            .settle(cx, "the staging schema", |_, _, cx| {
+                let schemas = schema::get(cx, "forum").and_then(|entry| entry.schemas());
+                schemas.is_some_and(|schemas| schemas.iter().any(|schema| schema.name == "staging"))
+            })
+            .await?;
+        robot.activate(cx, "users").await?;
+        robot.act(cx, |_, window, cx| {
+            schema_diff_view::open(forum.clone(), "public".into(), window, cx, |_, _, _, _| {})
+        })?;
+        robot
+            .settle(cx, "staging to be picked", |_, _, cx| {
+                diff_view(cx).is_some_and(|view| view.read(cx).target_schema() == Some("staging"))
+            })
+            .await?;
+        let compare = robot.center(cx, "diff-compare")?;
+        robot.click(cx, compare, Modifiers::none(), 1).await;
+        robot.settle(cx, "the comparison", |_, _, cx| diff_view(cx).is_some_and(|view| view.read(cx).ready())).await?;
+        robot.capture(cx, &shot(17)).await?;
+        // The tree and tabs as they were before the last three, for the light theme.
+        robot.close_dialog(cx).await?;
+        seed(cx, &forum.id, "DROP SCHEMA staging CASCADE").await?;
+        robot.act(cx, |_, _, cx| schema::reload(&forum.id, forum.driver.clone(), cx))?;
+        robot
+            .settle(cx, "staging to go", |_, _, cx| {
+                let schemas = schema::get(cx, "forum").and_then(|entry| entry.schemas());
+                schemas.is_some_and(|schemas| schemas.iter().all(|schema| schema.name != "staging"))
+            })
+            .await?;
+        for title in ["Builder 1 · Forum", "Query 3 · Forum"] {
+            robot.activate(cx, title).await?;
+            robot.workspace(cx, |workspace, window, cx| workspace.close_active(window, cx))?;
+        }
+
+        // 18, the last: light theme with View > Theme > Dark theme open, over the users table.
         robot.activate(cx, "users").await?;
         robot.workspace(cx, |workspace, window, cx| workspace.set_json_open(true, window, cx))?;
         robot.panel_widths(cx).await?;
@@ -869,7 +986,7 @@ ORDER BY 1;";
         // File is at (44, 17), past the bar's padding, logo and gap. The keys then open View > Theme > Dark theme.
         robot.click(cx, point(px(44.), px(17.)), Modifiers::none(), 1).await;
         robot.keys(cx, "right right down down right down down down right").await?;
-        robot.capture(cx, &shot(15)).await?;
+        robot.capture(cx, &shot(18)).await?;
         Ok(())
     }
 

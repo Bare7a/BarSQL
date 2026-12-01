@@ -717,6 +717,17 @@ impl AlgebraGraph {
         self.selected
     }
 
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn fitted(&self) -> bool {
+        self.viewport.fitted()
+    }
+
+    // The first join, which its box registers as `("ra-node", ix)`.
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn join_index(&self) -> Option<usize> {
+        self.layout.flat.iter().position(|flat| flat.node.symbol == "⋈")
+    }
+
     // The preview waits for the pointer to rest on an operator, and leaves with it.
     fn hover(&mut self, ix: usize, hovered: bool, cx: &mut Context<Self>) {
         if hovered {
@@ -920,6 +931,7 @@ impl AlgebraGraph {
                     this.select(Some(ix), cx);
                 }
             }))
+            .test_support()
             .into_any_element()
     }
 }

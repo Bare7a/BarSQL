@@ -4,6 +4,7 @@
 use std::panic::Location;
 
 use gpui_kit::component::button::Button;
+use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable, h_flex};
 use gpui_kit::*;
 
@@ -20,6 +21,8 @@ const STEPS: [f32; 14] = [0.1, 0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1., 1.1, 1
 const WHEEL_DOUBLING: f32 = 240.;
 // A press that moves further pans, and doesn't count as a click.
 const PAN_SLOP: Pixels = px(4.);
+// Unzoomed room round the content, for the bars that lie over the view's edges.
+pub const PAD: Pixels = Scrollbar::width();
 
 // What a pan drags; GPUI draws it, so it draws nothing.
 pub struct Pan;
@@ -62,10 +65,16 @@ impl Viewport {
         size(rem * self.size.width * zoom, rem * self.size.height * zoom)
     }
 
-    // The empty room around content smaller than the view.
+    // The empty room around the content, PAD at least.
     pub fn margin(&self, rem: Pixels, zoom: f32) -> Point<Pixels> {
         let (view, content) = (self.scroll.bounds().size, self.content(rem, zoom));
-        point(((view.width - content.width) / 2.).max(px(0.)), ((view.height - content.height) / 2.).max(px(0.)))
+        point(((view.width - content.width) / 2.).max(PAD), ((view.height - content.height) / 2.).max(PAD))
+    }
+
+    // The view less its PADs, which Fit fills.
+    pub fn room(&self) -> Size<Pixels> {
+        let view = self.scroll.bounds().size;
+        size(view.width - PAD * 2., view.height - PAD * 2.)
     }
 
     // Opens with all of it in view, unless that would make it too small to read.
@@ -75,7 +84,7 @@ impl Viewport {
         }
         let view = self.scroll.bounds().size;
         if view.width > px(0.) && view.height > px(0.) {
-            self.zoom = fit(self.content(window.rem_size(), 1.), view).clamp(READABLE, 1.);
+            self.zoom = fit(self.content(window.rem_size(), 1.), self.room()).clamp(READABLE, 1.);
             self.fitted = true;
         } else {
             window.request_animation_frame();
@@ -83,7 +92,7 @@ impl Viewport {
     }
 
     pub fn fit(&mut self, rem: Pixels) {
-        self.zoom = fit(self.content(rem, 1.), self.scroll.bounds().size);
+        self.zoom = fit(self.content(rem, 1.), self.room());
         self.scroll.set_offset(point(px(0.), px(0.)));
     }
 
@@ -104,9 +113,10 @@ impl Viewport {
 
     // Scrolls the content's point `(x, y)`, in rems, to the middle of the view.
     pub fn centre_on(&mut self, (x, y): (f32, f32), rem: Pixels) {
-        let scale = rem * self.zoom;
-        let target = point(scale * x, scale * y);
-        self.scroll.set_offset(centred(target, self.scroll.bounds().size, self.content(rem, self.zoom)));
+        let (scale, margin, content) = (rem * self.zoom, self.margin(rem, self.zoom), self.content(rem, self.zoom));
+        let target = margin + point(scale * x, scale * y);
+        let whole = size(content.width + margin.x * 2., content.height + margin.y * 2.);
+        self.scroll.set_offset(centred(target, self.scroll.bounds().size, whole));
     }
 
     // Where the content's point `(x, y)`, in rems, is in the window.
@@ -277,7 +287,8 @@ pub fn buttons<V: 'static>(
 
 // At least the view's size, centring smaller content; Taffy shares overflow with auto margins, hiding the top.
 pub fn stage(content: impl IntoElement) -> Div {
-    div().flex_none().self_start().min_w_full().min_h_full().flex().items_center().justify_center().child(content)
+    let stage = div().flex_none().self_start().min_w_full().min_h_full().p(PAD);
+    stage.flex().items_center().justify_center().child(content)
 }
 
 pub struct Zoomed {

@@ -4,7 +4,8 @@ use std::rc::Rc;
 use barsql_app::{BuilderRef, EditorTab};
 use barsql_sql::design::{Condition, ImportError, Item};
 use gpui_kit::component::RopeExt;
-use gpui_kit::{Entity, Focusable as _, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size};
+use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::{Entity, Focusable as _, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px, size};
 
 use super::{Place, QueryBuilder};
 use crate::query_tab::{QueryTab, QueryTabEvent, new_tab_id};
@@ -299,6 +300,53 @@ fn overlap(places: &[Place], heights: &[f32]) -> bool {
         p.x + super::CARD_W <= q.x || q.x + super::CARD_W <= p.x || p.y + heights[a] <= q.y || q.y + heights[b] <= p.y
     };
     (0..places.len()).any(|a| (a + 1..places.len()).any(|b| !apart(a, b)))
+}
+
+// A row's height alone rounds to whole pixels, an error that would build up down a long card.
+#[gpui_kit::test]
+fn an_unfolded_cards_last_row_ends_at_its_bottom_at_any_zoom(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let columns: Vec<String> = (0..40).map(|c| format!("c{c} INTEGER")).collect();
+    seed(&env, &format!("CREATE TABLE wide ({})", columns.join(", ")));
+    let (_, builder, cx) = open(&env, cx, "SELECT * FROM wide");
+    columns_of(&builder, 1, cx);
+    cx.update(|_, cx| builder.update(cx, |builder, cx| builder.toggle_rows(0, cx)));
+    for zoom in [0.75, 0.9, 1.1] {
+        cx.update(|window, cx| {
+            builder.update(cx, |builder, cx| {
+                builder.viewport.zoom_to(zoom, None, window.rem_size());
+                cx.notify();
+            })
+        });
+        draw(cx);
+        let card = cx.debug_bounds("qb-card-0").expect("the card is drawn");
+        let last = cx.debug_bounds("qb-more-0").expect("Show fewer is drawn");
+        let gap = card.bottom() - px(1.) - last.bottom();
+        assert!(gap.abs() <= px(1.), "at {zoom} the last row ends {gap:?} above the card's bottom");
+    }
+}
+
+// The bars lie over the canvas's right and bottom edges while the pointer is on it.
+#[gpui_kit::test]
+fn a_card_at_the_canvas_end_stays_clear_of_the_bars(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (_, builder, cx) = open(&env, cx, "");
+    let far = Place::new(150., 80.);
+    cx.update(|_, cx| builder.update(cx, |builder, cx| builder.add_table("main", "things", Some(far), cx)));
+    columns_of(&builder, 1, cx);
+    cx.update(|window, cx| {
+        builder.update(cx, |builder, cx| {
+            builder.viewport.zoom_to(0.5, None, window.rem_size());
+            builder.viewport.scroll.set_offset(point(px(-100_000.), px(-100_000.)));
+            cx.notify();
+        })
+    });
+    draw(cx);
+    let canvas = cx.debug_bounds("qb-canvas").expect("the canvas is drawn");
+    let card = cx.debug_bounds("qb-card-0").expect("the card is drawn");
+    let bar = Scrollbar::width();
+    assert!(canvas.right() - card.right() >= bar, "{card:?} is under the bar of {canvas:?}");
+    assert!(canvas.bottom() - card.bottom() >= bar, "{card:?} is under the bar of {canvas:?}");
 }
 
 #[gpui_kit::test]

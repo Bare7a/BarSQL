@@ -1404,7 +1404,7 @@ impl QueryTab {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "snapshot"))]
     pub(crate) fn builder(&self) -> Option<Entity<QueryBuilder>> {
         self.builder.as_ref().map(|builder| builder.view.clone())
     }
@@ -1480,8 +1480,8 @@ impl QueryTab {
         }
     }
 
-    // Run and Run all lead, then Explain with Explain analyze in its menu, then saving. Stop stands in for both runs
-    // while one is going. The transaction sits at the far end.
+    // Run and Run all lead, then Explain and Builder, then saving. Stop stands in for both runs while one is going.
+    // The transaction sits at the far end.
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let bar = h_flex()

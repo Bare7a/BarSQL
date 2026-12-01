@@ -27,8 +27,8 @@ screenshots
 demo-video The demo video, as a 1920 × 1080 MP4 in target/demo-video/BarSQL-demo.mp4. Starts the stack's PostgreSQL,
            MySQL, ClickHouse, libSQL and SQL Server, restores the forum database with fixtures/demo-video/staging.sql,
            tours the app in a hidden window of a snapshot build on a copy of fixtures/demo-video/data, and encodes the
-           frames with ffmpeg (FFMPEG swaps the binary). The stack stays up; BARSQL_E2E_MSSQL=1 cargo xtask e2e down
-           stops it.
+           frames with ffmpeg (FFMPEG swaps the binary). Copies it to docs/demo.mp4, with its chapter times in
+           docs/demo-chapters.json. The stack stays up; BARSQL_E2E_MSSQL=1 cargo xtask e2e down stops it.
 docs-images
            From the screenshots in docs/screenshots: 640, 800 and 1280px copies of each and a 1200 × 630 link
            preview.
@@ -219,10 +219,13 @@ fn demo_video() -> Result<(), String> {
     let output = ["-vf", filters, "-c:v", "libx264", "-preset", "slow", "-crf", "20", "-movflags", "+faststart"];
     run(&ffmpeg, &[&input[..], &output[..], &[&*encoded]].concat())?;
     println!("saved {encoded}");
-    // The landing page plays this copy.
+    // The landing page plays this copy, and its chapter chips start it at these times.
     let page = root.join("docs/demo.mp4");
     fs::copy(&video, &page).map_err(|e| format!("{}: {e}", page.display()))?;
     report(&page);
+    let chapters = root.join("docs/demo-chapters.json");
+    fs::copy(frames.join("chapters.json"), &chapters).map_err(|e| format!("{}: {e}", chapters.display()))?;
+    report(&chapters);
     Ok(())
 }
 

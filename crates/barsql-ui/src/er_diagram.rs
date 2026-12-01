@@ -20,7 +20,7 @@ use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Selectable, 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use self::layout::{BOX_W, ErTable, HEADER_H, Layout, ROW_H, Spot, arrange, find, key_count};
+use self::layout::{BOX_W, ErTable, HEADER_H, Layout, Spot, arrange, find, key_count};
 use self::search::Search;
 use self::zoom::Viewport;
 use crate::assets::icon_svg;
@@ -450,9 +450,11 @@ impl ErDiagram {
                 (false, true) => Some(Icon::new(Lucide::Link).size(ICON_XS).text_color(theme.primary)),
                 _ => None,
             };
+            // Rows share the box's height, so their rounding can't pile up.
             h_flex()
-                .h(rems(ROW_H))
-                .flex_none()
+                .debug_selector(move || format!("er-row-{ix}-{row}"))
+                .flex_1()
+                .min_h_0()
                 .px(rems(0.615))
                 .gap(rems(0.462))
                 .when(lit_rows.contains(&row), |el| el.bg(theme.primary.opacity(TINT)))

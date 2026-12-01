@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use barsql_core::{ColumnInfo, ConnectionConfig};
 use gpui_kit::component::Root;
+use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::{
     AppContext as _, Bounds, Entity, Modifiers, MouseButton, PinchEvent, Pixels, Point, ScrollDelta, ScrollEvent,
     TestAppContext, TouchPhase, VisualTestContext, point, px, size,
@@ -212,6 +213,45 @@ fn a_zoomed_in_diagram_scrolls_up_to_its_top(cx: &mut TestAppContext) {
     });
     let drawn = tables[0].origin;
     assert!((drawn - expected).x.abs() < px(1.) && (drawn - expected).y.abs() < px(1.), "{drawn:?}, not {expected:?}");
+}
+
+// A row's height alone rounds to whole pixels, an error that would build up down a long table.
+#[gpui_kit::test]
+fn a_long_tables_last_row_ends_at_its_box_at_any_zoom(cx: &mut TestAppContext) {
+    let columns = (0..40).map(|c| column(&format!("c{c}"), c == 0, None)).collect();
+    let (view, _, cx) = diagram(cx, vec![("wide".into(), columns)]);
+    for zoom in [0.67, 0.9, 1.1, 1.25] {
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.viewport.zoom_to(zoom, None, window.rem_size());
+                cx.notify();
+            })
+        });
+        let (table, last) = (bounds(cx, "er-table-0"), bounds(cx, "er-row-0-39"));
+        let gap = table.bottom() - px(1.) - last.bottom();
+        assert!(gap.abs() <= px(1.), "at {zoom} the last row ends {gap:?} above the box's bottom");
+    }
+}
+
+// The bars lie over the view's right and bottom edges while the pointer is on it.
+#[gpui_kit::test]
+fn scrolled_to_its_end_the_last_tables_stay_clear_of_the_bars(cx: &mut TestAppContext) {
+    let (view, _, cx) = diagram(cx, big());
+    view.update(cx, |view, cx| {
+        view.viewport.scroll.set_offset(point(px(-100_000.), px(-100_000.)));
+        cx.notify();
+    });
+    let (rightmost, lowest) = view.read_with(cx, |view, _| {
+        let boxes = &view.layout.boxes;
+        let last = |key: &dyn Fn(usize) -> f32| (0..boxes.len()).max_by(|a, b| key(*a).total_cmp(&key(*b))).unwrap();
+        (last(&|ix| boxes[ix].x), last(&|ix| boxes[ix].y + boxes[ix].h))
+    });
+    let table = |ix: usize| -> &'static str { format!("er-table-{ix}").leak() };
+    let area = bounds(cx, "er-diagram");
+    let (right, bottom) = (bounds(cx, table(rightmost)).right(), bounds(cx, table(lowest)).bottom());
+    let bar = Scrollbar::width();
+    assert!(area.right() - right >= bar, "{right:?} is under the bar from {:?}", area.right() - bar);
+    assert!(area.bottom() - bottom >= bar, "{bottom:?} is under the bar from {:?}", area.bottom() - bar);
 }
 
 #[gpui_kit::test]

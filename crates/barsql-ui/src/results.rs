@@ -523,7 +523,7 @@ impl ResultsPanel {
         self.show(ResultSetView { algebra: Some(graph), ..Default::default() }, cx);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "snapshot"))]
     pub(crate) fn algebra(&self) -> Option<&Entity<AlgebraGraph>> {
         self.sets.get(self.active)?.algebra.as_ref()
     }

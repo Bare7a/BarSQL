@@ -21,7 +21,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 pub(crate) use self::geometry::Place;
-use self::geometry::{CARD_W, Curve, HEADER_H, ROW_H, arrange, beside, card_height, curve, extent};
+use self::geometry::{CARD_W, Curve, HEADER_H, arrange, beside, card_height, curve, extent};
 use crate::er_diagram::zoom::{self, Viewport};
 use crate::form::{self, ToolButton as _};
 use crate::i18n::{t, t_with};
@@ -81,9 +81,9 @@ fn on_edit(
     }
 }
 
-// A card's row: a column, or a note in place of them.
+// A card's row: a column, or a note in place of them; rows share the card's height.
 fn card_row() -> Div {
-    h_flex().h(rems(ROW_H)).flex_none().px(rems(0.615)).gap(rems(0.462))
+    h_flex().flex_1().min_h_0().px(rems(0.615)).gap(rems(0.462))
 }
 
 pub enum BuilderEvent {
@@ -431,6 +431,19 @@ impl QueryBuilder {
         schema::get(cx, &self.connection.id)?.columns(schema, name).cloned()
     }
 
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn fitted(&self) -> bool {
+        self.fitted.is_some()
+    }
+
+    // The id a card's row for this column registers its name under, `("qb-column-name", id)`.
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn column_id(&self, table: &str, column: &str, cx: &App) -> Option<usize> {
+        let ix = self.design.tables.iter().position(|t| t.name == table)?;
+        let row = self.columns(ix, cx)?.iter().position(|c| c.name == column)?;
+        Some(ix * 10_000 + row)
+    }
+
     fn cards(&self, cx: &App) -> Cards {
         (0..self.design.tables.len())
             .map(|ix| {
@@ -581,8 +594,7 @@ impl QueryBuilder {
 
     fn fit(&mut self, rem: Pixels, cx: &App) {
         let (width, height) = extent(&self.places, &self.heights(cx));
-        let view = self.viewport.scroll.bounds().size;
-        self.viewport.zoom = zoom::fit(size(rem * width, rem * height), view);
+        self.viewport.zoom = zoom::fit(size(rem * width, rem * height), self.viewport.room());
         self.viewport.scroll.set_offset(point(px(0.), px(0.)));
     }
 
@@ -940,7 +952,16 @@ impl QueryBuilder {
             .hover(move |style| style.bg(hover))
             .drag_over::<LinkDrag>(|style, _, _, cx| style.bg(cx.theme().primary.opacity(0.2)))
             .child(mark)
-            .child(div().flex_1().min_w_0().truncate().child(column.name.clone()))
+            // Registered here, as the row's context menu takes no test support.
+            .child(
+                div()
+                    .id(("qb-column-name", ix * 10_000 + row))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(column.name.clone())
+                    .test_support(),
+            )
             .children(badge)
             .children(arrow)
             .when(filtered, |el| el.child(Icon::new(Lucide::Funnel).size(ICON_XS).text_color(theme.primary)))
@@ -1064,7 +1085,8 @@ impl QueryBuilder {
         if refit && !self.places.is_empty() {
             match view.width > px(0.) && view.height > px(0.) {
                 true => {
-                    self.viewport.zoom = zoom::fit(size(rem * width, rem * height), view).clamp(FIT_MIN, 1.);
+                    let room = self.viewport.room();
+                    self.viewport.zoom = zoom::fit(size(rem * width, rem * height), room).clamp(FIT_MIN, 1.);
                     if self.fitted.is_none() {
                         self.viewport.scroll.set_offset(point(px(0.), px(0.)));
                     }
@@ -1080,8 +1102,8 @@ impl QueryBuilder {
             }
         }
         // Never smaller than the view, so the cards stay put as it grows.
-        let scale = rem * self.viewport.zoom;
-        let (width, height) = (width.max(view.width / scale), height.max(view.height / scale));
+        let (scale, room) = (rem * self.viewport.zoom, self.viewport.room());
+        let (width, height) = (width.max(room.width / scale), height.max(room.height / scale));
         self.viewport.resize(width, height, false);
         if !cx.has_active_drag() {
             self.linking = None;
@@ -1125,7 +1147,7 @@ impl QueryBuilder {
                 this.linking = Some((event.drag(cx).0.clone(), event.event.position));
                 cx.notify();
             }))
-            .child(zoom::zoomed(self.viewport.zoom, content));
+            .child(zoom::stage(zoom::zoomed(self.viewport.zoom, content)));
         let (scroll, zoomed, dot) = (self.viewport.scroll.clone(), self.viewport.zoom, theme.border);
         let dots = canvas(
             |_, _, _| {},

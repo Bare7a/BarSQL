@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>BarSQL - A fast, local-first SQL workbench</title>
-  <meta name="description" content="BarSQL is a fast, local-first SQL workbench for PostgreSQL, MySQL / MariaDB, SQL Server, ClickHouse, Turso / libSQL and SQLite. Native, GPU-rendered and written in Rust, with an MCP server for AI assistants. No accounts, no telemetry." />
+  <meta name="description" content="BarSQL is a fast, local-first SQL workbench for PostgreSQL, MySQL / MariaDB, SQL Server, ClickHouse, Turso / libSQL and SQLite. Native, GPU-rendered and written in Rust, with a visual query builder and an MCP server for AI assistants. No accounts, no telemetry." />
   <link rel="canonical" href="https://barsql.bare7a.eu/" />
   <meta name="theme-color" content="#09090b" media="(prefers-color-scheme: dark)" />
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
@@ -12,7 +12,7 @@
   <meta property="og:site_name" content="BarSQL" />
   <meta property="og:url" content="https://barsql.bare7a.eu/" />
   <meta property="og:title" content="BarSQL - A fast, local-first SQL workbench" />
-  <meta property="og:description" content="Work with PostgreSQL, MySQL / MariaDB, SQL Server, ClickHouse, Turso / libSQL and SQLite in one fast, native desktop app that runs entirely on your machine." />
+  <meta property="og:description" content="Write, run and visually build queries for PostgreSQL, MySQL / MariaDB, SQL Server, ClickHouse, Turso / libSQL and SQLite in one fast, native desktop app that runs entirely on your machine." />
   <meta property="og:image" content="https://barsql.bare7a.eu/preview.jpg" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
@@ -119,6 +119,16 @@
             <span class="demo-play"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-play"/></svg>Watch the demo</span>
           </button>
         </div>
+        <nav class="chapters" aria-label="Demo chapters">
+          <span class="chapters-label"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-play"/></svg>Jump to</span>
+          <button type="button" class="chapter" data-chapter="plans">Query plans</button>
+          <button type="button" class="chapter" data-chapter="algebra">Relational algebra</button>
+          <button type="button" class="chapter" data-chapter="builder">Query builder</button>
+          <button type="button" class="chapter" data-chapter="data">Table data</button>
+          <button type="button" class="chapter" data-chapter="schema">Schema</button>
+          <button type="button" class="chapter" data-chapter="import">Import and export</button>
+          <button type="button" class="chapter" data-chapter="engines">Engines</button>
+        </nav>
       </div>
     </div>
   </section>
@@ -184,6 +194,27 @@
             <a class="tour-more" href="https://github.com/Bare7a/BarSQL/blob/master/guide/editor.md" target="_blank" rel="noopener">More about the SQL editor<svg class="icon" aria-hidden="true"><use href="icons.svg#i-chevron-right"/></svg></a>
           </div>
         </article>
+        <article class="tour-card" id="tour-builder">
+          <div class="tour-media">
+            <span class="eyebrow">Query builder</span>
+            <button type="button" class="shot" data-shot="15" data-caption="Query builder" aria-label="View the query builder screenshot full size">
+              <img src="screenshots/15-640.webp" srcset="screenshots/15-640.webp 640w, screenshots/15-800.webp 800w, screenshots/15-1280.webp 1280w, screenshots/15.webp 1920w"
+                sizes="(min-width: 1001px) 540px, calc(100vw - 72px)" width="1920" height="1080" loading="lazy" decoding="async"
+                alt="A query on a builder canvas: three tables joined on their keys, its columns, grouping and sort in a panel, and its rows below" />
+            </button>
+          </div>
+          <div class="tour-text">
+            <h3>Build a query without writing a <code>JOIN</code></h3>
+            <p>Drag tables onto a canvas and they join on their foreign keys. Click the columns you want, right-click one to count, sum or sort by it, and the SQL is written in your engine's dialect as you go.</p>
+            <ul class="ticks">
+              <li>Open any <code>SELECT</code> from the editor and it comes apart onto the canvas</li>
+              <li>Filters, grouping, sorting and limits in a panel beside the tables</li>
+              <li>Switch between Builder and SQL: edit either and the other follows</li>
+              <li>Run, Explain and relational algebra work on the canvas too</li>
+            </ul>
+            <a class="tour-more" href="https://github.com/Bare7a/BarSQL/blob/master/guide/editor.md#-query-builder" target="_blank" rel="noopener">More about the query builder<svg class="icon" aria-hidden="true"><use href="icons.svg#i-chevron-right"/></svg></a>
+          </div>
+        </article>
         <article class="tour-card" id="tour-plans">
           <div class="tour-media">
             <span class="eyebrow">Plan viewer</span>
@@ -203,6 +234,27 @@
               <li>Analyzing a write always rolls it back, so nothing lands</li>
             </ul>
             <a class="tour-more" href="https://github.com/Bare7a/BarSQL/blob/master/guide/editor.md#-query-plan-viewer" target="_blank" rel="noopener">More about the plan viewer<svg class="icon" aria-hidden="true"><use href="icons.svg#i-chevron-right"/></svg></a>
+          </div>
+        </article>
+        <article class="tour-card" id="tour-algebra">
+          <div class="tour-media">
+            <span class="eyebrow">Relational algebra</span>
+            <button type="button" class="shot" data-shot="16" data-caption="Relational algebra" aria-label="View the relational algebra screenshot full size">
+              <img src="screenshots/16-640.webp" srcset="screenshots/16-640.webp 640w, screenshots/16-800.webp 800w, screenshots/16-1280.webp 1280w, screenshots/16.webp 1920w"
+                sizes="(min-width: 1001px) 540px, calc(100vw - 72px)" width="1920" height="1080" loading="lazy" decoding="async"
+                alt="The same query drawn as a tree of relational algebra operators, with a join's text marked in the editor above" />
+            </button>
+          </div>
+          <div class="tour-text">
+            <h3>Read a query as relational algebra</h3>
+            <p>Any <code>SELECT</code> as a tree of σ, π, ⋈ and γ boxes, read in your engine's dialect without running it. Click a box and the text it came from lights up in the query.</p>
+            <ul class="ticks">
+              <li>Joins name their kind and condition, and each <code>AND</code> of a filter gets its own row</li>
+              <li>Hover a box for the columns that come out of it</li>
+              <li>CTEs, subqueries and set operations, each drawn where it's used</li>
+              <li>Search, zoom and pan as in the ER diagram, and save the graph as SVG</li>
+            </ul>
+            <a class="tour-more" href="https://github.com/Bare7a/BarSQL/blob/master/guide/editor.md#-relational-algebra-graph" target="_blank" rel="noopener">More about relational algebra<svg class="icon" aria-hidden="true"><use href="icons.svg#i-chevron-right"/></svg></a>
           </div>
         </article>
         <article class="tour-card" id="tour-data">
@@ -437,6 +489,8 @@ run_change        changes you allow</code></pre>
                   <tr><th scope="row">System views</th><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td><td class="no"><span aria-hidden="true">–</span><span class="sr-only">No</span></td><td class="no"><span aria-hidden="true">–</span><span class="sr-only">No</span></td></tr>
                   <tr><th scope="row">Query plan tree</th><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td></tr>
                   <tr><th scope="row">Measured plans (explain analyze)</th><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td><td class="no"><span aria-hidden="true">–</span><span class="sr-only">No</span></td><td class="no"><span aria-hidden="true">–</span><span class="sr-only">No</span></td><td class="no"><span aria-hidden="true">–</span><span class="sr-only">No</span></td></tr>
+                  <tr><th scope="row">Query builder</th><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td></tr>
+                  <tr><th scope="row">Relational algebra graph</th><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td></tr>
                   <tr><th scope="row">Copy DDL and table backups</th><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td></tr>
                   <tr><th scope="row">AI assistants (MCP)</th><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><sup>4</sup><span class="sr-only">Yes, with a read-only login</span></td><td class="yes"><span class="sr-only">Yes</span></td><td class="yes"><sup>4</sup><span class="sr-only">Yes, with a read-only token</span></td><td class="yes"><span class="sr-only">Yes</span></td></tr>
                 </tbody>
@@ -468,8 +522,10 @@ run_change        changes you allow</code></pre>
         <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-activity"/></svg></span><h3>Streaming results</h3><p>Rows render as the driver yields them, in a virtualized grid that scrolls smoothly through thousands of rows.</p></article>
         <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-chart-column"/></svg></span><h3>Quick charts</h3><p>Plot a result as bars or lines: pick the labels and up to five value columns, summed, counted or averaged.</p></article>
         <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-route"/></svg></span><h3>Query plan viewer</h3><p>Estimated or measured plans as one tree on every engine, with heat bars and flagged estimates. Type <code>EXPLAIN</code> yourself and it opens there too.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-blocks"/></svg></span><h3>Visual query builder</h3><p>Tables as cards joined on their keys, columns picked with a click, aggregates and filters in a panel, and the SQL in your engine's dialect, editable either way.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-sigma"/></svg></span><h3>Relational algebra</h3><p>Any <code>SELECT</code> as a tree of σ, π, ⋈ and γ boxes, read without running it. Click a box to find its text in the query.</p></article>
         <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-gauge"/></svg></span><h3>System views</h3><p>Activity, blocking, sessions and running queries, or a table's statistics, index usage, parts and merges, each in a tab you can tweak.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-folder-tree"/></svg></span><h3>Schema explorer</h3><p>Tables, views, columns, indexes, constraints, triggers and functions, with type and key icons, instant search and a row count that needs no tab.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-folder-tree"/></svg></span><h3>Schema explorer</h3><p>Tables, views, columns, indexes, constraints, triggers and functions, with type and key icons, instant search, schema filters and a row count that needs no tab.</p></article>
         <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-network"/></svg></span><h3>ER diagrams and compare</h3><p>Every table and key of a schema in a diagram you can pan, zoom and search, and a compare with another schema that writes the sync script.</p></article>
         <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-table-properties"/></svg></span><h3>Structure editor</h3><p>Edit columns, indexes, foreign keys and checks, or design a new table. The exact SQL shows as you go, in a script your engine can apply safely.</p></article>
         <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-wrench"/></svg></span><h3>Schema changes</h3><p>Rename, truncate and drop from the tree. Each dialog shows the exact SQL for your engine, with Cascade on PostgreSQL.</p></article>
@@ -479,9 +535,10 @@ run_change        changes you allow</code></pre>
         <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-file-up"/></svg></span><h3>CSV, JSON and SQL import</h3><p>Delimited files and JSON, arrays or JSON Lines, with a preview, column mapping and inferred types, or a <code>.sql</code> script run statement by statement.</p></article>
         <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-file-down"/></svg></span><h3>One-click export</h3><p>Text, CSV, JSON, Markdown or SQL <code>INSERT</code> written for your engine, for all or the selected rows, to the clipboard or a file.</p></article>
         <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-bookmark"/></svg></span><h3>Saved queries and history</h3><p>Save and reuse queries with unsaved-change tracking, plus per-connection history with status and duration, filterable to failed runs.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-folder-git-2"/></svg></span><h3>Shared query folders</h3><p>Link a folder of <code>.sql</code> files, such as a Git repo's, and its queries list beside your own. BarSQL writes the files; Git shares them.</p></article>
         <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-shield-check"/></svg></span><h3>Safety nets</h3><p>Ask before changes on production connections, a check before an <code>UPDATE</code> or <code>DELETE</code> without <code>WHERE</code>, and read-only mode the server enforces too, where it can.</p></article>
         <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-key-round"/></svg></span><h3>SSH tunnel</h3><p>Reach a database only its bastion can see, with a key, a password or ssh-agent, and host keys checked against <code>known_hosts</code>.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-plug"/></svg></span><h3>Connection manager</h3><p>Folders, tab colors, read-only mode and a database list fetched from the server, plus SQL Server named instances and Turso tokens.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-plug"/></svg></span><h3>Connection manager</h3><p>Folders, tab colors, read-only mode, and a database list fetched from the server or every database under one connection, plus SQL Server named instances and Turso tokens.</p></article>
         <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-puzzle"/></svg></span><h3>SQLite extensions</h3><p>Load extensions such as cr-sqlite into a connection each time it opens. Their functions complete and show on hover, and Test says why a file didn't load.</p></article>
         <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-keyboard"/></svg></span><h3>Keyboard-first</h3><p>Quick Search jumps to tabs, tables, saved queries and connections, and the command palette runs any command, with its shortcut. Shortcuts are remappable.</p></article>
         <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-languages"/></svg></span><h3>Instant and polished</h3><p>21 themes, from VS Code and Catppuccin to Dracula and Nord, or your own, following the system if you like. English, Deutsch, Български and Español, no animations in the way, and your window restored where you left it.</p></article>
@@ -498,6 +555,7 @@ run_change        changes you allow</code></pre>
         <p>Click a screenshot to see it full size, then use the arrow keys to browse.</p>
       </header>
       <div class="gallery">
+        <figure><button type="button" class="shot" data-shot="2" data-caption="Transactions &amp; multiple results"><img src="screenshots/2-640.webp" srcset="screenshots/2-640.webp 640w, screenshots/2-800.webp 800w, screenshots/2-1280.webp 1280w" sizes="(min-width: 1160px) 263px, (min-width: 1101px) calc((100vw - 108px) / 4), (min-width: 641px) calc((100vw - 88px) / 3), calc((100vw - 44px) / 2)" width="1920" height="1080" loading="lazy" decoding="async" alt="A transaction with two inserts, each with its own result tab" /></button><figcaption>Transactions &amp; multiple results</figcaption></figure>
         <figure><button type="button" class="shot" data-shot="4" data-caption="Cell editor"><img src="screenshots/4-640.webp" srcset="screenshots/4-640.webp 640w, screenshots/4-800.webp 800w, screenshots/4-1280.webp 1280w" sizes="(min-width: 1160px) 263px, (min-width: 1101px) calc((100vw - 108px) / 4), (min-width: 641px) calc((100vw - 88px) / 3), calc((100vw - 44px) / 2)" width="1920" height="1080" loading="lazy" decoding="async" alt="The cell editor showing a JSON value" /></button><figcaption>Cell editor</figcaption></figure>
         <figure><button type="button" class="shot" data-shot="5" data-caption="Grid"><img src="screenshots/5-640.webp" srcset="screenshots/5-640.webp 640w, screenshots/5-800.webp 800w, screenshots/5-1280.webp 1280w" sizes="(min-width: 1160px) 263px, (min-width: 1101px) calc((100vw - 108px) / 4), (min-width: 641px) calc((100vw - 88px) / 3), calc((100vw - 44px) / 2)" width="1920" height="1080" loading="lazy" decoding="async" alt="A range of cells selected in the grid, with the copy formats" /></button><figcaption>Grid</figcaption></figure>
         <figure><button type="button" class="shot" data-shot="6" data-caption="Export"><img src="screenshots/6-640.webp" srcset="screenshots/6-640.webp 640w, screenshots/6-800.webp 800w, screenshots/6-1280.webp 1280w" sizes="(min-width: 1160px) 263px, (min-width: 1101px) calc((100vw - 108px) / 4), (min-width: 641px) calc((100vw - 88px) / 3), calc((100vw - 44px) / 2)" width="1920" height="1080" loading="lazy" decoding="async" alt="The export dialog for the selected rows and columns" /></button><figcaption>Export</figcaption></figure>
@@ -509,7 +567,10 @@ run_change        changes you allow</code></pre>
         <figure><button type="button" class="shot" data-shot="12" data-caption="Structure editor"><img src="screenshots/12-640.webp" srcset="screenshots/12-640.webp 640w, screenshots/12-800.webp 800w, screenshots/12-1280.webp 1280w" sizes="(min-width: 1160px) 263px, (min-width: 1101px) calc((100vw - 108px) / 4), (min-width: 641px) calc((100vw - 88px) / 3), calc((100vw - 44px) / 2)" width="1920" height="1080" loading="lazy" decoding="async" alt="A table's Structure tab with changes staged above the SQL they run" /></button><figcaption>Structure editor</figcaption></figure>
         <figure><button type="button" class="shot" data-shot="13" data-caption="ER diagram"><img src="screenshots/13-640.webp" srcset="screenshots/13-640.webp 640w, screenshots/13-800.webp 800w, screenshots/13-1280.webp 1280w" sizes="(min-width: 1160px) 263px, (min-width: 1101px) calc((100vw - 108px) / 4), (min-width: 641px) calc((100vw - 88px) / 3), calc((100vw - 44px) / 2)" width="1920" height="1080" loading="lazy" decoding="async" alt="A schema's ER diagram with one table's keys lit" /></button><figcaption>ER diagram</figcaption></figure>
         <figure><button type="button" class="shot" data-shot="14" data-caption="Quick charts"><img src="screenshots/14-640.webp" srcset="screenshots/14-640.webp 640w, screenshots/14-800.webp 800w, screenshots/14-1280.webp 1280w" sizes="(min-width: 1160px) 263px, (min-width: 1101px) calc((100vw - 108px) / 4), (min-width: 641px) calc((100vw - 88px) / 3), calc((100vw - 44px) / 2)" width="1920" height="1080" loading="lazy" decoding="async" alt="A result plotted as grouped bars" /></button><figcaption>Quick charts</figcaption></figure>
-        <figure><button type="button" class="shot" data-shot="15" data-caption="Appearance"><img src="screenshots/15-640.webp" srcset="screenshots/15-640.webp 640w, screenshots/15-800.webp 800w, screenshots/15-1280.webp 1280w" sizes="(min-width: 1160px) 263px, (min-width: 1101px) calc((100vw - 108px) / 4), (min-width: 641px) calc((100vw - 88px) / 3), calc((100vw - 44px) / 2)" width="1920" height="1080" loading="lazy" decoding="async" alt="The light theme with the View menu open" /></button><figcaption>Appearance</figcaption></figure>
+        <figure><button type="button" class="shot" data-shot="15" data-caption="Query builder"><img src="screenshots/15-640.webp" srcset="screenshots/15-640.webp 640w, screenshots/15-800.webp 800w, screenshots/15-1280.webp 1280w" sizes="(min-width: 1160px) 263px, (min-width: 1101px) calc((100vw - 108px) / 4), (min-width: 641px) calc((100vw - 88px) / 3), calc((100vw - 44px) / 2)" width="1920" height="1080" loading="lazy" decoding="async" alt="A query's tables joined on a builder canvas, with its rows below" /></button><figcaption>Query builder</figcaption></figure>
+        <figure><button type="button" class="shot" data-shot="16" data-caption="Relational algebra"><img src="screenshots/16-640.webp" srcset="screenshots/16-640.webp 640w, screenshots/16-800.webp 800w, screenshots/16-1280.webp 1280w" sizes="(min-width: 1160px) 263px, (min-width: 1101px) calc((100vw - 108px) / 4), (min-width: 641px) calc((100vw - 88px) / 3), calc((100vw - 44px) / 2)" width="1920" height="1080" loading="lazy" decoding="async" alt="A query drawn as relational algebra, with a join marked in the SQL" /></button><figcaption>Relational algebra</figcaption></figure>
+        <figure><button type="button" class="shot" data-shot="17" data-caption="Schema compare"><img src="screenshots/17-640.webp" srcset="screenshots/17-640.webp 640w, screenshots/17-800.webp 800w, screenshots/17-1280.webp 1280w" sizes="(min-width: 1160px) 263px, (min-width: 1101px) calc((100vw - 108px) / 4), (min-width: 641px) calc((100vw - 88px) / 3), calc((100vw - 44px) / 2)" width="1920" height="1080" loading="lazy" decoding="async" alt="Two schemas compared, with the tables and columns that differ" /></button><figcaption>Schema compare</figcaption></figure>
+        <figure><button type="button" class="shot" data-shot="18" data-caption="Appearance"><img src="screenshots/18-640.webp" srcset="screenshots/18-640.webp 640w, screenshots/18-800.webp 800w, screenshots/18-1280.webp 1280w" sizes="(min-width: 1160px) 263px, (min-width: 1101px) calc((100vw - 108px) / 4), (min-width: 641px) calc((100vw - 88px) / 3), calc((100vw - 44px) / 2)" width="1920" height="1080" loading="lazy" decoding="async" alt="The light theme with the View menu open" /></button><figcaption>Appearance</figcaption></figure>
       </div>
     </div>
   </section>
@@ -528,6 +589,8 @@ run_change        changes you allow</code></pre>
               <div><dt>Run all statements</dt><dd><kbd data-mod>Ctrl</kbd><kbd>Shift</kbd><kbd>Enter</kbd></dd></div>
               <div><dt>Explain the query plan</dt><dd><kbd data-mod>Ctrl</kbd><kbd>Shift</kbd><kbd>E</kbd></dd></div>
               <div><dt>Explain analyze</dt><dd><kbd data-mod>Ctrl</kbd><kbd>Shift</kbd><kbd>A</kbd></dd></div>
+              <div><dt>Query builder, or its SQL</dt><dd><kbd data-mod>Ctrl</kbd><kbd>Shift</kbd><kbd>B</kbd></dd></div>
+              <div><dt>Relational algebra graph</dt><dd><kbd data-mod>Ctrl</kbd><kbd>Shift</kbd><kbd>R</kbd></dd></div>
               <div><dt>Go to definition</dt><dd><kbd>F12</kbd></dd></div>
               <div><dt>Go to line</dt><dd><kbd>Ctrl</kbd><kbd>G</kbd></dd></div>
               <div><dt>Add a cursor at the next occurrence</dt><dd><kbd data-mod>Ctrl</kbd><kbd>D</kbd></dd></div>
@@ -549,7 +612,8 @@ run_change        changes you allow</code></pre>
         <h2>Portable by design</h2>
         <p>
                   Everything lives in one <code>BarSQL-data</code> folder next to the app (beside the <code>.app</code> on macOS):
-                  connections, the editor session, history, saved queries and settings. Move both to a USB stick, a network
+                  connections, the editor session, history, saved queries, linked shared folders, settings and your own
+                  themes. Move both to a USB stick, a network
                   drive or another computer and pick up where you left off.
                 </p>
         <p>
@@ -564,7 +628,9 @@ BarSQL-data/
   editor_session.json
   query_history.json
   saved_queries.json
-  settings.json</code></pre>
+  settings.json
+  shared_folders.json
+  themes/</code></pre>
       </div>
     </div>
   </section>

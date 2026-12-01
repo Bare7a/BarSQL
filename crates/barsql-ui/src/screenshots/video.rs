@@ -19,14 +19,14 @@ use image::{ExtendedColorType, ImageEncoder as _, RgbaImage, imageops};
 
 use barsql_core::{ConnectionConfig, DriverType};
 
-use super::script::{CHART_SQL, IMPORT_CSV, PLAN_SQL, Res, Robot, SIZE, WAIT};
+use super::script::{CHART_SQL, IMPORT_JSON, PLAN_SQL, Res, Robot, SIZE, WAIT, diff_view, graph};
 use crate::assets::{LOGO, vector_img};
 use crate::connection_dialog::{self, ConnectionForm};
 use crate::i18n::t;
 use crate::import_dialog::{self, ImportDialog};
 use crate::plan_view::PlanView;
+use crate::query_builder::QueryBuilder;
 use crate::query_tab::{self, QueryTab};
-use crate::schema_diff_view::{self, SchemaDiffView};
 use crate::schema_objects::Group;
 use crate::workspace::Workspace;
 use crate::{state, theme};
@@ -431,16 +431,26 @@ async fn save(cx: &mut AsyncApp, config: ConnectionConfig, seed: Option<&'static
     }
 }
 
-// The landing page's sections in its order, but with the chart before editing rows to keep the query tab together.
+// The landing page's sections in its order, but with the plan, algebra and builder on one query, and the chart before
+// editing rows to keep the query tab together. Chapters are the landing page's chips.
 async fn tour(cam: &Camera<'_>, cx: &mut AsyncApp) -> Res<()> {
     sql(cam, cx).await?;
+    cam.chapter("plans");
     plan(cam, cx).await?;
+    cam.chapter("algebra");
+    algebra(cam, cx).await?;
+    cam.chapter("builder");
+    builder(cam, cx).await?;
     chart(cam, cx).await?;
     search(cam, cx).await?;
+    cam.chapter("data");
     edit(cam, cx).await?;
+    cam.chapter("schema");
     schema(cam, cx).await?;
     structure(cam, cx).await?;
+    cam.chapter("import");
     data(cam, cx).await?;
+    cam.chapter("engines");
     engines(cam, cx).await?;
     end(cam, cx).await
 }
@@ -493,6 +503,57 @@ async fn plan(cam: &Camera<'_>, cx: &mut AsyncApp) -> Res<()> {
     let hottest = hottest.ok_or("the plan has no hottest step")?;
     cam.click_on(cx, SharedString::from(format!("plan-node-{hottest}"))).await?;
     cam.hold(cx, 1800).await
+}
+
+async fn algebra(cam: &Camera<'_>, cx: &mut AsyncApp) -> Res<()> {
+    cam.caption_over_results(cx, "Read any query as relational algebra");
+    cam.click_on(cx, "explain-menu").await?;
+    cam.hold(cx, 500).await?;
+    let algebra = label(cx, "algebra.title");
+    cam.pick(cx, &algebra).await?;
+    cam.until(cx, "the graph", |workspace, _, cx| graph(workspace, cx).is_some()).await?;
+    cam.hold(cx, 900).await?;
+    let join = cam.robot.act(cx, |workspace, _, cx| graph(workspace, cx)?.read(cx).join_index())?;
+    cam.click_on(cx, ("ra-node", join.ok_or("the graph has no join")?)).await?;
+    cam.hold(cx, 1800).await
+}
+
+// The same query on a canvas: its sum of views made a MAX, run, then the SQL it wrote.
+async fn builder(cam: &Camera<'_>, cx: &mut AsyncApp) -> Res<()> {
+    cam.caption(cx, Some("Open any query in a visual builder"));
+    cam.click_on(cx, "open-builder").await?;
+    cam.until(cx, "the builder", |workspace, _, cx| builder_of(workspace, cx).is_some()).await?;
+    cam.hold(cx, 1200).await?;
+    let views =
+        cam.robot.act(cx, |workspace, _, cx| builder_of(workspace, cx)?.read(cx).column_id("posts", "views", cx))?;
+    let views = cam.robot.center(cx, ("qb-column-name", views.ok_or("no views row on the posts card")?))?;
+    cam.press(cx, views, MouseButton::Right, 1).await?;
+    cam.hold(cx, 500).await?;
+    // Across into the submenu before down, as View > Theme in `end`.
+    let aggregate = label(cx, "queryBuilder.aggregate");
+    let aggregate = cam.menu_item(cx, &aggregate)?;
+    cam.glide(cx, aggregate).await?;
+    cam.hold(cx, 400).await?;
+    let max = cam.menu_item(cx, "MAX")?;
+    cam.glide(cx, point(max.x, aggregate.y)).await?;
+    cam.press(cx, max, MouseButton::Left, 1).await?;
+    cam.hold(cx, 900).await?;
+    cam.click_on(cx, "run").await?;
+    cam.until(cx, "the builder's rows", |workspace, _, cx| {
+        workspace.read(cx).active_grid(cx).is_some_and(|grid| grid.read(cx).rows_shown() > 0)
+    })
+    .await?;
+    cam.hold(cx, 1000).await?;
+    cam.caption(cx, Some("Then read the SQL it writes"));
+    cam.click_on(cx, "view-sql").await?;
+    cam.hold(cx, 1800).await?;
+    cam.caption(cx, None);
+    // Off camera, so the tour's later tab clicks find the tabs they expect.
+    cam.robot.workspace(cx, |workspace, window, cx| workspace.close_active(window, cx))?;
+    cam.robot
+        .settle(cx, "the query tab", |workspace, _, cx| workspace.read(cx).active_title(cx) == "Query 1 · Forum")
+        .await?;
+    cam.crossfade(cx).await
 }
 
 async fn chart(cam: &Camera<'_>, cx: &mut AsyncApp) -> Res<()> {
@@ -694,22 +755,21 @@ async fn data(cam: &Camera<'_>, cx: &mut AsyncApp) -> Res<()> {
     cam.mimic(cx, browse).await?;
     cam.robot.act(cx, |_, window, cx| {
         let dialog = importer(cx)?;
-        dialog.update(cx, |dialog, cx| dialog.choose(IMPORT_CSV.into(), window, cx));
+        dialog.update(cx, |dialog, cx| dialog.choose(IMPORT_JSON.into(), window, cx));
         Some(())
     })?;
-    cam.robot
-        .settle(cx, "the CSV preview", |_, _, cx| importer(cx).is_some_and(|dialog| dialog.read(cx).preview_loaded()))
+    cam.caption(cx, Some("Import CSV or JSON into any table"));
+    cam.until(cx, "the JSON preview", |_, _, cx| importer(cx).is_some_and(|dialog| dialog.read(cx).preview_loaded()))
         .await?;
-    // Columns shows where each of the file's columns goes.
-    let columns = cam.robot.center(cx, ("import-step", 2usize))?;
-    cam.mimic(cx, columns).await?;
-    cam.robot.act(cx, |_, _, cx| {
-        importer(cx)?.update(cx, |dialog, cx| dialog.show_columns(cx));
-        Some(())
-    })?;
-    // Once the columns show, so the caption starts beside them.
-    cam.caption(cx, Some("Import a CSV into any table"));
-    cam.hold(cx, 2200).await?;
+    cam.hold(cx, 700).await?;
+    // Next through Preview and Columns to the summary, then the run itself.
+    for hold in [1200, 1200, 800] {
+        cam.click_on(cx, "import-next").await?;
+        cam.hold(cx, hold).await?;
+    }
+    cam.click_on(cx, "import-run").await?;
+    cam.until(cx, "the import", |_, _, cx| importer(cx).is_some_and(|dialog| dialog.read(cx).finished())).await?;
+    cam.hold(cx, 1500).await?;
     cam.caption(cx, None);
     cam.click_on(cx, "import-dismiss").await?;
     cam.until(cx, "the dialog to close", |_, window, cx| !window.has_active_dialog(cx)).await?;
@@ -1026,10 +1086,6 @@ fn form(cx: &App) -> Option<Entity<ConnectionForm>> {
     cx.try_global::<connection_dialog::Opened>().and_then(|opened| opened.0.upgrade())
 }
 
-fn diff_view(cx: &App) -> Option<Entity<SchemaDiffView>> {
-    cx.try_global::<schema_diff_view::Opened>().and_then(|opened| opened.0.upgrade())
-}
-
 fn listed(workspace: &Entity<Workspace>, cx: &App, id: &str) -> bool {
     let tree = workspace.read(cx).sidebar().read(cx).panels().0;
     tree.read(cx).listed().iter().any(|(row, ..)| row == id)
@@ -1051,8 +1107,11 @@ fn blend(from: &RgbaImage, to: &RgbaImage, amount: f32) -> RgbaImage {
 
 // Loading states the camera doesn't film.
 fn loading(workspace: &Entity<Workspace>, _: &mut Window, cx: &mut App) -> bool {
+    let unfitted = graph(workspace, cx).is_some_and(|graph| !graph.read(cx).fitted())
+        || builder_of(workspace, cx).is_some_and(|builder| !builder.read(cx).fitted());
     let workspace = workspace.read(cx);
-    workspace.query_tab().is_some_and(|tab| !tab.read(cx).idle(cx))
+    unfitted
+        || workspace.query_tab().is_some_and(|tab| !tab.read(cx).idle(cx))
         || workspace.table_tab().is_some_and(|tab| !tab.read(cx).idle())
         || workspace.diagram_tab().is_some_and(|diagram| !diagram.read(cx).fitted())
         || workspace.structure_tab().is_some_and(|tab| !tab.read(cx).editable())
@@ -1083,6 +1142,11 @@ fn importer(cx: &App) -> Option<Entity<ImportDialog>> {
     cx.try_global::<import_dialog::Opened>().and_then(|opened| opened.0.upgrade())
 }
 
+// The active tab's builder, while it shows its canvas or its SQL.
+fn builder_of(workspace: &Entity<Workspace>, cx: &App) -> Option<Entity<QueryBuilder>> {
+    workspace.read(cx).query_tab()?.read(cx).builder()
+}
+
 // The robot at a viewer's pace, recording each frame with how long it shows.
 struct Camera<'a> {
     robot: &'a Robot,
@@ -1106,6 +1170,11 @@ impl<'a> Camera<'a> {
 
     fn stage(&self, cx: &mut AsyncApp, f: impl FnOnce(&mut Stage)) {
         cx.update(|cx| f(cx.default_global::<Stage>()));
+    }
+
+    // Where the landing page's chip with this id starts the video.
+    fn chapter(&self, id: &'static str) {
+        self.recorder.borrow_mut().chapter(id);
     }
 
     fn caption(&self, cx: &mut AsyncApp, text: Option<&'static str>) {
@@ -1455,6 +1524,7 @@ struct Recorder {
     dir: PathBuf,
     shown: Vec<Duration>,
     elapsed: Duration,
+    chapters: Vec<(&'static str, Duration)>,
     last: Option<Arc<RgbaImage>>,
     jobs: Option<SyncSender<(PathBuf, Arc<RgbaImage>)>>,
     writers: Vec<JoinHandle<Res<()>>>,
@@ -1472,7 +1542,12 @@ impl Recorder {
             })
             .collect();
         let dir = dir.to_path_buf();
-        Ok(Self { dir, shown: Vec::new(), elapsed: Duration::ZERO, last: None, jobs: Some(jobs), writers })
+        let (shown, chapters) = (Vec::new(), Vec::new());
+        Ok(Self { dir, shown, elapsed: Duration::ZERO, chapters, last: None, jobs: Some(jobs), writers })
+    }
+
+    fn chapter(&mut self, id: &'static str) {
+        self.chapters.push((id, self.elapsed));
     }
 
     fn add(&mut self, image: RgbaImage, shown: Duration) -> Res<()> {
@@ -1517,6 +1592,15 @@ impl Recorder {
         list.push_str(&file(count));
         let path = self.dir.join("frames.ffconcat");
         std::fs::write(&path, list).map_err(|error| format!("{}: {error}", path.display()))?;
+        // The video's own clock, so the seconds match the MP4's.
+        let chapters: Vec<serde_json::Value> = self
+            .chapters
+            .iter()
+            .map(|(id, at)| serde_json::json!({ "id": id, "t": (at.as_secs_f64() * 10.).round() / 10. }))
+            .collect();
+        let path = self.dir.join("chapters.json");
+        let json = serde_json::to_string_pretty(&chapters).map_err(|error| error.to_string())?;
+        std::fs::write(&path, json + "\n").map_err(|error| format!("{}: {error}", path.display()))?;
         Ok(self.elapsed)
     }
 }

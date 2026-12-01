@@ -616,7 +616,10 @@ impl Design {
             (Operand::Aggregate { of: Some(c), .. }, None) => Operand::Column(c),
             _ => return,
         };
-        *value = next;
+        // An aggregated column stops grouping, unless another item still picks it.
+        if let Operand::Column(c) = std::mem::replace(value, next) {
+            self.group_by.retain(|key| !matches!(key, Operand::Column(k) if k.same(&c)));
+        }
         self.regroup(was);
     }
 

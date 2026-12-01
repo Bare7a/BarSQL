@@ -362,6 +362,21 @@ fn an_aggregate_groups_the_rest_and_letting_go_ungroups_them() {
     assert_eq!(render(&design, &Postgres).lines().next(), Some("SELECT COUNT(*), status, total"));
 }
 
+#[test]
+fn a_column_made_an_aggregate_stops_grouping() {
+    let mut design = read("SELECT status, total, COUNT(*) FROM orders GROUP BY status, total", &Postgres);
+    design.set_aggregate(1, Some(Aggregate::Sum));
+    assert_eq!(design.group_by, [Operand::Column(col(0, "status"))]);
+    let mut design = read("SELECT status, COUNT(*) FROM orders GROUP BY status", &Postgres);
+    design.toggle_column(col(0, "total"));
+    design.set_aggregate(2, Some(Aggregate::Avg));
+    let want = "SELECT status, COUNT(*), AVG(total)\nFROM orders\nGROUP BY status";
+    assert_eq!(render(&design, &Postgres), want, "picked first, as a column's Aggregate menu does");
+    let mut design = read("SELECT total, total AS again, COUNT(*) FROM orders GROUP BY total", &Postgres);
+    design.set_aggregate(0, Some(Aggregate::Max));
+    assert_eq!(design.group_by, [Operand::Column(col(0, "total"))], "another item still picks it");
+}
+
 // Any aggregate groups, one inside SQL or only in HAVING too; a window function doesn't.
 #[test]
 fn grouping_follows_every_aggregate_the_query_has() {

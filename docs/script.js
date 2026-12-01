@@ -80,24 +80,54 @@ async function pointDownloadAtVisitor() {
   }
 }
 
-// The hero's screenshot swaps in the demo video on click, so none of it loads before.
+// The hero's screenshot swaps in the demo video on click, so none of it loads before. Each chip below starts it at
+// its chapter, at the time the video's recording wrote down.
 function setUpDemo() {
   const button = document.getElementById("demo");
   if (!button) return;
-  button.addEventListener("click", () => {
-    const video = document.createElement("video");
-    video.className = "demo-video";
-    video.src = button.dataset.video;
-    video.poster = button.querySelector("img").currentSrc;
-    video.width = 1920;
-    video.height = 1080;
-    video.controls = true;
-    video.autoplay = true;
-    video.playsInline = true;
-    video.setAttribute("aria-label", "BarSQL demo video");
-    button.replaceWith(video);
+  let video = null;
+
+  const start = (at) => {
+    if (!video) {
+      video = document.createElement("video");
+      video.className = "demo-video";
+      video.src = button.dataset.video;
+      video.poster = button.querySelector("img").currentSrc;
+      video.width = 1920;
+      video.height = 1080;
+      video.controls = true;
+      video.playsInline = true;
+      video.setAttribute("aria-label", "BarSQL demo video");
+      button.replaceWith(video);
+    }
+    const play = () => {
+      video.currentTime = at;
+      video.play().catch(() => {});
+    };
+    if (video.readyState >= HTMLMediaElement.HAVE_METADATA) play();
+    else video.addEventListener("loadedmetadata", play, { once: true });
     video.focus();
-  });
+  };
+
+  button.addEventListener("click", () => start(0));
+  const chips = [...document.querySelectorAll(".chapter[data-chapter]")];
+  for (const chip of chips) {
+    chip.addEventListener("click", () => start(Number(chip.dataset.t) || 0));
+  }
+  fetch("demo-chapters.json")
+    .then((response) => (response.ok ? response.json() : []))
+    .then((chapters) => {
+      for (const { id, t } of chapters) {
+        const chip = chips.find((chip) => chip.dataset.chapter === id);
+        if (!chip) continue;
+        chip.dataset.t = t;
+        const time = document.createElement("span");
+        time.className = "chapter-time";
+        time.textContent = `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
+        chip.append(time);
+      }
+    })
+    .catch(() => {});
 }
 
 // Lightbox with every screenshot on the page, full size and in order. Arrow keys, swipes and the buttons move between them.

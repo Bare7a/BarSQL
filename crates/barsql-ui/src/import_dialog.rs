@@ -412,6 +412,11 @@ impl ImportDialog {
     }
 
     #[cfg(feature = "snapshot")]
+    pub(crate) fn finished(&self) -> bool {
+        self.result.is_some()
+    }
+
+    #[cfg(feature = "snapshot")]
     pub(crate) fn show_columns(&mut self, cx: &mut Context<Self>) {
         self.go(Step::Columns, cx);
     }

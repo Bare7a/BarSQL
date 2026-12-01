@@ -1,7 +1,7 @@
 # ⚡ BarSQL
 
 ![Rust](https://img.shields.io/badge/Rust-1.100+-B7410E?style=for-the-badge&logo=rust)
-![GPUI](https://img.shields.io/badge/GPUI_Kit-0.10-4B275F?style=for-the-badge)
+![GPUI](https://img.shields.io/badge/GPUI_Kit-0.11-4B275F?style=for-the-badge)
 ![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=for-the-badge)
 [![Release](https://img.shields.io/github/v/release/Bare7a/BarSQL?style=for-the-badge&color=success)](../../releases/latest)
 
@@ -70,23 +70,41 @@ Under the hood:
 
 ### 👉 Everything you need. Nothing you don’t.
 
+**Write and run SQL**
+
 - Query faster with smart, schema-aware autocomplete - functions included, with their signatures on hover
 - Edit SQL the VS Code way - multiple cursors, line commands, go to definition and a command palette
-- See what the server said - notices, warnings and `PRINT` output in a Messages tab
-- Check what a server is doing in one click - activity, blocking, sessions, table statistics
-- Reach databases behind a bastion over an SSH tunnel
-- Stream results - rows arrive as the driver yields them
 - Run multi-statement scripts and get a result tab per output
-- Edit rows in the grid - in a table, or in the results of a `SELECT` from one
+- Stream results - rows arrive as the driver yields them
+- See what the server said - notices, warnings and `PRINT` output in a Messages tab
+- Save and reuse queries, and share them through folders of `.sql` files, such as a Git repo's
+
+**Understand and build queries**
+
+- See why a query is slow - estimated or measured plans as one tree on every engine
+- Read any query as a relational algebra tree, and click a box to find its text
+- Build queries on a canvas - drag tables in, click the columns you want, and get your engine's SQL
 - Plot any result as a bar or line chart
+
+**Work with data**
+
+- Edit rows in the grid - in a table, or in the results of a `SELECT` from one
+- Import a CSV or JSON file, or run a `.sql` script
+- Export anything in one click
+
+**Explore and change schemas**
+
 - Explore schemas instantly - down to indexes, constraints and triggers, or as an ER diagram
 - Design tables in a Structure tab and see the exact SQL before it runs
 - Rename, truncate, drop and back up tables straight from the schema tree
 - Compare two schemas and get the script that syncs them
 - Copy any object's DDL in one click
-- Import a CSV or JSON file, or run a `.sql` script
-- Save and reuse queries
-- Export anything in one click
+
+**Servers, safety and AI**
+
+- Check what a server is doing in one click - activity, blocking, sessions, table statistics
+- Reach databases behind a bastion over an SSH tunnel
+- Stay safe on production - read-only connections, a prompt before changes and a check before an `UPDATE` or `DELETE` without `WHERE`
 - Let AI assistants such as Claude read your databases over MCP - and change them only where you allow it
 - Auto-update with one click
 
@@ -118,7 +136,12 @@ Under the hood:
   <tr>
     <td align="center"><a href="docs/screenshots/13.webp"><img alt="ER diagram" src="docs/screenshots/13-800.webp" width="100%"></a><br><sub><b>ER diagram</b></sub></td>
     <td align="center"><a href="docs/screenshots/14.webp"><img alt="Quick charts" src="docs/screenshots/14-800.webp" width="100%"></a><br><sub><b>Quick charts</b></sub></td>
-    <td align="center"><a href="docs/screenshots/15.webp"><img alt="Appearance" src="docs/screenshots/15-800.webp" width="100%"></a><br><sub><b>Appearance</b></sub></td>
+    <td align="center"><a href="docs/screenshots/15.webp"><img alt="Query builder" src="docs/screenshots/15-800.webp" width="100%"></a><br><sub><b>Query builder</b></sub></td>
+  </tr>
+  <tr>
+    <td align="center"><a href="docs/screenshots/16.webp"><img alt="Relational algebra" src="docs/screenshots/16-800.webp" width="100%"></a><br><sub><b>Relational algebra</b></sub></td>
+    <td align="center"><a href="docs/screenshots/17.webp"><img alt="Schema compare" src="docs/screenshots/17-800.webp" width="100%"></a><br><sub><b>Schema compare</b></sub></td>
+    <td align="center"><a href="docs/screenshots/18.webp"><img alt="Appearance" src="docs/screenshots/18-800.webp" width="100%"></a><br><sub><b>Appearance</b></sub></td>
   </tr>
 </table>
 
@@ -147,9 +170,9 @@ Every feature in detail, one area per page:
 | Page | What it covers |
 | ---- | -------------- |
 | [⬇️ Installing](guide/install.md) | Which file to pick, Homebrew, Scoop, the Linux install script, the first launch, uninstalling |
-| [🔌 Connections](guide/connections.md) | Folders, read-only mode, SSL and TLS, SSH tunnels, SQLite extensions, engine notes |
-| [🧠 SQL Editor](guide/editor.md) | Autocomplete, multiple cursors, scripts, transactions, the query plan viewer, saved queries and history |
-| [🗃️ Schema Explorer](guide/schema.md) | The schema tree, ER diagrams, schema compare, Copy DDL, schema changes, the structure editor, table backups |
+| [🔌 Connections](guide/connections.md) | Folders, read-only mode, every database on a server, SSL and TLS, SSH tunnels, SQLite extensions, engine notes |
+| [🧠 SQL Editor](guide/editor.md) | Autocomplete, multiple cursors, scripts, transactions, the query plan viewer, the relational algebra graph, query builder tabs, saved queries and history |
+| [🗃️ Schema Explorer](guide/schema.md) | The databases list, the schema tree, ER diagrams, schema compare, Copy DDL, schema changes, the structure editor, table backups |
 | [📊 Results Grid](guide/results.md) | Sorting, selection stats, quick charts, the cell and JSON viewers, editing data |
 | [📥 Import & Export](guide/import-export.md) | CSV, JSON and SQL import, export formats |
 | [🤖 AI Assistants (MCP)](guide/ai-assistants.md) | Letting AI apps read your databases, and change them only where you allow it |

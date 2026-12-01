@@ -395,6 +395,42 @@ p, li, figcaption, dd { text-wrap: pretty; }
 .demo:hover .demo-play,
 .demo:focus-visible .demo-play { background: var(--accent); transform: translate(-50%, -50%) scale(1.04); }
 
+/* Chips under it that start the demo at a chapter */
+
+.chapters { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px; margin-top: 22px; }
+
+.chapters-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-right: 4px;
+  color: var(--faint);
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.chapters-label .icon { width: 11px; height: 11px; fill: currentColor; stroke: none; }
+
+.chapter {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 13px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.86rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+.chapter:hover { border-color: var(--accent); background: var(--surface-2); color: var(--text); }
+.chapter-time { color: var(--faint); font-family: var(--font-mono); font-size: 0.76rem; font-weight: 500; }
+
 /* Screenshot buttons */
 
 .shot {
@@ -592,7 +628,7 @@ p, li, figcaption, dd { text-wrap: pretty; }
 .feature h3 { font-size: 1rem; }
 .feature p { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: 0.93rem; }
 
-/* Gallery: twelve screenshots, so the rows come out even at 4, 3 and 2 across */
+/* Gallery: sixteen screenshots, so the rows come out even at 4 and 2 across */
 
 .gallery { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 28px 20px; }
 .gallery figure { margin: 0; }
