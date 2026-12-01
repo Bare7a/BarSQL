@@ -9,7 +9,8 @@ use crate::state::{set_setting, setting};
 
 // In a Binding, `ctrl` means Cmd on macOS.
 pub const OVERRIDES_KEY: &str = "barsql-shortcut-overrides";
-const EDITOR_CONTEXT: &str = "QueryEditor > Input";
+// The SQL editor, and a builder tab's canvas.
+const EDITOR_CONTEXT: &str = "(QueryEditor > Input) || QueryBuilder";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
@@ -70,6 +71,7 @@ impl ShortcutDef {
             "explainQuery" => Box::new(ExplainQuery),
             "explainAnalyze" => Box::new(ExplainAnalyze),
             "showAlgebra" => Box::new(ShowAlgebra),
+            "openQueryBuilder" => Box::new(OpenQueryBuilder),
             "saveQuery" => Box::new(SaveQuery),
             "saveQueryAs" => Box::new(SaveQueryAs),
             "renameSavedQuery" => Box::new(RenameSavedQuery),
@@ -114,7 +116,7 @@ const VIEW: Category = Category::View;
 const GLOBAL: Scope = Scope::Global;
 const EDITOR: Scope = Scope::Editor;
 
-pub const SHORTCUTS: [ShortcutDef; 23] = [
+pub const SHORTCUTS: [ShortcutDef; 24] = [
     def("quickSearch", TABS, GLOBAL, "p", CTRL),
     def("commandPalette", VIEW, GLOBAL, "p", CTRL_SHIFT),
     def("runSelection", QUERY, EDITOR, "Enter", CTRL),
@@ -123,6 +125,7 @@ pub const SHORTCUTS: [ShortcutDef; 23] = [
     // Not Ctrl+Alt, since Windows reports AltGr as Ctrl+Alt and German AltGr+E types the euro sign.
     def("explainAnalyze", QUERY, EDITOR, "a", CTRL_SHIFT),
     def("showAlgebra", QUERY, EDITOR, "r", CTRL_SHIFT),
+    def("openQueryBuilder", QUERY, GLOBAL, "b", CTRL_SHIFT),
     def("saveQuery", QUERY, EDITOR, "s", CTRL),
     def("saveQueryAs", QUERY, EDITOR, "s", CTRL_SHIFT),
     def("renameSavedQuery", QUERY, EDITOR, "F2", NONE),
@@ -171,12 +174,24 @@ pub fn effective(def: &ShortcutDef, cx: &App) -> Binding {
     effective_in(def, &read_overrides(cx))
 }
 
-fn effective_in(def: &ShortcutDef, overrides: &Overrides) -> Binding {
+fn saved(id: &str, overrides: &Overrides) -> Option<Binding> {
     overrides
-        .get(def.id)
+        .get(id)
         .and_then(|value| serde_json::from_value::<Binding>(value.clone()).ok())
         .filter(|binding| !binding.key.is_empty())
-        .unwrap_or_else(|| def.default_binding())
+}
+
+// A default another shortcut saved stays unset, so a new default never takes keys someone chose.
+fn effective_in(def: &ShortcutDef, overrides: &Overrides) -> Binding {
+    if let Some(binding) = saved(def.id, overrides) {
+        return binding;
+    }
+    let default = def.default_binding();
+    let key = binding_key(&default);
+    let taken = SHORTCUTS.iter().any(|other| {
+        other.id != def.id && saved(other.id, overrides).is_some_and(|binding| binding_key(&binding) == key)
+    });
+    if taken { Binding::default() } else { default }
 }
 
 pub fn set_binding(id: &str, binding: &Binding, cx: &mut App) {

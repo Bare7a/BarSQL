@@ -931,7 +931,6 @@ impl Render for AlgebraGraph {
         let layout = self.layout.clone();
         let base = palette(cx);
         let edge = theme.muted_foreground.opacity(0.6);
-        let margin = self.viewport.margin(window.rem_size(), self.viewport.zoom);
         let nodes: Vec<AnyElement> = (0..layout.flat.len())
             .map(|ix| {
                 let tone = tone(layout.flat[ix].node.symbol, base);
@@ -941,8 +940,6 @@ impl Render for AlgebraGraph {
         let content = div()
             .relative()
             .flex_none()
-            .ml(margin.x)
-            .mt(margin.y)
             .w(rems(layout.width))
             .h(rems(layout.height))
             .child(
@@ -957,7 +954,7 @@ impl Render for AlgebraGraph {
                     this.select(None, cx);
                 }
             }))
-            .child(zoom::zoomed(self.viewport.zoom, content));
+            .child(zoom::stage(zoom::zoomed(self.viewport.zoom, content)));
         v_flex().size_full().track_focus(&self.focus).bg(theme.background).child(self.toolbar(window, cx)).child(
             div()
                 .relative()

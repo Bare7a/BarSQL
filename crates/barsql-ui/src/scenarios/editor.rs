@@ -87,9 +87,9 @@ fn the_editors_right_click_menu_selects_all(cx: &mut TestAppContext) {
     app.connect();
     app.set_sql("SELECT 1 AS first;\nSELECT 2 AS second;");
     app.cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("x".into())));
-    // Run statement, Run all, Explain, Relational algebra, Go to definition, Change all occurrences, Toggle comment,
-    // Format SQL, Cut, Copy, Paste, Find, Replace, then Select all. SQLite has no Explain analyze.
-    app.input_menu("query-editor", 13);
+    // Run statement, Run all, Explain, Relational algebra, Open in builder, Go to definition, Change all occurrences,
+    // Toggle comment, Format SQL, Cut, Copy, Paste, Find, Replace, then Select all. SQLite has no Explain analyze.
+    app.input_menu("query-editor", 14);
     let tab = app.tab();
     let selected = app.cx.update(|_, cx| tab.read(cx).editor().read(cx).selected_text().to_string());
     assert_eq!(selected, "SELECT 1 AS first;\nSELECT 2 AS second;");

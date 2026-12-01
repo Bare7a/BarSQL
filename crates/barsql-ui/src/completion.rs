@@ -237,12 +237,17 @@ impl<M: InputModeKind> Completion<M> {
 
     // A name starting opens the list and typing it refilters. Backspace inside it does too. Anything else closes it.
     fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (text, cursor) = {
+        let (text, cursor, focused) = {
             let state = self.editor.read(cx);
-            (state.value().to_string(), state.cursor())
+            (state.value().to_string(), state.cursor(), state.focus_handle(cx).is_focused(window))
         };
         if text == self.text && cursor == self.cursor {
             return;
+        }
+        // Written from elsewhere, like a builder tab's canvas, so not typed.
+        if !focused {
+            (self.text, self.cursor) = (text, cursor);
+            return self.hide(cx);
         }
         let grown = text.len().saturating_sub(self.text.len());
         let removed = self.text.len().saturating_sub(text.len());

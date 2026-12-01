@@ -46,12 +46,19 @@ impl ShortcutsDialog {
 
     fn apply(&mut self, id: &str, binding: &Binding, cx: &mut Context<Self>) {
         if let Some(conflict) = shortcuts::find_conflict(id, binding, cx) {
-            self.error = Some(t_with(cx, "shortcuts.conflict", &[("label", &conflict.label(cx))]));
+            self.error = Some(taken_by(conflict, cx));
             cx.notify();
             return;
         }
         shortcuts::set_binding(id, binding, cx);
         self.stop(cx);
+    }
+
+    // The default stays unset while another shortcut holds its keys.
+    fn reset(&mut self, def: &ShortcutDef, cx: &mut Context<Self>) {
+        shortcuts::reset_binding(def.id, cx);
+        self.error = shortcuts::find_conflict(def.id, &def.default_binding(), cx).map(|other| taken_by(other, cx));
+        cx.notify();
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
@@ -78,11 +85,7 @@ impl ShortcutsDialog {
                 el.child(
                     Button::new(SharedString::from(format!("reset-{}", def.id)))
                         .tool_label(t(cx, "shortcuts.reset"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            shortcuts::reset_binding(def.id, cx);
-                            this.error = None;
-                            cx.notify();
-                        })),
+                        .on_click(cx.listener(move |this, _, _, cx| this.reset(def, cx))),
                 )
             })
             .child(
@@ -158,6 +161,10 @@ impl Render for ShortcutsDialog {
             .child(div().text_size(TEXT_SM).text_color(muted).child(t(cx, "shortcuts.note")));
         modal::scroll_body(body)
     }
+}
+
+fn taken_by(other: &ShortcutDef, cx: &App) -> SharedString {
+    t_with(cx, "shortcuts.conflict", &[("label", &other.label(cx))])
 }
 
 pub fn open(window: &mut Window, cx: &mut App) -> Entity<ShortcutsDialog> {

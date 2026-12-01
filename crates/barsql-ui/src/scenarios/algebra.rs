@@ -36,6 +36,21 @@ fn explains_menu_and_a_shortcut_draw_the_graph_in_the_results(cx: &mut TestAppCo
     assert!(!app.cx.update(|_, cx| query.read(cx).marked()), "and its mark goes with it");
 }
 
+// A builder tab's Explain menu draws its whole query, and a pick marks it behind the canvas.
+#[gpui_kit::test]
+fn a_builder_tabs_explain_menu_draws_its_query(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    app.connect();
+    app.set_sql(JOIN);
+    app.keys("mod-shift-b");
+    let builder = app.tab();
+    assert!(app.cx.update(|_, cx| builder.read(cx).is_builder()), "the statement went to a builder tab");
+    app.menu_pick("explain-menu", 1);
+    assert!(app.shown("ra-node-0") && graph(&mut app).is_some(), "drawn in the builder tab's results");
+    app.click("ra-node-1");
+    assert!(app.cx.update(|_, cx| builder.read(cx).marked()), "the pick marks its SQL");
+}
+
 // A pick keeps the keys in the editor; a caret move or an edit drops the mark and the pick.
 #[gpui_kit::test]
 fn a_pick_marks_the_query_until_the_caret_moves_or_the_text_changes(cx: &mut TestAppContext) {

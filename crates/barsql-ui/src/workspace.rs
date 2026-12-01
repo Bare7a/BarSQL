@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use barsql_app::{
-    AppEvent, DiagramRef, EditorSession, EditorTab, StructureRef, TableViewRef, Unsaved, is_sqlite_file,
+    AppEvent, BuilderRef, DiagramRef, EditorSession, EditorTab, StructureRef, TableViewRef, Unsaved, is_sqlite_file,
     sqlite_file_payload,
 };
 use barsql_core::capabilities::DefaultSchema;
@@ -80,6 +80,11 @@ impl TabView {
             Self::Query(tab) => Some(tab),
             Self::Table(_) | Self::Diagram(_) | Self::Structure(_) => None,
         }
+    }
+
+    // A query tab with SQL to edit, not a builder.
+    fn editor(&self, cx: &App) -> Option<&Entity<QueryTab>> {
+        self.query().filter(|tab| !tab.read(cx).is_builder())
     }
 
     fn id(&self, cx: &App) -> String {
@@ -184,6 +189,7 @@ impl TabView {
 
     fn icon(&self, cx: &App) -> Lucide {
         match self {
+            Self::Query(tab) if tab.read(cx).is_builder() => Lucide::Blocks,
             Self::Query(tab) if tab.read(cx).saved_query_id().is_empty() => Lucide::File,
             Self::Query(tab) if saved_queries::folder_of(tab.read(cx).saved_query_id()).is_some() => Lucide::Users,
             Self::Query(_) => Lucide::Bookmark,
@@ -584,7 +590,7 @@ impl Workspace {
                 SidebarEvent::Selected(connection) => this.focus_or_open_tab(connection.clone(), window, cx),
                 SidebarEvent::Insert(text) => this.insert_into_editor(text, window, cx),
                 SidebarEvent::OpenQuery { connection, sql, title, run } => {
-                    this.open_query_tab_with(connection.clone(), sql.clone(), title.clone().into(), window, cx);
+                    this.open_query_tab_with(connection.clone(), sql.clone(), title.clone().into(), None, window, cx);
                     if *run && let Some(tab) = this.active_query().cloned() {
                         tab.update(cx, |tab, cx| tab.run_all(window, cx));
                     }
@@ -596,6 +602,12 @@ impl Workspace {
                 }
                 SidebarEvent::OpenDiagram { connection, schema } => {
                     this.open_diagram(connection.clone(), schema.clone(), window, cx)
+                }
+                SidebarEvent::OpenBuilder { connection, schema, table } => {
+                    this.open_numbered(connection.clone(), String::new(), Some(BuilderRef::default()), window, cx);
+                    if let Some(tab) = this.active_query().cloned() {
+                        tab.update(cx, |tab, cx| tab.add_builder_table(schema, table, cx));
+                    }
                 }
                 SidebarEvent::OpenStructure { connection, schema, table } => {
                     this.open_structure(connection.clone(), schema.clone(), table.clone(), window, cx)
@@ -903,6 +915,11 @@ impl Workspace {
         self.active_tab().and_then(TabView::query)
     }
 
+    // The active tab while it shows SQL: a query tab, or a builder tab's SQL view.
+    fn active_sql_tab(&self, cx: &App) -> Option<Entity<QueryTab>> {
+        self.active_query().filter(|tab| tab.read(cx).shows_sql()).cloned()
+    }
+
     // Observes the tabs that can hold a draft. Only the one that changed is asked again.
     fn tab_changed<T: 'static>(&mut self, view: Entity<T>, cx: &mut Context<Self>) {
         let id = view.entity_id();
@@ -1017,6 +1034,11 @@ impl Workspace {
                         let id = view.read(cx).connection.id.clone();
                         this.sidebar.update(cx, |sidebar, cx| sidebar.set_selected(&id, cx));
                     }
+                }
+                QueryTabEvent::OpenBuilder => this.open_in_builder(window, cx),
+                QueryTabEvent::OpenSql(sql) => {
+                    let connection = view.read(cx).connection.clone();
+                    this.open_numbered(connection, sql.clone(), None, window, cx);
                 }
             }),
         ];
@@ -1268,21 +1290,58 @@ impl Workspace {
         cx.notify();
     }
 
-    fn next_query_number(&self, connection_id: &str, cx: &App) -> usize {
+    // SQL tabs and builder tabs count apart.
+    fn next_query_number(&self, connection_id: &str, builder: bool, cx: &App) -> usize {
         self.query_tabs()
             .iter()
             .filter(|tab| {
                 let tab = tab.read(cx);
-                scope::same_connection(&tab.connection.id, connection_id) && tab.saved_query_id().is_empty()
+                scope::same_connection(&tab.connection.id, connection_id)
+                    && tab.saved_query_id().is_empty()
+                    && tab.is_builder() == builder
             })
             .count()
             + 1
     }
 
     fn open_query_tab(&mut self, connection: ConnectionConfig, window: &mut Window, cx: &mut Context<Self>) {
-        let num = self.next_query_number(&connection.id, cx).to_string();
-        let title = t_with(cx, "app.queryTabWithConn", &[("num", &num), ("conn", &connection.name)]);
-        self.open_query_tab_with(connection, String::new(), title, window, cx);
+        self.open_numbered(connection, String::new(), None, window, cx);
+    }
+
+    // "Query N" or, with `builder`, "Builder N" on the connection.
+    fn open_numbered(
+        &mut self,
+        connection: ConnectionConfig,
+        sql: String,
+        builder: Option<BuilderRef>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let num = self.next_query_number(&connection.id, builder.is_some(), cx).to_string();
+        let key = if builder.is_some() { "app.builderTabWithConn" } else { "app.queryTabWithConn" };
+        let title = t_with(cx, key, &[("num", &num), ("conn", &connection.name)]);
+        self.open_query_tab_with(connection, sql, title, builder, window, cx);
+    }
+
+    // A builder tab swaps its view; else a new builder takes the active SQL tab's statement, or starts empty.
+    fn open_in_builder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_query().filter(|tab| tab.read(cx).is_builder()).cloned() {
+            return tab.update(cx, |tab, cx| tab.toggle_builder_view(window, cx));
+        }
+        let (connection, sql) = match self.active_tab() {
+            Some(tab) => match tab.editor(cx).map(|query| query.read(cx)) {
+                Some(query) => (query.connection.clone(), query.builder_source(cx)),
+                None => (tab.connection(cx).clone(), Ok(String::new())),
+            },
+            None => match self.sidebar.read(cx).selected() {
+                Some(connection) => (connection, Ok(String::new())),
+                None => return,
+            },
+        };
+        match sql {
+            Ok(sql) => self.open_numbered(connection, sql, Some(BuilderRef::default()), window, cx),
+            Err(reason) => toast::error(reason, cx),
+        }
     }
 
     // History entries reuse the connection's plain query tab while it's empty or still shows the last entry
@@ -1291,7 +1350,7 @@ impl Workspace {
         let prefix = t(cx, "app.queryTabPrefix");
         let last = self.history_shown.clone();
         let existing = self.tabs.iter().position(|tab| {
-            tab.view.query().is_some_and(|tab| {
+            tab.view.editor(cx).is_some_and(|tab| {
                 let tab = tab.read(cx);
                 let current = tab.sql(cx);
                 tab.connection.id == connection.id
@@ -1308,9 +1367,9 @@ impl Workspace {
             self.activate(ix, window, cx);
             return;
         }
-        let num = self.next_query_number(&connection.id, cx).to_string();
+        let num = self.next_query_number(&connection.id, false, cx).to_string();
         let title = t_with(cx, "app.queryTab", &[("num", &num)]);
-        self.open_query_tab_with(connection, sql.clone(), title, window, cx);
+        self.open_query_tab_with(connection, sql.clone(), title, None, window, cx);
         self.history_shown = self.active_query().map(|tab| (tab.read(cx).id.clone(), sql));
     }
 
@@ -1322,7 +1381,7 @@ impl Workspace {
         let order = saved_queries::open_order(&saved, saved_queries::folders(cx), preferred);
         let connection = order.iter().find_map(|id| sidebar.connection(id));
         let Some(connection) = connection else { return };
-        let query = |ix: usize| self.tabs[ix].view.query().map(|tab| tab.read(cx));
+        let query = |ix: usize| self.tabs[ix].view.editor(cx).map(|tab| tab.read(cx));
         let found = (0..self.tabs.len())
             .find(|&ix| query(ix).is_some_and(|tab| tab.saved_query_id() == saved.id))
             .or_else(|| {
@@ -1374,6 +1433,7 @@ impl Workspace {
         connection: ConnectionConfig,
         sql: String,
         title: SharedString,
+        builder: Option<BuilderRef>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1383,19 +1443,21 @@ impl Workspace {
             title: title.to_string(),
             sql,
             color: connection.color.clone(),
+            builder,
             ..Default::default()
         };
         self.add_tab(tab, connection, window, cx);
         self.activate(self.tabs.len() - 1, window, cx);
     }
 
-    // Into the active query tab, or with a table view or nothing open, into the connection's plain query tab.
+    // Into the SQL in view, or with none, into the connection's plain query tab.
     fn insert_into_editor(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_query().is_none()
+        let active = |this: &Self, cx: &App| this.active_sql_tab(cx);
+        if active(self, cx).is_none()
             && let Some(connection) = self.sidebar.read(cx).selected()
         {
             let plain = self.tabs.iter().position(|tab| {
-                tab.view.query().is_some_and(|tab| {
+                tab.view.editor(cx).is_some_and(|tab| {
                     let tab = tab.read(cx);
                     tab.connection.id == connection.id && tab.saved_query_id().is_empty()
                 })
@@ -1405,7 +1467,7 @@ impl Workspace {
                 None => self.open_query_tab(connection, window, cx),
             }
         }
-        if let Some(tab) = self.active_query().cloned() {
+        if let Some(tab) = active(self, cx) {
             tab.update(cx, |tab, cx| tab.insert(text, window, cx));
         }
     }
@@ -1415,7 +1477,7 @@ impl Workspace {
             return;
         }
         let plain = |tab: &OpenTab| {
-            tab.view.query().is_some_and(|tab| {
+            tab.view.editor(cx).is_some_and(|tab| {
                 let tab = tab.read(cx);
                 tab.connection.id == connection.id && tab.saved_query_id().is_empty()
             })
@@ -1792,16 +1854,14 @@ impl Workspace {
         self.activate(ix, window, cx);
     }
 
-    // A new plain query tab with the same SQL, on the same connection.
+    // A copy on the same connection, a builder's keeping its cards' places.
     fn duplicate_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = self.index_of(id, cx).and_then(|ix| self.tabs[ix].view.query().cloned()) else { return };
-        let (connection, sql) = {
+        let (connection, stored) = {
             let tab = view.read(cx);
-            (tab.connection.clone(), tab.sql(cx).to_string())
+            (tab.connection.clone(), tab.stored(cx))
         };
-        let num = self.next_query_number(&connection.id, cx).to_string();
-        let title = t_with(cx, "app.queryTabWithConn", &[("num", &num), ("conn", &connection.name)]);
-        self.open_query_tab_with(connection, sql, title, window, cx);
+        self.open_numbered(connection, stored.sql, stored.builder, window, cx);
     }
 
     fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -2366,7 +2426,7 @@ impl Workspace {
                 false => AiAccess::Read,
             }),
             transaction,
-            caret: query.filter(|_| grid.is_none()).map(|tab| tab.caret(cx)),
+            caret: query.filter(|tab| grid.is_none() && tab.shows_sql()).map(|tab| tab.caret(cx)),
             aggregate: grid.and_then(|grid| grid.read(cx).aggregate()),
             live,
             sidebar_open: self.sidebar_open,
@@ -2388,7 +2448,7 @@ impl Workspace {
         };
         let query = self.active_tab().and_then(TabView::query);
         StatusActions {
-            go_to_line: query.map(|_| on(Self::go_to_line)),
+            go_to_line: query.filter(|tab| tab.read(cx).shows_sql()).map(|_| on(Self::go_to_line)),
             switch_connection: Some(on(Self::open_switcher)),
             edit_connection: self.active_tab().map(|_| on(Self::edit_tab_connection)),
             stop: query.filter(|tab| tab.read(cx).is_running()).map(|_| on(Self::stop_run)),
@@ -2406,7 +2466,7 @@ impl Workspace {
     }
 
     fn go_to_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.active_tab().and_then(TabView::query).cloned() {
+        if let Some(tab) = self.active_sql_tab(cx) {
             tab.update(cx, |tab, cx| tab.go_to_line(window, cx));
         }
     }
@@ -2521,7 +2581,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_query_tab_with(connection, sql.to_string(), title.to_string().into(), window, cx);
+        self.open_query_tab_with(connection, sql.to_string(), title.to_string().into(), None, window, cx);
     }
 
     pub(crate) fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2669,6 +2729,7 @@ impl Render for Workspace {
                 window.refresh();
             }))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| this.new_tab(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenQueryBuilder, window, cx| this.open_in_builder(window, cx)))
             .when(self.structure_target(cx).is_some(), |el| {
                 el.on_action(cx.listener(|this, _: &EditTableStructure, window, cx| {
                     if let Some((connection, schema, table)) = this.structure_target(cx) {

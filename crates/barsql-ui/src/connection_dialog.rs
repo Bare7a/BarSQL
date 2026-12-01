@@ -613,9 +613,13 @@ impl ConnectionForm {
                 this.saving = false;
                 match result {
                     Some(Ok(saved)) => {
-                        // That save closed the connection, so what was read through it may be stale.
+                        // That save closed the connection, so the schemas read through it load again.
                         if !this.original.id.is_empty() && !this.original.connects_like(&saved) {
+                            let loaded = schema::loaded_family(&saved.id, cx);
                             schema::forget_family(&saved.id, cx);
+                            for id in loaded {
+                                schema::reload(&id, saved.driver.clone(), cx);
+                            }
                         }
                         window.close_dialog(cx);
                         (this.on_saved.clone())(saved, window, cx);
@@ -1874,6 +1878,31 @@ mod tests {
             cx,
         );
         assert!(!loaded(cx), "new extensions drop it");
+    }
+
+    #[gpui_kit::test]
+    fn a_save_that_reconnects_loads_a_loaded_schema_again(cx: &mut TestAppContext) {
+        let env = Env::new(cx);
+        let id = env.connection.id.clone();
+        let cx = window(cx);
+        let loaded = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| crate::schema::get(cx, &id).is_some_and(|entry| entry.schemas().is_some()))
+        };
+        let edit = |change: fn(&mut ConnectionForm), cx: &mut VisualTestContext| {
+            let stored = env.bar.list_connections().into_iter().find(|c| c.id == id).unwrap();
+            let (form, saved) = open_form(Some(stored), cx);
+            form.update(cx, |form, _| change(form));
+            form.update_in(cx, |form, window, cx| form.save(window, cx));
+            settle(cx, |_| !saved.borrow().is_empty());
+        };
+        edit(|_| {}, cx);
+        edit(|form| form.read_only = !form.read_only, cx);
+        assert!(!env.bar.is_connected(&id) && !loaded(cx), "an unloaded connection stays closed");
+        cx.update(|_, cx| crate::schema::ensure_loaded(&id, DriverType::Sqlite, cx));
+        settle(cx, |cx| loaded(cx));
+        edit(|form| form.read_only = !form.read_only, cx);
+        settle(cx, |cx| loaded(cx));
+        assert!(env.bar.is_connected(&id), "a loaded one connects again");
     }
 
     #[gpui_kit::test]

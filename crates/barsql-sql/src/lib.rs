@@ -1,6 +1,7 @@
 pub mod algebra;
 pub mod alter;
 pub mod ddl;
+pub mod design;
 pub mod dialect;
 pub mod dml;
 pub mod enum_values;

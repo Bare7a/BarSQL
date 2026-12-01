@@ -19,6 +19,8 @@ pub struct Query {
     pub limit_by: Option<LimitBy>,
     pub limit: Option<Limit>,
     pub span: Range<usize>,
+    // Clauses read past without keeping, like FOR UPDATE or SETTINGS, for the statement as a whole.
+    pub skipped: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,6 +172,8 @@ pub struct Join {
     pub using: Vec<Ident>,
     // From the joined table to the end of its condition.
     pub span: Range<usize>,
+    // A word the kind leaves out, like ASOF, GLOBAL or HASH.
+    pub hint: Option<String>,
 }
 
 impl Join {
@@ -264,7 +268,17 @@ impl Tail {
 
     fn wrap(self, body: SetExpr, span: Range<usize>) -> SetExpr {
         let Tail { order_by, limit_by, limit } = self;
-        SetExpr::Query(Box::new(Query { ctes: vec![], recursive: false, body, order_by, limit_by, limit, span }))
+        let skipped = vec![];
+        SetExpr::Query(Box::new(Query {
+            ctes: vec![],
+            recursive: false,
+            body,
+            order_by,
+            limit_by,
+            limit,
+            span,
+            skipped,
+        }))
     }
 }
 
@@ -487,6 +501,20 @@ const MYSQL_MODIFIERS: &[&str] = &[
 ];
 
 pub fn parse_query(sql: &str, dialect: SqlDialect) -> Result<Query, ParseError> {
+    parser(sql, dialect)?.statement()
+}
+
+// One expression on its own, read as a WHERE condition is.
+pub fn parse_expr(sql: &str, dialect: SqlDialect) -> Result<Expr, ParseError> {
+    let mut parser = parser(sql, dialect)?;
+    let expr = parser.expr(Ctx::Filter)?;
+    match parser.peek() {
+        None => Ok(expr),
+        Some(_) => Err(parser.error("the end of the expression")),
+    }
+}
+
+fn parser(sql: &str, dialect: SqlDialect) -> Result<Parser<'_>, ParseError> {
     let tokens = code_tokens(sql, LexRules::of(dialect));
     if let Some(open) = tokens.iter().find(|t| t.unterminated) {
         return Err(ParseError::Syntax { expected: "a closing quote", at: open.start });
@@ -494,7 +522,7 @@ pub fn parse_query(sql: &str, dialect: SqlDialect) -> Result<Query, ParseError> 
     if let Some(at) = too_big(&tokens) {
         return Err(ParseError::Syntax { expected: "a smaller query", at });
     }
-    Parser { tokens, pos: 0, dialect, len: sql.len(), pending: None }.statement()
+    Ok(Parser { tokens, pos: 0, dialect, len: sql.len(), pending: None, skipped: vec![] })
 }
 
 fn too_big(tokens: &[Token]) -> Option<usize> {
@@ -508,7 +536,7 @@ fn too_big(tokens: &[Token]) -> Option<usize> {
 }
 
 // Without comments, and with each dollar-quoted body as one string.
-fn code_tokens(sql: &str, rules: LexRules) -> Vec<Token<'_>> {
+pub(crate) fn code_tokens(sql: &str, rules: LexRules) -> Vec<Token<'_>> {
     let mut out = Vec::new();
     let mut from = 0;
     'text: while from < sql.len() {
@@ -667,6 +695,7 @@ struct Parser<'a> {
     len: usize,
     // A SELECT's own ORDER BY and LIMIT, for the query around it.
     pending: Option<Tail>,
+    skipped: Vec<String>,
 }
 
 impl<'a> Parser<'a> {
@@ -829,7 +858,8 @@ impl<'a> Parser<'a> {
             }
             Some(_) => {}
         }
-        let query = self.query()?;
+        let mut query = self.query()?;
+        query.skipped = std::mem::take(&mut self.skipped);
         let mut ended = false;
         while self.eat_punct(";") {
             ended = true;
@@ -860,7 +890,7 @@ impl<'a> Parser<'a> {
             body = last_with(body, std::mem::take(&mut tail), self.tokens[self.pos - 1].end);
         }
         let Tail { order_by, limit_by, limit } = tail;
-        Ok(Query { ctes, recursive, body, order_by, limit_by, limit, span: self.span(start) })
+        Ok(Query { ctes, recursive, body, order_by, limit_by, limit, span: self.span(start), skipped: vec![] })
     }
 
     fn cte(&mut self) -> Parsed<Option<Cte>> {
@@ -870,6 +900,7 @@ impl<'a> Parser<'a> {
             self.skip_until(|_, token| token.is_keyword("as"));
             self.expect_kw("as")?;
             self.ident("a name")?;
+            self.skipped.push("WITH".into());
             return Ok(None);
         }
         let name = self.ident("a name")?;
@@ -881,6 +912,7 @@ impl<'a> Parser<'a> {
         if self.punct("(") && !self.holds_query(self.pos) {
             // A data-modifying CTE, opaque to the graph.
             self.skip_parens()?;
+            self.skipped.push("WITH".into());
             return Ok(None);
         }
         self.expect_punct("(")?;
@@ -1007,6 +1039,7 @@ impl<'a> Parser<'a> {
         }
         let top = if self.dialect == SqlDialect::TSql && self.kw("top") { Some(self.top()?) } else { None };
         while self.dialect == SqlDialect::MySql && self.word().is_some_and(|w| MYSQL_MODIFIERS.contains(&w.as_str())) {
+            self.skipped.push(self.tokens[self.pos].text.to_uppercase());
             self.pos += 1;
         }
         let mut items = vec![];
@@ -1017,6 +1050,7 @@ impl<'a> Parser<'a> {
             }
         }
         if self.eat_kw("into") {
+            self.skipped.push("INTO".into());
             self.skip_clause();
         }
         let mut from = vec![];
@@ -1031,6 +1065,7 @@ impl<'a> Parser<'a> {
         let group_by = if self.eat_kws(&["group", "by"]) { Some(self.group_by()?) } else { None };
         let having = self.filter("having")?;
         if self.eat_kw("window") {
+            self.skipped.push("WINDOW".into());
             loop {
                 self.ident("a window name")?;
                 self.expect_kw("as")?;
@@ -1132,9 +1167,9 @@ impl<'a> Parser<'a> {
         let factor = self.factor()?;
         let mut joins: Vec<Join> = vec![];
         loop {
-            if let Some((words, kind, natural)) = self.join_words() {
+            if let Some((words, kind, natural, hint)) = self.join_words() {
                 self.pos += words;
-                joins.push(self.join(kind, natural)?);
+                joins.push(self.join(kind, natural, hint)?);
                 continue;
             }
             // `a JOIN b JOIN c ON … ON …`: the second ON joins `b JOIN c` as one table.
@@ -1147,13 +1182,13 @@ impl<'a> Parser<'a> {
             let factor = TableFactor::Nested { item: Box::new(item), alias: None, span };
             let (on, using) = self.condition()?;
             let span = outer.span.start..self.tokens[self.pos - 1].end;
-            joins.push(Join { kind: outer.kind, natural: false, factor, on, using, span });
+            joins.push(Join { kind: outer.kind, natural: false, factor, on, using, span, hint: outer.hint });
         }
         Ok(FromItem { factor, joins, span: self.span(start) })
     }
 
     // How many join keywords start here, the kind of join and whether it's NATURAL.
-    fn join_words(&self) -> Option<(usize, JoinKind, bool)> {
+    fn join_words(&self) -> Option<(usize, JoinKind, bool, Option<String>)> {
         // After an operator these words are columns, except JOIN.
         if self.after_dot() || (self.prev().is_some_and(wants_operand) && !self.kw("join")) {
             return None;
@@ -1193,12 +1228,15 @@ impl<'a> Parser<'a> {
                 _ if has("cross") => JoinKind::Cross,
                 _ => JoinKind::Inner,
             };
-            return Some((words.len() + 1, kind, has("natural")));
+            let hints = ["any", "all", "asof", "global", "loop", "hash", "merge", "remote"];
+            let hint = words.iter().find(|word| hints.contains(word)).copied();
+            let hint = hint.or((word == "straight_join").then_some(word)).map(str::to_uppercase);
+            return Some((words.len() + 1, kind, has("natural"), hint));
         }
         None
     }
 
-    fn join(&mut self, kind: JoinKind, natural: bool) -> Parsed<Join> {
+    fn join(&mut self, kind: JoinKind, natural: bool, hint: Option<String>) -> Parsed<Join> {
         let start = self.pos;
         let factor = match kind {
             JoinKind::Array | JoinKind::LeftArray => {
@@ -1213,7 +1251,7 @@ impl<'a> Parser<'a> {
             _ => self.factor()?,
         };
         let (on, using) = self.condition()?;
-        Ok(Join { kind, natural, factor, on, using, span: self.span(start) })
+        Ok(Join { kind, natural, factor, on, using, span: self.span(start), hint })
     }
 
     fn condition(&mut self) -> Parsed<(Option<Expr>, Vec<Ident>)> {
@@ -1502,11 +1540,14 @@ impl<'a> Parser<'a> {
                 let limit = tail.limit.get_or_insert_with(Limit::default);
                 limit.count = Some(count);
                 limit.with_ties = with_ties;
-            } else if self
-                .word()
-                .is_some_and(|w| matches!(w.as_str(), "for" | "lock" | "settings" | "format" | "option" | "into"))
+            } else if let Some(word) =
+                self.word().filter(|w| matches!(w.as_str(), "for" | "lock" | "settings" | "format" | "option" | "into"))
                 && self.stops(Ctx::Item)
             {
+                // FOR and LOCK by what they lock: FOR UPDATE, LOCK IN.
+                let next = self.at(1).filter(|t| t.kind == TokenKind::Ident && matches!(word.as_str(), "for" | "lock"));
+                let what = next.map_or(word.clone(), |next| format!("{word} {}", next.lower));
+                self.skipped.push(what.to_uppercase());
                 self.pos += 1;
                 self.skip_clause();
             } else {
@@ -1547,7 +1588,7 @@ impl<'a> Parser<'a> {
             "group" => !self.prev_kw(1, "within"),
             "window" => self.at(1).is_some_and(Token::is_ident_like) && self.kw_at(2, "as"),
             "for" => ["update", "share", "no", "key", "xml", "json", "browse"].into_iter().any(next),
-            "lock" => next("in"),
+            "lock" => next("in") && self.kw_at(2, "share"),
             "prewhere" | "qualify" | "settings" => clickhouse,
             "format" => clickhouse && !self.punct_at(1, "("),
             "option" => self.dialect == SqlDialect::TSql && self.punct_at(1, "("),

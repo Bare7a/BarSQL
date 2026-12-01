@@ -1,4 +1,4 @@
-mod layout;
+pub(crate) mod layout;
 pub(crate) mod search;
 pub(crate) mod svg;
 #[cfg(test)]
@@ -402,7 +402,6 @@ impl ErDiagram {
         let content = div()
             .relative()
             .flex_none()
-            .m_auto()
             .w(rems(layout.width))
             .h(rems(layout.height))
             .child(
@@ -419,7 +418,7 @@ impl ErDiagram {
                 .absolute()
                 .inset_0(),
             );
-        zoom::zoomed(self.viewport.zoom, content)
+        zoom::stage(zoom::zoomed(self.viewport.zoom, content))
     }
 
     // The focused table has an accent border and header, and the open button. Its neighbours' borders are tinted, as
@@ -552,7 +551,7 @@ impl ErDiagram {
 }
 
 // Doubling the spacing keeps zoomed-out dots from crowding.
-fn paint_dots(bounds: Bounds<Pixels>, offset: Point<Pixels>, zoom: f32, color: Hsla, window: &mut Window) {
+pub(crate) fn paint_dots(bounds: Bounds<Pixels>, offset: Point<Pixels>, zoom: f32, color: Hsla, window: &mut Window) {
     let mut step = 20. * zoom;
     while step < 12. {
         step *= 2.;

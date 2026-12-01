@@ -275,6 +275,11 @@ pub fn buttons<V: 'static>(
         )
 }
 
+// At least the view's size, centring smaller content; Taffy shares overflow with auto margins, hiding the top.
+pub fn stage(content: impl IntoElement) -> Div {
+    div().flex_none().self_start().min_w_full().min_h_full().flex().items_center().justify_center().child(content)
+}
+
 pub struct Zoomed {
     zoom: f32,
     rem: Pixels,
