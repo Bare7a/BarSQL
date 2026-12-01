@@ -84,7 +84,7 @@ Under the hood:
 - Rename, truncate, drop and back up tables straight from the schema tree
 - Compare two schemas and get the script that syncs them
 - Copy any object's DDL in one click
-- Import a CSV or run a `.sql` script
+- Import a CSV or JSON file, or run a `.sql` script
 - Save and reuse queries
 - Export anything in one click
 - Let AI assistants such as Claude read your databases over MCP - and change them only where you allow it
@@ -112,7 +112,7 @@ Under the hood:
   </tr>
   <tr>
     <td align="center"><a href="docs/screenshots/10.webp"><img alt="Plan viewer" src="docs/screenshots/10-800.webp" width="100%"></a><br><sub><b>Plan viewer</b></sub></td>
-    <td align="center"><a href="docs/screenshots/11.webp"><img alt="CSV & SQL import" src="docs/screenshots/11-800.webp" width="100%"></a><br><sub><b>CSV & SQL import</b></sub></td>
+    <td align="center"><a href="docs/screenshots/11.webp"><img alt="CSV, JSON & SQL import" src="docs/screenshots/11-800.webp" width="100%"></a><br><sub><b>CSV, JSON & SQL import</b></sub></td>
     <td align="center"><a href="docs/screenshots/12.webp"><img alt="Structure editor" src="docs/screenshots/12-800.webp" width="100%"></a><br><sub><b>Structure editor</b></sub></td>
   </tr>
   <tr>
@@ -151,7 +151,7 @@ Every feature in detail, one area per page:
 | [🧠 SQL Editor](guide/editor.md) | Autocomplete, multiple cursors, scripts, transactions, the query plan viewer, saved queries and history |
 | [🗃️ Schema Explorer](guide/schema.md) | The schema tree, ER diagrams, schema compare, Copy DDL, schema changes, the structure editor, table backups |
 | [📊 Results Grid](guide/results.md) | Sorting, selection stats, quick charts, the cell and JSON viewers, editing data |
-| [📥 Import & Export](guide/import-export.md) | CSV and SQL import, export formats |
+| [📥 Import & Export](guide/import-export.md) | CSV, JSON and SQL import, export formats |
 | [🤖 AI Assistants (MCP)](guide/ai-assistants.md) | Letting AI apps read your databases, and change them only where you allow it |
 | [🌍 The App](guide/app.md) | Themes, languages, palettes, the status bar, keyboard shortcuts, the data folder, auto updates |
 | [🎨 Themes](guide/themes.md) | The 21 built-in themes, Select theme…, and making your own |

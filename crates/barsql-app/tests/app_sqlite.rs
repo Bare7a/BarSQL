@@ -3,8 +3,8 @@ mod support;
 use std::time::{Duration, Instant};
 
 use barsql_app::{
-    AppEvent, BackupOutcome, BackupRequest, CsvImportRequest, CsvOptions, ResultEdits, ResultTable, RunEvent,
-    SqlImportRequest, Unsaved,
+    AppEvent, BackupOutcome, BackupRequest, CsvOptions, ResultEdits, ResultTable, RunEvent, SqlImportRequest,
+    TableFormat, TableImportRequest, Unsaved,
 };
 use barsql_core::schema::primary_keys;
 use barsql_core::{DriverType, ObjectKind, Row, RowDelete, RowUpdate, SavedQuery, TableDataRequest, Value};
@@ -640,22 +640,22 @@ async fn import_fixture(file: &str, content: &str) -> (Fixture, String, String) 
     (f, id, path)
 }
 
-async fn run_csv(f: &Fixture, id: &str, req: CsvImportRequest) -> barsql_app::ImportResult {
-    let (_, done) = import_outcome(f.app.import_csv(id, "imp", req).await.unwrap()).await;
+async fn run_import(f: &Fixture, id: &str, req: TableImportRequest) -> barsql_app::ImportResult {
+    let (_, done) = import_outcome(f.app.import_table(id, "imp", req).await.unwrap()).await;
     done.result.unwrap_or_else(|| panic!("import failed: {}", done.error))
 }
 
 #[tokio::test]
 async fn csv_import_creates_the_table_and_loads_rows() {
     let (f, id, path) = import_fixture("people.csv", "id,name,score\n1,Alice,9.5\n2,Bob,7\n3,Carol,8.25\n").await;
-    let result = run_csv(
+    let result = run_import(
         &f,
         &id,
-        CsvImportRequest {
+        TableImportRequest {
             path,
             table: "people".into(),
             create_table: true,
-            options: header(true),
+            format: TableFormat::Csv(header(true)),
             mapping: names(&["id", "name", "score"]),
             column_types: names(&["int", "text", "float"]),
             ..Default::default()
@@ -673,13 +673,13 @@ async fn csv_import_creates_the_table_and_loads_rows() {
 async fn csv_import_mapping_nulls_and_bad_rows() {
     let (f, id, path) = import_fixture("people.csv", "id,name,ignored\n1,Alice,junk\n2,Bob,junk\n").await;
     f.exec(&id, "CREATE TABLE people (id INTEGER NOT NULL, name TEXT)").await;
-    let result = run_csv(
+    let result = run_import(
         &f,
         &id,
-        CsvImportRequest {
+        TableImportRequest {
             path,
             table: "people".into(),
-            options: header(true),
+            format: TableFormat::Csv(header(true)),
             mapping: names(&["id", "name", ""]),
             ..Default::default()
         },
@@ -690,13 +690,13 @@ async fn csv_import_mapping_nulls_and_bad_rows() {
 
     let path = f.write("nulls.csv", "id,name\n1,\n2,\\N\n3,Carol\n");
     let options = CsvOptions { has_header: true, null_literal: "\\N".into(), ..Default::default() };
-    run_csv(
+    run_import(
         &f,
         &id,
-        CsvImportRequest {
+        TableImportRequest {
             path,
             table: "people".into(),
-            options,
+            format: TableFormat::Csv(options),
             mapping: names(&["id", "name"]),
             ..Default::default()
         },
@@ -705,13 +705,13 @@ async fn csv_import_mapping_nulls_and_bad_rows() {
     assert_eq!(f.query(&id, "SELECT COUNT(*) FROM people WHERE name IS NULL").await, [["2"]]);
 
     let path = f.write("bad.csv", "id,name\n1,Alice\n2,Bob\n,Carol\n4,Dave\n");
-    let result = run_csv(
+    let result = run_import(
         &f,
         &id,
-        CsvImportRequest {
+        TableImportRequest {
             path,
             table: "people".into(),
-            options: header(true),
+            format: TableFormat::Csv(header(true)),
             mapping: names(&["id", "name"]),
             batch_size: 10,
             ..Default::default()
@@ -726,16 +726,16 @@ async fn csv_import_mapping_nulls_and_bad_rows() {
 async fn csv_import_stop_on_error_keeps_committed_batches() {
     let (f, id, path) = import_fixture("people.csv", "id,name\n1,Alice\n,Bob\n3,Carol\n").await;
     f.exec(&id, "CREATE TABLE people (id INTEGER NOT NULL, name TEXT)").await;
-    let req = CsvImportRequest {
+    let req = TableImportRequest {
         path,
         table: "people".into(),
-        options: header(true),
+        format: TableFormat::Csv(header(true)),
         mapping: names(&["id", "name"]),
         batch_size: 1,
         stop_on_error: true,
         ..Default::default()
     };
-    let (_, done) = import_outcome(f.app.import_csv(&id, "imp", req).await.unwrap()).await;
+    let (_, done) = import_outcome(f.app.import_table(&id, "imp", req).await.unwrap()).await;
     assert!(done.result.is_none() && !done.error.is_empty());
     assert_eq!(f.query(&id, "SELECT COUNT(*) FROM people").await, [["1"]]);
 }
@@ -745,14 +745,14 @@ async fn csv_import_truncates_headerless_and_booleans() {
     let (f, id, path) = import_fixture("people.csv", "id,name\n9,Zoe\n").await;
     f.exec(&id, "CREATE TABLE people (id INTEGER, name TEXT)").await;
     f.exec(&id, "INSERT INTO people (id, name) VALUES (1, 'Old')").await;
-    run_csv(
+    run_import(
         &f,
         &id,
-        CsvImportRequest {
+        TableImportRequest {
             path,
             table: "people".into(),
             truncate: true,
-            options: header(true),
+            format: TableFormat::Csv(header(true)),
             mapping: names(&["id", "name"]),
             ..Default::default()
         },
@@ -761,14 +761,14 @@ async fn csv_import_truncates_headerless_and_booleans() {
     assert_eq!(f.query(&id, "SELECT name FROM people").await, [["Zoe"]]);
 
     let path = f.write("headerless.csv", "1,Alice\n2,Bob\n");
-    run_csv(
+    run_import(
         &f,
         &id,
-        CsvImportRequest {
+        TableImportRequest {
             path,
             table: "people2".into(),
             create_table: true,
-            options: header(false),
+            format: TableFormat::Csv(header(false)),
             mapping: names(&["col1", "col2"]),
             column_types: names(&["int", "text"]),
             ..Default::default()
@@ -778,14 +778,14 @@ async fn csv_import_truncates_headerless_and_booleans() {
     assert_eq!(f.query(&id, "SELECT col2 FROM people2 ORDER BY col1").await, [["Alice"], ["Bob"]]);
 
     let path = f.write("flags.csv", "id,active\n1,true\n2,no\n3,Y\n");
-    run_csv(
+    run_import(
         &f,
         &id,
-        CsvImportRequest {
+        TableImportRequest {
             path,
             table: "flags".into(),
             create_table: true,
-            options: header(true),
+            format: TableFormat::Csv(header(true)),
             mapping: names(&["id", "active"]),
             column_types: names(&["int", "bool"]),
             ..Default::default()
@@ -799,13 +799,13 @@ async fn csv_import_truncates_headerless_and_booleans() {
 async fn csv_import_value_shapes() {
     let (f, id, path) = import_fixture("blanks.csv", "id,a,b\n1,,\"\"\n").await;
     f.exec(&id, "CREATE TABLE t (id INTEGER, a TEXT, b TEXT NOT NULL)").await;
-    run_csv(
+    run_import(
         &f,
         &id,
-        CsvImportRequest {
+        TableImportRequest {
             path,
             table: "t".into(),
-            options: header(true),
+            format: TableFormat::Csv(header(true)),
             mapping: names(&["id", "a", "b"]),
             ..Default::default()
         },
@@ -815,13 +815,13 @@ async fn csv_import_value_shapes() {
 
     f.exec(&id, "CREATE TABLE f (v TEXT)").await;
     let path = f.write("formulas.csv", "v\n'=1+1\n'@handle\n'-not a number\n'plain\nO'Brien\n");
-    run_csv(
+    run_import(
         &f,
         &id,
-        CsvImportRequest {
+        TableImportRequest {
             path,
             table: "f".into(),
-            options: header(true),
+            format: TableFormat::Csv(header(true)),
             mapping: names(&["v"]),
             ..Default::default()
         },
@@ -833,23 +833,29 @@ async fn csv_import_value_shapes() {
     f.exec(&id, "CREATE TABLE n (v TEXT)").await;
     let path = f.write("nulls.csv", "v\n\"\\N\"\n");
     let options = CsvOptions { has_header: true, null_literal: "\\N".into(), ..Default::default() };
-    run_csv(
+    run_import(
         &f,
         &id,
-        CsvImportRequest { path, table: "n".into(), options, mapping: names(&["v"]), ..Default::default() },
+        TableImportRequest {
+            path,
+            table: "n".into(),
+            format: TableFormat::Csv(options),
+            mapping: names(&["v"]),
+            ..Default::default()
+        },
     )
     .await;
     assert_eq!(f.query(&id, "SELECT v IS NULL FROM n").await, [["1"]], "the NULL literal beats quoting");
 
     f.exec(&id, "CREATE TABLE b (v TEXT)").await;
     let path = f.write("flags.csv", "v\ntrue\nf\n");
-    run_csv(
+    run_import(
         &f,
         &id,
-        CsvImportRequest {
+        TableImportRequest {
             path,
             table: "b".into(),
-            options: header(true),
+            format: TableFormat::Csv(header(true)),
             mapping: names(&["v"]),
             column_types: names(&["bool"]),
             ..Default::default()
@@ -863,14 +869,137 @@ async fn csv_import_value_shapes() {
 async fn csv_import_reports_the_row_target_in_progress() {
     let (f, id, path) = import_fixture("people.csv", "id,name\n1,Alice\n2,Bob\n3,Carol\n").await;
     f.exec(&id, "CREATE TABLE people (id INTEGER, name TEXT)").await;
-    let req = CsvImportRequest {
+    let req = TableImportRequest {
         path,
         table: "people".into(),
-        options: header(true),
+        format: TableFormat::Csv(header(true)),
         mapping: names(&["id", "name"]),
         ..Default::default()
     };
-    let (progress, done) = import_outcome(f.app.import_csv(&id, "imp", req).await.unwrap()).await;
+    let (progress, done) = import_outcome(f.app.import_table(&id, "imp", req).await.unwrap()).await;
+    assert_eq!(done.result.unwrap().inserted, 3);
+    let last = progress.last().expect("a final progress event");
+    assert_eq!((last.total_rows, last.processed, last.inserted), (3, 3, 3));
+    assert_eq!(last.bytes_read, last.total_bytes);
+}
+
+fn json(keys: &[&str]) -> TableFormat {
+    TableFormat::Json { keys: names(keys) }
+}
+
+#[tokio::test]
+async fn json_import_creates_the_table_from_its_preview() {
+    let content = r#"[
+  {"id": 1, "name": "Alice", "tags": ["a", "b"], "score": 9.5, "ok": true},
+  {"id": 2, "name": "Bob", "tags": null, "score": 7, "ok": false}
+]"#;
+    let (f, id, path) = import_fixture("people.json", content).await;
+    let preview = f.app.preview_json_file(&id, &path).unwrap();
+    assert_eq!(preview.inferred_types, ["int", "text", "json", "float", "bool"]);
+    assert_eq!(preview.sql_types, ["INTEGER", "TEXT", "TEXT", "REAL", "INTEGER"]);
+    let result = run_import(
+        &f,
+        &id,
+        TableImportRequest {
+            path,
+            table: "people".into(),
+            create_table: true,
+            format: TableFormat::Json { keys: preview.keys.clone() },
+            mapping: preview.columns.clone(),
+            column_types: preview.inferred_types.clone(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!((result.inserted, result.skipped), (2, 0));
+    assert_eq!(
+        f.query(&id, "SELECT id, name, tags, score, ok FROM people ORDER BY id").await,
+        [["1", "Alice", "[\"a\", \"b\"]", "9.5", "1"], ["2", "Bob", "NULL", "7", "0"]]
+    );
+}
+
+#[tokio::test]
+async fn json_lines_load_into_an_existing_table_by_key() {
+    let content = "{\"ID\": 1, \"note\": \"plain\", \"amount\": 12345678901234567890123}\n\
+                   {\"ID\": 2, \"note\": \"\", \"extra\": true}\n\
+                   {\"ID\": 3, \"note\": {\"nested\": [1, 2]}, \"amount\": null}\n";
+    let (f, id, path) = import_fixture("rows.jsonl", content).await;
+    f.exec(&id, "CREATE TABLE t (id INTEGER, note TEXT, amount TEXT)").await;
+    let result = run_import(
+        &f,
+        &id,
+        TableImportRequest {
+            path,
+            table: "t".into(),
+            format: json(&["ID", "note", "amount"]),
+            mapping: names(&["id", "note", "amount"]),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!((result.inserted, result.skipped), (3, 0));
+    assert_eq!(result.ignored_keys, ["extra"], "a key the preview never saw");
+    assert_eq!(
+        f.query(&id, "SELECT id, note, amount FROM t ORDER BY id").await,
+        [["1", "plain", "12345678901234567890123"], ["2", "", "NULL"], ["3", "{\"nested\": [1, 2]}", "NULL"]]
+    );
+}
+
+#[tokio::test]
+async fn json_values_load_by_the_target_columns_type() {
+    let content = r#"[{"j": "just a string", "k": {"a": 1}, "n": "", "flag": true, "word": false, "skip": 1}]"#;
+    let (f, id, path) = import_fixture("shapes.json", content).await;
+    f.exec(&id, "CREATE TABLE s (j JSON, k JSON, n INTEGER, flag BOOLEAN, word TEXT)").await;
+    let result = run_import(
+        &f,
+        &id,
+        TableImportRequest {
+            path,
+            table: "s".into(),
+            format: json(&["j", "k", "n", "flag", "word", "skip"]),
+            mapping: names(&["j", "k", "n", "flag", "word", ""]),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(result.ignored_keys.is_empty(), "a skipped column's key was seen: {:?}", result.ignored_keys);
+    assert_eq!(
+        f.query(&id, "SELECT j, k, n, flag, word FROM s").await,
+        [["\"just a string\"", "{\"a\": 1}", "NULL", "1", "false"]]
+    );
+}
+
+#[tokio::test]
+async fn json_import_skips_bad_rows_and_names_their_lines() {
+    let (f, id, path) = import_fixture("bad.jsonl", "{\"id\":1}\n{\"id\":}\n[2]\n{\"id\":3}\n").await;
+    f.exec(&id, "CREATE TABLE t (id INTEGER)").await;
+    let req = TableImportRequest {
+        path,
+        table: "t".into(),
+        format: json(&["id"]),
+        mapping: names(&["id"]),
+        ..Default::default()
+    };
+    let result = run_import(&f, &id, req.clone()).await;
+    assert_eq!((result.inserted, result.skipped), (2, 2));
+    assert_eq!(result.errors, ["line 2: expected value", "line 3: invalid type: sequence, expected a JSON object"]);
+    let stop = TableImportRequest { stop_on_error: true, ..req };
+    let (_, done) = import_outcome(f.app.import_table(&id, "imp", stop).await.unwrap()).await;
+    assert_eq!(done.error, "line 2: expected value");
+}
+
+#[tokio::test]
+async fn json_import_reports_rows_and_bytes_in_progress() {
+    let (f, id, path) = import_fixture("p.json", "[{\"id\":1},{\"id\":2},{\"id\":3}]").await;
+    f.exec(&id, "CREATE TABLE t (id INTEGER)").await;
+    let req = TableImportRequest {
+        path,
+        table: "t".into(),
+        format: json(&["id"]),
+        mapping: names(&["id"]),
+        ..Default::default()
+    };
+    let (progress, done) = import_outcome(f.app.import_table(&id, "imp", req).await.unwrap()).await;
     assert_eq!(done.result.unwrap().inserted, 3);
     let last = progress.last().expect("a final progress event");
     assert_eq!((last.total_rows, last.processed, last.inserted), (3, 3, 3));
@@ -942,16 +1071,16 @@ async fn sql_import_runs_statements_and_reports_failures() {
 async fn imports_validate_the_request_and_the_connection() {
     let (f, id, path) = import_fixture("people.csv", "id\n1\n").await;
     let base =
-        CsvImportRequest { path: path.clone(), table: "t".into(), mapping: names(&["id"]), ..Default::default() };
-    assert!(f.app.import_csv(&id, "", base.clone()).await.is_err());
-    assert!(f.app.import_csv(&id, "i", CsvImportRequest { path: String::new(), ..base.clone() }).await.is_err());
-    assert!(f.app.import_csv(&id, "i", CsvImportRequest { table: String::new(), ..base.clone() }).await.is_err());
-    assert!(f.app.import_csv(&id, "i", CsvImportRequest { mapping: vec![], ..base.clone() }).await.is_err());
+        TableImportRequest { path: path.clone(), table: "t".into(), mapping: names(&["id"]), ..Default::default() };
+    assert!(f.app.import_table(&id, "", base.clone()).await.is_err());
+    assert!(f.app.import_table(&id, "i", TableImportRequest { path: String::new(), ..base.clone() }).await.is_err());
+    assert!(f.app.import_table(&id, "i", TableImportRequest { table: String::new(), ..base.clone() }).await.is_err());
+    assert!(f.app.import_table(&id, "i", TableImportRequest { mapping: vec![], ..base.clone() }).await.is_err());
 
     let mut cfg = f.app.list_connections().remove(0);
     cfg.read_only = true;
     f.app.save_connection(cfg).await.unwrap();
-    assert!(f.app.import_csv(&id, "i", base).await.is_err());
+    assert!(f.app.import_table(&id, "i", base).await.is_err());
     assert!(f.app.import_sql(&id, "i", SqlImportRequest { path, stop_on_error: false }).await.is_err());
 }
 

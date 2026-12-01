@@ -22,6 +22,10 @@ fn write_csv(e: &E2e, csv: &str) -> String {
     e.write(&format!("{}.csv", unique_table("export")), &format!("{csv}\n"))
 }
 
+fn write_json(e: &E2e, json: &str) -> String {
+    e.write(&format!("{}.json", unique_table("export")), &format!("{json}\n"))
+}
+
 // NULL vs '' quoting, the formula guard and MySQL datetime literals must survive the trip.
 each_engine!(async fn round_trip_export_then_import(e) {
     let columns = match e.kind {
@@ -54,6 +58,70 @@ each_engine!(async fn round_trip_export_then_import(e) {
     assert_eq!(result.skipped, 0, "rows were rejected: {}", first_error(&result));
     let (before, after) = (e.query(&select(&src)).await, e.query(&select(&dst)).await);
     assert_eq!(after.rows, before.rows, "the round trip changed the rows\n{exported}");
+});
+
+// A JSON null in a json column comes back as SQL NULL, since the export writes both as null. So no row has one.
+each_engine!(async fn round_trip_json_export_then_import(e) {
+    let columns = match e.kind {
+        Kind::ClickHouse => "id Int32, nullable_text Nullable(String), empty_text String, payload Nullable(String), \
+                             amount Nullable(Decimal(10, 2)), flag Nullable(Bool), note Nullable(String)"
+            .to_string(),
+        Kind::SqlServer => "id INT, nullable_text NVARCHAR(MAX), empty_text NVARCHAR(MAX) NOT NULL, \
+                            payload NVARCHAR(MAX), amount DECIMAL(10,2), flag BIT, note NVARCHAR(MAX)"
+            .to_string(),
+        Kind::Postgres | Kind::MySql | Kind::MariaDb | Kind::Turso => format!(
+            "id INT, nullable_text TEXT, empty_text TEXT NOT NULL, payload {}, amount DECIMAL(10,2), flag {}, note TEXT",
+            e.json_type(),
+            e.bool_type()
+        ),
+    };
+    let (src, dst) = fresh_tables(&e, "rtj", &columns).await;
+    let (yes, no) = if e.is_sqlserver() { ("1", "0") } else { ("TRUE", "FALSE") };
+    e.exec(&format!(
+        r#"INSERT INTO {src} (id, nullable_text, empty_text, payload, amount, flag, note) VALUES
+            (1, NULL, '', '{{"a": 1, "b": [true, null]}}', 12.34, {yes}, 'plain'),
+            (2, 'set', 'x', '{{"nested": {{"k": "v, with comma"}}}}', NULL, {no}, ''),
+            (3, NULL, '', '[1, "two"]', 0.00, NULL, '-not a number')"#
+    ))
+    .await;
+    let cols = names(&["id", "nullable_text", "empty_text", "payload", "amount", "flag", "note"]);
+    let select = |table: &str| format!("SELECT {} FROM {table} ORDER BY id", cols.join(", "));
+    let exported = e.stream(&select(&src)).await.export(ExportFormat::Json);
+    let result = e.import_json(&dst, &cols, &write_json(&e, &exported)).await;
+    assert_eq!(result.skipped, 0, "rows were rejected: {}", first_error(&result));
+    let (before, after) = (e.query(&select(&src)).await, e.query(&select(&dst)).await);
+    assert_eq!(after.rows, before.rows, "the round trip changed the rows\n{exported}");
+});
+
+// Keys come and go from row to row, so a missing one is NULL.
+each_engine!(async fn json_lines_rows_with_their_own_keys(e) {
+    let (score, flag, payload) = match e.kind {
+        Kind::ClickHouse => ("Nullable(Decimal(10, 2))", "Nullable(Bool)", "Nullable(String)"),
+        _ => ("DECIMAL(10,2)", e.bool_type(), e.json_type()),
+    };
+    let name = match e.kind {
+        Kind::ClickHouse => "Nullable(String)",
+        Kind::SqlServer => "NVARCHAR(MAX)",
+        _ => "TEXT",
+    };
+    let columns = format!("id INT, name {name}, score {score}, active {flag}, payload {payload}");
+    let (src, dst) = fresh_tables(&e, "jsonl", &columns).await;
+    let yes = if e.is_sqlserver() { "1" } else { "TRUE" };
+    e.exec(&format!(
+        r#"INSERT INTO {src} (id, name, score, active, payload) VALUES
+            (1, 'ann', 12.5, NULL, NULL), (2, NULL, NULL, {yes}, '{{"k": [1, 2]}}'), (3, '', NULL, NULL, NULL)"#
+    ))
+    .await;
+    let lines = "{\"id\": 1, \"name\": \"ann\", \"score\": 12.5}\n\
+                 {\"id\": 2, \"active\": true, \"payload\": {\"k\": [1, 2]}}\n\
+                 \n\
+                 {\"id\": 3, \"name\": \"\", \"score\": null}\n";
+    let path = e.write(&format!("{}.jsonl", unique_table("lines")), lines);
+    let cols = names(&["id", "name", "score", "active", "payload"]);
+    let result = e.import_json(&dst, &cols, &path).await;
+    assert_eq!((result.inserted, result.skipped), (3, 0), "rejected: {}", first_error(&result));
+    let select = |table: &str| format!("SELECT {} FROM {table} ORDER BY id", cols.join(", "));
+    assert_eq!(e.query(&select(&dst)).await.rows, e.query(&select(&src)).await.rows);
 });
 
 each_engine!(async fn bit_columns_round_trip_through_csv_and_sql_inserts(e) {
@@ -119,6 +187,14 @@ const SHAPES: &[(&str, &str, &str, &str)] = &[
 ];
 
 each_engine!(async fn round_trip_value_shapes(e) {
+    value_shapes(&e, ExportFormat::Csv).await;
+});
+
+each_engine!(async fn round_trip_value_shapes_through_json(e) {
+    value_shapes(&e, ExportFormat::Json).await;
+});
+
+async fn value_shapes(e: &E2e, format: ExportFormat) {
     // rid keeps a NULL-only row from exporting as a blank line, which CSV skips.
     let mut cols = vec!["rid".to_string()];
     let mut defs = vec!["rid INT".to_string()];
@@ -164,7 +240,7 @@ each_engine!(async fn round_trip_value_shapes(e) {
         };
         vals.push(value);
     }
-    let (src, dst) = fresh_tables(&e, "rt2", &defs.join(", ")).await;
+    let (src, dst) = fresh_tables(e, "rt2", &defs.join(", ")).await;
     e.exec(&format!("INSERT INTO {src} ({}) VALUES ({})", cols.join(", "), vals.join(", "))).await;
     let select = format!("SELECT {} FROM {src}", cols.join(", "));
     let before = e.stream(&select).await;
@@ -174,22 +250,31 @@ each_engine!(async fn round_trip_value_shapes(e) {
     for (i, (col, ..)) in SHAPES.iter().enumerate() {
         let pair = names(&["rid", col]);
         let types = [before.types[0].clone(), before.types[i + 1].clone()];
-        let csv = export_to_string(ExportFormat::Csv, &pair, &types, None, None, [vec![chunk.cell(0, 0), chunk.cell(0, i + 1)]]);
+        let exported =
+            export_to_string(format, &pair, &types, None, None, [vec![chunk.cell(0, 0), chunk.cell(0, i + 1)]]);
         // ClickHouse deletes only with a WHERE.
         let empty = if e.is_clickhouse() { format!("TRUNCATE TABLE {dst}") } else { format!("DELETE FROM {dst}") };
         e.exec(&empty).await;
-        let result = e.import_csv(&dst, &pair, &write_csv(&e, &csv)).await;
+        let json = format == ExportFormat::Json;
+        let result = if json {
+            e.import_json(&dst, &pair, &write_json(e, &exported)).await
+        } else {
+            e.import_csv(&dst, &pair, &write_csv(e, &exported)).await
+        };
         if result.skipped > 0 {
             failures.push(format!("{col:<18} rejected: {}", first_error(&result)));
             continue;
         }
         let got = e.query(&format!("SELECT {col} FROM {dst}")).await.rows.remove(0).remove(0);
-        if got != want_row[i + 1] {
-            failures.push(format!("{col:<18} changed: {:?} -> {got:?}\n{csv}", want_row[i + 1]));
+        // JSON writes a json column's JSON null like SQL NULL.
+        let want =
+            if json && exported.contains(&format!("\"{col}\": null")) { Value::Null } else { want_row[i + 1].clone() };
+        if got != want {
+            failures.push(format!("{col:<18} changed: {want:?} -> {got:?}\n{exported}"));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-});
+}
 
 // A file that quotes every field still loads, with '' only where the column can hold one.
 each_engine!(async fn import_quoted_empty_fields_by_column_type(e) {

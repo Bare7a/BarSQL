@@ -7,6 +7,7 @@ use barsql_sql::dml::sql_type_for;
 use serde::{Deserialize, Serialize};
 
 use crate::csv::{CsvField, CsvReader, Source, csv_values};
+use crate::json_import::JsonShape;
 
 const CANDIDATE_DELIMITERS: [char; 4] = [',', ';', '\t', '|'];
 pub const PREVIEW_ROW_LIMIT: usize = 100;
@@ -120,6 +121,8 @@ pub const INFER_FLOAT: &str = "float";
 pub const INFER_DATE: &str = "date";
 pub const INFER_TIMESTAMP: &str = "timestamp";
 pub const INFER_TEXT: &str = "text";
+// JSON imports only.
+pub const INFER_JSON: &str = "json";
 
 const INFER_ORDER: [&str; 5] = [INFER_BOOL, INFER_INT, INFER_FLOAT, INFER_DATE, INFER_TIMESTAMP];
 
@@ -217,6 +220,14 @@ pub struct ImportPreview {
     // Some bytes weren't UTF-8 and read as U+FFFD. A file too large to count is checked only in the sample.
     #[serde(default, skip_serializing_if = "is_false")]
     pub not_utf8: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_shape: Option<JsonShape>,
+    // The JSON key behind each column, which unique_column_names may have renamed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
+    // Columns and types come from the first SAMPLE_ROWS rows only.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sampled: bool,
 }
 
 pub fn preview_file(path: &Path, driver: &DriverType, opts: &CsvOptions) -> Result<ImportPreview, String> {
@@ -245,6 +256,7 @@ pub fn preview_file(path: &Path, driver: &DriverType, opts: &CsvOptions) -> Resu
         truncated,
         total_rows: scanned.map_or(0, |scan| scan.rows),
         not_utf8: scanned.is_some_and(|scan| scan.not_utf8) || reader.replaced() > 0,
+        ..Default::default()
     })
 }
 

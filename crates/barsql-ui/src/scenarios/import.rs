@@ -4,7 +4,7 @@ use gpui_kit::{Entity, TestAppContext};
 
 use super::driver::{Driver, open};
 use crate::file_dialogs::Stub;
-use crate::import_dialog::{ImportDialog, Opened, Shown};
+use crate::import_dialog::{ImportDialog, Opened, Shown, Step};
 
 const IMPORT_INTO_TABLE: usize = 5;
 
@@ -25,15 +25,22 @@ fn prepared<'a>(cx: &'a mut TestAppContext, seed: &str) -> Driver<'a> {
     app
 }
 
-// Stub makes the file picker return `path`.
+// Stub makes the file picker return `path`. Waits until the file is read.
 fn browse(app: &mut Driver, path: &Path) {
     app.cx.update(|_, cx| cx.set_global(Stub(Some(path.to_path_buf()))));
     app.click("import-browse");
     let dialog = dialog(app);
-    app.settle(|cx| cx.update(|_, cx| dialog.read(cx).shown(cx).preview_rows.is_some()));
+    app.settle(|cx| cx.update(|_, cx| dialog.read(cx).shown(cx).read));
 }
 
+// Next up to the last step, whose button imports.
 fn import(app: &mut Driver) -> (i64, i64) {
+    for _ in 0..3 {
+        if app.shown("import-run") {
+            break;
+        }
+        app.click("import-next");
+    }
     app.click("import-run");
     let dialog = dialog(app);
     app.settle(|cx| {
@@ -51,26 +58,39 @@ fn toolbar_import(app: &mut Driver) {
 }
 
 #[gpui_kit::test]
-fn the_toolbar_import_opens_on_csv_with_its_parse_options(cx: &mut TestAppContext) {
+fn the_toolbar_import_opens_on_the_file_step(cx: &mut TestAppContext) {
     let mut app = open(cx);
     app.connect();
     toolbar_import(&mut app);
     assert!(app.dialog_open());
     let state = shown(&mut app);
-    assert!(state.csv && state.has_header && !state.can_run);
-    assert!(app.shown("import-delimiter") && app.shown("import-header"));
+    assert!(state.step == Step::File && state.format.is_none() && state.has_header && !state.can_run);
+    assert!(app.shown("import-drop") && app.shown("import-target-new"));
+    assert!(!app.shown("import-delimiter"), "the parse options wait for the Preview step");
 }
 
 #[gpui_kit::test]
-fn sql_mode_hides_the_csv_parse_options(cx: &mut TestAppContext) {
+fn a_sql_file_goes_from_its_file_straight_to_the_import(cx: &mut TestAppContext) {
     let mut app = open(cx);
     app.connect();
     toolbar_import(&mut app);
-    app.click("import-kind-sql");
-    assert!(!app.shown("import-delimiter") && !app.shown("import-header"));
-    assert!(app.shown("import-stop-sql"), "Stop at the first error");
-    app.click("import-kind-csv");
-    assert!(app.shown("import-delimiter"));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("seed.sql");
+    std::fs::write(
+        &path,
+        "CREATE TABLE e2e_seeded (id INTEGER);
+INSERT INTO e2e_seeded VALUES (1);
+",
+    )
+    .unwrap();
+    browse(&mut app, &path);
+    assert!(!app.shown("import-target-new"), "a script loads no table of its own");
+    assert!(app.shown("import-step-1") && !app.shown("import-step-2"), "File and Import, nothing between");
+    app.click("import-next");
+    assert_eq!(shown(&mut app).step, Step::Import);
+    assert!(app.shown("import-stop"), "Stop at the first error");
+    assert_eq!(import(&mut app), (1, 0), "the INSERT's row");
+    assert_eq!(app.query("SELECT count(*) FROM e2e_seeded")[0][0], barsql_core::Value::Int(1));
 }
 
 #[gpui_kit::test]
@@ -133,15 +153,54 @@ fn an_exported_csv_reimports_with_nulls_and_formula_text_intact(cx: &mut TestApp
     assert_eq!(app.query(exact)[0][0], barsql_core::Value::Int(6), "each row came back exactly");
 }
 
-// Enter imports. Once the import is through Enter closes, so a second press can't load the file twice.
 #[gpui_kit::test]
-fn enter_imports_and_then_closes(cx: &mut TestAppContext) {
+fn an_exported_json_reimports_with_nulls_and_quotes_intact(cx: &mut TestAppContext) {
+    let mut app = prepared(
+        cx,
+        "CREATE TABLE e2e_json_rt (id INTEGER, txt TEXT, n REAL);
+         INSERT INTO e2e_json_rt VALUES (1, NULL, 1.5), (2, '', NULL), (3, 'say \"hi\"', 0)",
+    );
+    app.run("SELECT * FROM e2e_json_rt ORDER BY id;");
+    app.click("export-results");
+    app.menu_pick("export-format", 2);
+    app.click("export-copy");
+    app.pause();
+    let json = app.cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
+    assert!(
+        json.starts_with(
+            "[
+  {"
+        ),
+        "{json}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("roundtrip.json");
+    std::fs::write(&path, &json).unwrap();
+    app.context_menu("tree:t:main.e2e_json_rt", IMPORT_INTO_TABLE);
+    browse(&mut app, &path);
+    assert_eq!(shown(&mut app).format, Some(barsql_app::FileFormat::Json));
+    assert_eq!(import(&mut app), (3, 0));
+    let exact = "SELECT count(*) FROM e2e_json_rt WHERE (id = 1 AND txt IS NULL AND n = 1.5)
+        OR (id = 2 AND txt = '' AND n IS NULL) OR (id = 3 AND txt = 'say \"hi\"' AND n = 0)";
+    assert_eq!(app.query(exact)[0][0], barsql_core::Value::Int(6), "each row came back exactly");
+}
+
+// Enter walks the steps and imports on the last. Once the import is through it closes, so a second press can't
+// load the file twice.
+#[gpui_kit::test]
+fn enter_walks_to_the_import_runs_it_and_closes(cx: &mut TestAppContext) {
     let mut app = prepared(cx, "CREATE TABLE e2e_import_enter (id INTEGER PRIMARY KEY, name TEXT)");
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("enter.csv");
     std::fs::write(&path, "id,name\n1,ann\n2,bob\n").unwrap();
     app.context_menu("tree:t:main.e2e_import_enter", IMPORT_INTO_TABLE);
     browse(&mut app, &path);
+    for want in [Step::Preview, Step::Columns, Step::Import] {
+        app.keys("enter");
+        assert_eq!(shown(&mut app).step, want);
+    }
+    assert!(shown(&mut app).result.is_none(), "nothing has run yet");
     app.keys("enter");
     let dialog = dialog(&mut app);
     app.settle(|cx| cx.update(|_, cx| dialog.read(cx).shown(cx).result.is_some()));

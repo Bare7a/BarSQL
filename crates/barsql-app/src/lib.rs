@@ -28,7 +28,7 @@ use barsql_storage::Stores;
 
 pub use backup::{BackupOutcome, BackupRequest};
 pub use barsql_db::tls::install_default_provider;
-pub use barsql_io::{CsvOptions, ImportPreview};
+pub use barsql_io::{CsvOptions, FileFormat, ImportPreview, JsonShape, detect_format};
 pub use barsql_storage::{
     BuilderRef, ConnectionFolder, DiagramRef, EditorSession, EditorTab, HISTORY_LIMIT, StructureRef, TablePlace,
     TableViewRef,
@@ -38,7 +38,7 @@ pub use events::{
     AppEvent, ImportDone, ImportEvent, ImportHandle, ImportProgress, RunEvent, RunHandle, RunResult, Unsaved,
 };
 pub use files::{find_sqlite_arg, is_sqlite_file, path_from_file_url, sqlite_file_payload};
-pub use import::{CsvImportRequest, ImportResult, SqlImportRequest};
+pub use import::{ImportResult, SqlImportRequest, TableFormat, TableImportRequest};
 pub use info::{AppInfo, PathDefaults, app_info, path_defaults};
 pub use runs::BufferedResult;
 pub(crate) use runs::ChangeOutcome;

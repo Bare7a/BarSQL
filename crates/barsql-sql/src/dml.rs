@@ -317,6 +317,7 @@ pub const IMPORT_FLOAT: &str = "float";
 pub const IMPORT_DATE: &str = "date";
 pub const IMPORT_TIMESTAMP: &str = "timestamp";
 pub const IMPORT_TEXT: &str = "text";
+pub const IMPORT_JSON: &str = "json";
 
 pub fn sql_type_for(driver: &DriverType, import_type: &str) -> &'static str {
     let types = &Dialect::for_driver(driver).import_types;
@@ -326,6 +327,7 @@ pub fn sql_type_for(driver: &DriverType, import_type: &str) -> &'static str {
         IMPORT_FLOAT => types.float,
         IMPORT_DATE => types.date,
         IMPORT_TIMESTAMP => types.timestamp,
+        IMPORT_JSON => types.json,
         _ => types.text,
     }
 }
@@ -643,6 +645,12 @@ mod tests {
             (DriverType::Turso, IMPORT_FLOAT, "REAL"),
             (DriverType::SqlServer, IMPORT_TIMESTAMP, "DATETIME2"),
             (DriverType::ClickHouse, IMPORT_INT, "Nullable(Int64)"),
+            (DriverType::Postgres, IMPORT_JSON, "jsonb"),
+            (DriverType::MySql, IMPORT_JSON, "JSON"),
+            (DriverType::Sqlite, IMPORT_JSON, "TEXT"),
+            (DriverType::Turso, IMPORT_JSON, "TEXT"),
+            (DriverType::SqlServer, IMPORT_JSON, "NVARCHAR(MAX)"),
+            (DriverType::ClickHouse, IMPORT_JSON, "Nullable(String)"),
         ];
         for (driver, t, want) in cases {
             assert_eq!(sql_type_for(&driver, t), want, "{driver} {t}");

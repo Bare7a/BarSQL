@@ -76,19 +76,16 @@ pub fn pick_extension_files(cx: &App) -> Task<Vec<PathBuf>> {
     })
 }
 
-pub fn pick_import_file(kind: crate::import_dialog::Kind, cx: &App) -> Task<Option<PathBuf>> {
+// The dialog reads the format from the file, so one filter covers them all.
+pub fn pick_import_file(cx: &App) -> Task<Option<PathBuf>> {
     if let Some(stub) = stubbed(cx) {
         return stub;
     }
     let dialog = rfd::AsyncFileDialog::new().set_title("Select file to import");
     #[cfg(not(target_os = "macos"))]
-    let dialog = match kind {
-        crate::import_dialog::Kind::Sql => dialog.add_filter("SQL script", &["sql"]),
-        crate::import_dialog::Kind::Csv => dialog.add_filter("Delimited text", &["csv", "tsv", "txt"]),
-    }
-    .add_filter("All Files", &["*"]);
-    #[cfg(target_os = "macos")]
-    let _ = kind;
+    let dialog = dialog
+        .add_filter("Data files", &["csv", "tsv", "txt", "json", "jsonl", "ndjson", "sql"])
+        .add_filter("All Files", &["*"]);
     run(dialog.pick_file(), cx)
 }
 

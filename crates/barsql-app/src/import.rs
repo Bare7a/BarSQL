@@ -7,9 +7,12 @@ use std::time::{Duration, Instant};
 use barsql_core::{DriverType, QueryError, SqlDialect, Value};
 use barsql_db::{Cancel, ScriptEvent, Session};
 use barsql_io::csv_import::open_error;
-use barsql_io::{CsvField, CsvOptions, ImportPreview, count_rows, new_reader, preview_file};
+use barsql_io::{
+    CsvField, CsvOptions, CsvReader, ImportPreview, JsonCell, JsonError, JsonReader, count_json_rows, count_rows,
+    json_cell, new_reader, preview_file, preview_json,
+};
 use barsql_sql::dml::{
-    IMPORT_BOOL, IMPORT_DATE, IMPORT_TEXT, IMPORT_TIMESTAMP, MYSQL_BITS, accepts_empty_string, bit_digits,
+    IMPORT_BOOL, IMPORT_DATE, IMPORT_JSON, IMPORT_TEXT, IMPORT_TIMESTAMP, MYSQL_BITS, accepts_empty_string, bit_digits,
     build_batch_insert_with, build_import_create_table, build_truncate, is_bit_column,
 };
 use barsql_sql::{Dialect, READ_ONLY_ERROR, split_statement_texts};
@@ -26,19 +29,33 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CsvImportRequest {
+pub struct TableImportRequest {
     pub path: String,
     pub schema: String,
     pub table: String,
     pub create_table: bool,
     pub truncate: bool,
-    pub options: CsvOptions,
+    pub format: TableFormat,
     // Target column per file column, empty to skip it.
     pub mapping: Vec<String>,
     // Parallel to `mapping`. Used for CREATE TABLE and boolean normalization.
     pub column_types: Vec<String>,
     pub batch_size: usize,
     pub stop_on_error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TableFormat {
+    Csv(CsvOptions),
+    // The key behind each file column, in the preview's order.
+    Json { keys: Vec<String> },
+}
+
+impl Default for TableFormat {
+    fn default() -> Self {
+        Self::Csv(CsvOptions::default())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +76,9 @@ pub struct ImportResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<String>,
     pub cancelled: bool,
+    // JSON keys the preview never saw, which only a sampled file can have.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored_keys: Vec<String>,
 }
 
 impl ImportResult {
@@ -141,11 +161,19 @@ impl BarApp {
 
     // Returns once the run is registered, then progress and the outcome arrive as events.
     // Only its own id cancels it, not other work on the connection.
-    pub(crate) async fn import_csv_inner(
+    pub fn preview_json_file(&self, connection_id: &str, path: &str) -> Result<ImportPreview, QueryError> {
+        if path.is_empty() {
+            return Err(QueryError::message("no file selected"));
+        }
+        let cfg = self.config(connection_id)?;
+        preview_json(Path::new(path), &cfg.driver).map_err(QueryError::message)
+    }
+
+    pub(crate) async fn import_table_inner(
         &self,
         connection_id: &str,
         import_id: &str,
-        req: CsvImportRequest,
+        req: TableImportRequest,
     ) -> Result<ImportHandle, QueryError> {
         if import_id.is_empty() {
             return Err(QueryError::message("import id is required"));
@@ -160,7 +188,7 @@ impl BarApp {
         let (targets, sources) = resolve_mapping(&req.mapping)?;
         let connection = connection_id.to_string();
         Ok(self.run_import(import_id, connection_id, move |app, mut emitter, cancel| async move {
-            app.run_csv_import(&connection, &req, &targets, &sources, &mut emitter, &cancel).await
+            app.run_table_import(&connection, &req, &targets, &sources, &mut emitter, &cancel).await
         }))
     }
 
@@ -214,10 +242,10 @@ impl BarApp {
         ImportHandle { events: rx }
     }
 
-    async fn run_csv_import(
+    async fn run_table_import(
         &self,
         connection_id: &str,
-        req: &CsvImportRequest,
+        req: &TableImportRequest,
         targets: &[String],
         sources: &[usize],
         emitter: &mut Emitter,
@@ -227,8 +255,18 @@ impl BarApp {
         let mut file = File::open(path).map_err(|e| QueryError::message(open_error(path, &e)))?;
         let total_bytes = file.metadata().map(|m| m.len()).unwrap_or(0) as i64;
         // Before reading, so bytes_read covers only the import's own pass.
-        emitter.total_rows = count_rows(&mut file, &req.options, total_bytes as u64) as i64;
-        let mut reader = new_reader(file, &req.options).map_err(QueryError::message)?;
+        emitter.total_rows = match &req.format {
+            TableFormat::Csv(options) => count_rows(&mut file, options, total_bytes as u64),
+            TableFormat::Json { .. } => count_json_rows(&mut file, total_bytes as u64),
+        } as i64;
+        let mut rows = match &req.format {
+            TableFormat::Csv(options) => Rows::Csv(new_reader(file, options).map_err(QueryError::message)?),
+            TableFormat::Json { keys } => {
+                let reader = JsonReader::new(file).map_err(QueryError::message)?;
+                let columns = keys.iter().enumerate().map(|(i, key)| (key.clone(), i)).collect();
+                Rows::Json { reader, columns, width: keys.len() }
+            }
+        };
 
         let engine = self.engine(connection_id).await?;
         let driver = engine.driver();
@@ -243,7 +281,9 @@ impl BarApp {
         }
 
         // Read the header before any DDL, so an unreadable file fails before a table exists.
-        if req.options.has_header {
+        if let (Rows::Csv(reader), TableFormat::Csv(options)) = (&mut rows, &req.format)
+            && options.has_header
+        {
             reader.read().map_err(|e| QueryError::message(e.to_string()))?;
         }
         if req.create_table {
@@ -276,10 +316,16 @@ impl BarApp {
                 result.cancelled = true;
                 break;
             }
-            let record = match reader.read() {
-                Ok(Some(record)) => conv.build_values(record, sources),
-                Ok(None) => break,
-                Err(err) => Err(err.to_string()),
+            let record = match rows.next(&conv, sources, &mut result.ignored_keys) {
+                Next::Row(record) => record,
+                Next::End => break,
+                // The rows before it still load.
+                Next::Broken(err) if !req.stop_on_error => {
+                    result.skipped += 1;
+                    result.report([err]);
+                    break;
+                }
+                Next::Broken(err) => return Err(QueryError::message(err)),
             };
             let record = match record {
                 Ok(record) => record,
@@ -310,7 +356,7 @@ impl BarApp {
                 .await?;
             }
             // Throttled, so a file smaller than one batch still reports progress.
-            emitter.progress(processed, result.inserted, result.skipped, reader.bytes_read() as i64, total_bytes);
+            emitter.progress(processed, result.inserted, result.skipped, rows.bytes_read() as i64, total_bytes);
         }
         if !result.cancelled {
             flush(
@@ -327,7 +373,7 @@ impl BarApp {
             )
             .await?;
         }
-        emitter.progress_now(processed, result.inserted, result.skipped, reader.bytes_read() as i64, total_bytes);
+        emitter.progress_now(processed, result.inserted, result.skipped, rows.bytes_read() as i64, total_bytes);
         Ok(result)
     }
 
@@ -336,14 +382,18 @@ impl BarApp {
         &self,
         engine: &barsql_db::Engine,
         schema: &str,
-        req: &CsvImportRequest,
+        req: &TableImportRequest,
         targets: &[String],
         sources: &[usize],
     ) -> ValueConverter {
         let driver = engine.driver();
+        let (null_literal, trim) = match &req.format {
+            TableFormat::Csv(options) => (options.null_literal.clone(), options.trim_space),
+            TableFormat::Json { .. } => (String::new(), false),
+        };
         let mut conv = ValueConverter {
-            null_literal: req.options.null_literal.clone(),
-            trim: req.options.trim_space,
+            null_literal,
+            trim,
             // Postgres booleans need real bools. MySQL, SQLite and SQL Server take 1/0.
             bool_as_bool: match driver.dialect() {
                 Some(SqlDialect::Postgres | SqlDialect::ClickHouse) => true,
@@ -372,6 +422,9 @@ impl BarApp {
                 if t == IMPORT_TEXT {
                     conv.text_cols.insert(i);
                 }
+                if t == IMPORT_JSON {
+                    conv.json_cols.insert(i);
+                }
                 if mysql && (t == IMPORT_DATE || t == IMPORT_TIMESTAMP) {
                     conv.date_cols.insert(i);
                 }
@@ -392,6 +445,9 @@ impl BarApp {
             let data_type = by_name.get(&target.to_lowercase());
             if data_type.is_none_or(|t| accepts_empty_string(t)) {
                 conv.text_cols.insert(i);
+            }
+            if data_type.is_some_and(|t| is_json_type(t)) {
+                conv.json_cols.insert(i);
             }
             let upper = data_type.map(|t| barsql_sql::to_upper(t.trim())).unwrap_or_default();
             if upper.contains("BOOL") {
@@ -490,6 +546,56 @@ async fn affected_rows(session: &mut Session, stmt: &str, cancel: &Cancel) -> Re
     result.map(|_| affected)
 }
 
+enum Rows {
+    Csv(CsvReader<File>),
+    // `columns` finds a key's file column.
+    Json { reader: JsonReader<File>, columns: HashMap<String, usize>, width: usize },
+}
+
+enum Next {
+    Row(Result<Vec<Value>, String>),
+    End,
+    // Nothing after this point can be read.
+    Broken(String),
+}
+
+impl Rows {
+    fn next(&mut self, conv: &ValueConverter, sources: &[usize], ignored: &mut Vec<String>) -> Next {
+        match self {
+            Self::Csv(reader) => match reader.read() {
+                Ok(Some(record)) => Next::Row(conv.build_values(record, sources)),
+                Ok(None) => Next::End,
+                Err(err) => Next::Row(Err(err.to_string())),
+            },
+            Self::Json { reader, columns, width } => match reader.read() {
+                Ok(Some(record)) => {
+                    let mut cells: Vec<Option<JsonCell<'_>>> = vec![None; *width];
+                    for (key, raw) in &record.fields {
+                        match columns.get(key.as_ref()) {
+                            Some(&column) => cells[column] = Some(json_cell(raw)),
+                            None if ignored.len() < MAX_REPORTED_ERRORS && !ignored.iter().any(|k| k == key) => {
+                                ignored.push(key.to_string());
+                            }
+                            None => {}
+                        }
+                    }
+                    Next::Row(conv.build_json_values(&cells, sources))
+                }
+                Ok(None) => Next::End,
+                Err(JsonError::Row(err)) => Next::Row(Err(err)),
+                Err(JsonError::Fatal(err)) => Next::Broken(err),
+            },
+        }
+    }
+
+    fn bytes_read(&self) -> u64 {
+        match self {
+            Self::Csv(reader) => reader.bytes_read(),
+            Self::Json { reader, .. } => reader.bytes_read(),
+        }
+    }
+}
+
 // Retries a failed batch row by row so one bad row doesn't sink the rest.
 #[allow(clippy::too_many_arguments)]
 async fn flush(
@@ -549,6 +655,13 @@ async fn insert(
     session.execute_params(&sql, &args).await.map(|_| ())
 }
 
+// json and jsonb, not arrays of them.
+fn is_json_type(data_type: &str) -> bool {
+    let lower = data_type.trim().to_ascii_lowercase();
+    let base = lower.strip_prefix("nullable(").and_then(|t| t.strip_suffix(')')).unwrap_or(&lower);
+    matches!(base.trim(), "json" | "jsonb")
+}
+
 fn mapped_types(column_types: &[String], sources: &[usize]) -> Vec<String> {
     sources
         .iter()
@@ -571,6 +684,8 @@ struct ValueConverter {
     bit_cols: HashMap<usize, String>,
     // Columns that accept ''. Elsewhere a quoted empty field is still NULL.
     text_cols: HashSet<usize>,
+    // json and jsonb columns, which a JSON import gives every value as JSON text.
+    json_cols: HashSet<usize>,
     null_literal: String,
     trim: bool,
     bool_as_bool: bool,
@@ -592,6 +707,21 @@ impl ValueConverter {
             .collect()
     }
 
+    // `cells` holds each file column's cell, None where the row lacks its key.
+    fn build_json_values(&self, cells: &[Option<JsonCell<'_>>], sources: &[usize]) -> Result<Vec<Value>, String> {
+        sources
+            .iter()
+            .enumerate()
+            .map(|(i, &src)| {
+                let value = self.json_value(i, cells.get(src).and_then(Option::as_ref));
+                match self.bit_cols.get(&i) {
+                    Some(column) => bit_digits(column, &value),
+                    None => Ok(value),
+                }
+            })
+            .collect()
+    }
+
     fn value(&self, i: usize, field: Option<&CsvField>) -> Value {
         let Some(field) = field else { return Value::Null };
         let v = if self.trim { field.value.trim() } else { field.value.as_str() };
@@ -601,7 +731,36 @@ impl ValueConverter {
         if v.is_empty() {
             return if field.quoted && self.text_cols.contains(&i) { Value::Text(String::new()) } else { Value::Null };
         }
-        let v = undefuse_formula(v);
+        self.text_value(i, undefuse_formula(v))
+    }
+
+    // No NULL text, trimming or formula guard, which are CSV's.
+    fn json_value(&self, i: usize, cell: Option<&JsonCell<'_>>) -> Value {
+        let Some(cell) = cell else { return Value::Null };
+        if self.json_cols.contains(&i) {
+            return match cell {
+                JsonCell::Null => Value::Null,
+                JsonCell::Bool(b) => Value::Text(b.to_string()),
+                JsonCell::Number(raw) | JsonCell::Json(raw) => Value::Text(raw.to_string()),
+                JsonCell::Text(s) => Value::Text(serde_json::to_string(s).unwrap_or_default()),
+            };
+        }
+        match cell {
+            JsonCell::Null => Value::Null,
+            JsonCell::Bool(b) if self.text_cols.contains(&i) && !self.bool_cols.contains(&i) => {
+                Value::Text(b.to_string())
+            }
+            JsonCell::Bool(b) => normalize_bool(&b.to_string(), self.bool_as_bool && self.bool_cols.contains(&i)),
+            JsonCell::Text(s) if s.is_empty() && self.text_cols.contains(&i) => Value::Text(String::new()),
+            JsonCell::Text(s) if s.is_empty() => Value::Null,
+            JsonCell::Text(s) => self.text_value(i, s),
+            JsonCell::Number(raw) => self.text_value(i, raw),
+            JsonCell::Json(raw) => Value::Text(raw.to_string()),
+        }
+    }
+
+    // A value that isn't empty, as text from the file.
+    fn text_value(&self, i: usize, v: &str) -> Value {
         if self.bool_cols.contains(&i) {
             normalize_bool(v, self.bool_as_bool)
         } else if self.bool_int_cols.contains(&i) {

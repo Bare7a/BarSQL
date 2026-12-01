@@ -15,8 +15,8 @@ use futures_util::future::BoxFuture;
 
 use crate::events::{ImportHandle, RunHandle};
 use crate::{
-    ApplyError, BackupOutcome, BackupRequest, BarApp, BufferedResult, CsvImportRequest, ResultEdits, ResultTable,
-    SqlImportRequest,
+    ApplyError, BackupOutcome, BackupRequest, BarApp, BufferedResult, ResultEdits, ResultTable, SqlImportRequest,
+    TableImportRequest,
 };
 
 impl BarApp {
@@ -228,13 +228,13 @@ impl BarApp {
         Box::pin(self.apply_result_edits_inner(connection_id, tab_id, edits))
     }
 
-    pub fn import_csv<'a>(
+    pub fn import_table<'a>(
         &'a self,
         connection_id: &'a str,
         import_id: &'a str,
-        req: CsvImportRequest,
+        req: TableImportRequest,
     ) -> BoxFuture<'a, Result<ImportHandle, QueryError>> {
-        Box::pin(self.import_csv_inner(connection_id, import_id, req))
+        Box::pin(self.import_table_inner(connection_id, import_id, req))
     }
 
     pub fn import_sql<'a>(

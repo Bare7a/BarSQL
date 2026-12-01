@@ -700,7 +700,14 @@ async fn data(cam: &Camera<'_>, cx: &mut AsyncApp) -> Res<()> {
     cam.robot
         .settle(cx, "the CSV preview", |_, _, cx| importer(cx).is_some_and(|dialog| dialog.read(cx).preview_loaded()))
         .await?;
-    // After the preview grows the dialog, so the caption starts beside it.
+    // Columns shows where each of the file's columns goes.
+    let columns = cam.robot.center(cx, ("import-step", 2usize))?;
+    cam.mimic(cx, columns).await?;
+    cam.robot.act(cx, |_, _, cx| {
+        importer(cx)?.update(cx, |dialog, cx| dialog.show_columns(cx));
+        Some(())
+    })?;
+    // Once the columns show, so the caption starts beside them.
     cam.caption(cx, Some("Import a CSV into any table"));
     cam.hold(cx, 2200).await?;
     cam.caption(cx, None);

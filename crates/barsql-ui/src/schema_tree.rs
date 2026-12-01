@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::Duration;
 
 use barsql_core::capabilities::DefaultSchema;
@@ -329,9 +330,14 @@ impl SchemaTree {
             .map(|tables| tables.iter().map(|t| t.name.clone()).collect())
             .unwrap_or_default();
         let (id, driver) = (connection.id.clone(), connection.driver.clone());
-        crate::import_dialog::open(connection, schema, tables, table, window, cx, move |cx| {
-            schema::reload(&id, driver.clone(), cx);
-        });
+        let tree = cx.entity().downgrade();
+        let hooks = crate::import_dialog::Hooks {
+            imported: Rc::new(move |cx| schema::reload(&id, driver.clone(), cx)),
+            open: Rc::new(move |schema, table, _, cx| {
+                tree.update(cx, |_, cx| cx.emit(SchemaTreeEvent::Browse { schema, table })).ok();
+            }),
+        };
+        crate::import_dialog::open(connection, schema, tables, table, hooks, window, cx);
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {

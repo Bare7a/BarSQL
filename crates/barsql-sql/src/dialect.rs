@@ -46,6 +46,7 @@ pub struct ImportTypes {
     pub date: &'static str,
     pub timestamp: &'static str,
     pub text: &'static str,
+    pub json: &'static str,
 }
 
 // How a dialect writes SQL. Every field is spelled out for every dialect, so a new one is a checklist the compiler
@@ -83,6 +84,7 @@ const ANSI_TYPES: ImportTypes = ImportTypes {
     date: "date",
     timestamp: "timestamp",
     text: "text",
+    json: "jsonb",
 };
 
 pub static POSTGRES: Dialect = Dialect {
@@ -120,6 +122,7 @@ pub static MYSQL: Dialect = Dialect {
         date: "DATE",
         timestamp: "DATETIME",
         text: "TEXT",
+        json: "JSON",
     },
     max_bind_params: Some(65535),
     row_edits: true,
@@ -147,6 +150,7 @@ pub static SQLITE: Dialect = Dialect {
         date: "TEXT",
         timestamp: "TEXT",
         text: "TEXT",
+        json: "TEXT",
     },
     max_bind_params: Some(32766),
     row_edits: true,
@@ -174,6 +178,7 @@ pub static TSQL: Dialect = Dialect {
         date: "DATE",
         timestamp: "DATETIME2",
         text: "NVARCHAR(MAX)",
+        json: "NVARCHAR(MAX)",
     },
     // 2100 per request, one of which tiberius keeps for the statement text.
     max_bind_params: Some(2099),
@@ -204,6 +209,7 @@ pub static CLICKHOUSE: Dialect = Dialect {
         date: "Nullable(Date32)",
         timestamp: "Nullable(DateTime64(6))",
         text: "Nullable(String)",
+        json: "Nullable(String)",
     },
     max_bind_params: None,
     row_edits: false,

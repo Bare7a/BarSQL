@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use barsql_app::{BarApp, BufferedResult, CsvImportRequest, CsvOptions, ImportResult, RunEvent};
+use barsql_app::{BarApp, BufferedResult, CsvOptions, ImportResult, RunEvent, TableFormat, TableImportRequest};
 use barsql_core::{ConnectionConfig, DriverType, QueryError, ResultSummary, Row, TableDataRequest, Value};
 use barsql_db::{Cancel, Cell, Engine, ResultChunk};
 use barsql_io::{ExportFormat, export_to_string};
@@ -400,17 +400,36 @@ impl E2e {
         let options = CsvOptions { has_header: true, ..Default::default() };
         let preview =
             self.app.preview_import_file(&self.id, path, &options).unwrap_or_else(|e| panic!("preview: {e:?}"));
-        let request = CsvImportRequest {
+        self.import_table(table, columns.to_vec(), path, TableFormat::Csv(options), preview.inferred_types).await
+    }
+
+    // Keys outside `columns` are skipped.
+    pub async fn import_json(&self, table: &str, columns: &[String], path: &str) -> ImportResult {
+        let preview = self.app.preview_json_file(&self.id, path).unwrap_or_else(|e| panic!("preview: {e:?}"));
+        let mapping = preview.keys.iter().map(|key| if columns.contains(key) { key.clone() } else { String::new() });
+        let format = TableFormat::Json { keys: preview.keys.clone() };
+        self.import_table(table, mapping.collect(), path, format, preview.inferred_types).await
+    }
+
+    async fn import_table(
+        &self,
+        table: &str,
+        mapping: Vec<String>,
+        path: &str,
+        format: TableFormat,
+        column_types: Vec<String>,
+    ) -> ImportResult {
+        let request = TableImportRequest {
             path: path.into(),
             schema: self.schema(),
             table: table.into(),
-            options,
-            mapping: columns.to_vec(),
-            column_types: preview.inferred_types,
+            format,
+            mapping,
+            column_types,
             ..Default::default()
         };
         let handle =
-            self.app.import_csv(&self.id, "roundtrip", request).await.unwrap_or_else(|e| panic!("import: {e:?}"));
+            self.app.import_table(&self.id, "roundtrip", request).await.unwrap_or_else(|e| panic!("import: {e:?}"));
         let (_, done) = import_outcome(handle).await;
         assert!(done.error.is_empty(), "import aborted: {}", done.error);
         done.result.expect("an import result")

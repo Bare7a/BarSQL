@@ -775,6 +775,11 @@ ORDER BY 1;";
                 dialog.is_some_and(|dialog| dialog.read(cx).preview_loaded())
             })
             .await?;
+        robot.act(cx, |_, _, cx| {
+            let dialog = cx.try_global::<import_dialog::Opened>().and_then(|opened| opened.0.upgrade())?;
+            dialog.update(cx, |dialog, cx| dialog.show_columns(cx));
+            Some(())
+        })?;
         robot.capture(cx, &shot(11)).await?;
         robot.close_dialog(cx).await?;
 
