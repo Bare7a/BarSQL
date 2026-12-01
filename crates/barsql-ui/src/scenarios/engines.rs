@@ -13,6 +13,7 @@ use barsql_sql::system_views::{SystemView, ViewScope, views};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::{Entity, Modifiers, TestAppContext};
 
+use super::connections::row_button;
 use super::driver::{Driver, open_with, selector};
 use crate::cell_content::Kind;
 use crate::cell_viewer::Opened;
@@ -699,6 +700,63 @@ fn database_changes(cx: &mut TestAppContext, engine: Engine) {
     assert_eq!(shown(&mut app), Some(base), "the tree goes back to the connection's own database");
 }
 
+fn saved(app: &Driver) -> ConnectionConfig {
+    app.env.bar.list_connections().into_iter().find(|c| c.id == app.connection.id).expect("saved")
+}
+
+// Edit and Save, which fills in the missing schema and so reconnects.
+fn reconnecting_save(app: &mut Driver, toggle: Option<&'static str>) {
+    let (id, before) = (app.connection.id.clone(), saved(app));
+    row_button(app, "edit", &id);
+    if let Some(toggle) = toggle {
+        app.click(toggle);
+    }
+    app.click("connection-save");
+    app.settle_dialog_closed();
+    assert!(!before.connects_like(&saved(app)), "the dialog filled in the schema");
+}
+
+// Show all databases turned on while connected and saved lists them, and the tree loads again.
+fn reconnect_lists_databases(cx: &mut TestAppContext, engine: Engine) {
+    if !engine.driver().capabilities().all_databases {
+        return;
+    }
+    let mut app = open_on(cx, engine);
+    let row = format!("s:{}", app.schema_name());
+    app.connect();
+    tree_row(&mut app, &row);
+    reconnecting_save(&mut app, Some("conn-all-databases"));
+    let pane = app.sidebar().read_with(app.cx, |sidebar, _| sidebar.database_pane());
+    let own = engine.config().default_database();
+    app.settle(|cx| pane.read_with(cx, |pane, _| pane.listed().contains(&own)));
+    tree_row(&mut app, &row);
+}
+
+// The same save with the tree on another database, which loads again too.
+fn reconnect_reloads_shown_database(cx: &mut TestAppContext, engine: Engine) {
+    if !engine.driver().capabilities().all_databases {
+        return;
+    }
+    let config = ConnectionConfig { show_all_databases: true, ..engine.config() };
+    let mut app = open_with(cx, |env| env.runtime.block_on(env.bar.save_connection(config)).unwrap());
+    let second = second_database(&app, engine);
+    app.connect();
+    let pane = app.sidebar().read_with(app.cx, |sidebar, _| sidebar.database_pane());
+    app.settle(|cx| pane.read_with(cx, |pane, _| pane.listed().contains(&second)));
+    pane.update(app.cx, |pane, _| pane.reveal(&second));
+    app.cx.run_until_parked();
+    app.click(selector(format!("database:{second}")));
+    let shown = app.sidebar().read_with(app.cx, |sidebar, _| sidebar.selected().map(|c| c.id));
+    assert_eq!(shown, Some(scope::scoped_id(&app.connection.id, &second)));
+    let row = match engine.driver().capabilities().default_schema {
+        DefaultSchema::Named(schema) => format!("s:{schema}"),
+        DefaultSchema::Database => format!("s:{second}"),
+    };
+    tree_row(&mut app, &row);
+    reconnecting_save(&mut app, None);
+    tree_row(&mut app, &row);
+}
+
 macro_rules! per_engine {
     ($($test:ident => $body:ident;)*) => {
         mod postgres {
@@ -744,6 +802,8 @@ per_engine! {
     an_array_cell_opens_as_json => array_cells;
     the_databases_list_browses_and_opens_another_database => databases_list;
     databases_are_made_renamed_and_dropped_from_the_list => database_changes;
+    a_save_that_reconnects_lists_the_databases_and_loads_the_tree => reconnect_lists_databases;
+    a_save_that_reconnects_loads_the_database_the_tree_shows => reconnect_reloads_shown_database;
 }
 
 mod postgres_only {

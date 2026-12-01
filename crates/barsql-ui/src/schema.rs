@@ -269,6 +269,17 @@ pub fn forget_family(connection_id: &str, cx: &mut App) {
     }
 }
 
+// Of a saved connection and the databases opened under it, those loaded or loading.
+pub fn loaded_family(connection_id: &str, cx: &App) -> Vec<String> {
+    let Some(schemas) = cx.try_global::<Schemas>() else { return Vec::new() };
+    schemas
+        .connections
+        .iter()
+        .filter(|(id, entry)| scope::same_connection(id, connection_id) && (entry.schemas.is_some() || entry.loading))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
 fn load(connection_id: &str, driver: DriverType, cx: &mut App) {
     let entry = entry(cx, connection_id);
     entry.loading = true;
