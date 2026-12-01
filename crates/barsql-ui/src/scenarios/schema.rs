@@ -1,4 +1,4 @@
-use barsql_core::Value;
+use barsql_core::{SchemaFilter, Value};
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::{Entity, Modifiers, TestAppContext, point, px};
 
@@ -19,6 +19,8 @@ const COLUMN_INSERT: usize = 0;
 const COLUMN_RENAME: usize = 2;
 const COLUMN_DROP: usize = 3;
 const OBJECT_DROP: usize = 3;
+// Last in the schema options menu on SQLite, where Collapse all above it comes and goes.
+const FILTER_SCHEMAS_FROM_END: usize = 0;
 
 fn tree(app: &mut Driver) -> Entity<SchemaTree> {
     let sidebar = app.sidebar();
@@ -71,6 +73,64 @@ fn the_schema_search_filters_tables_and_says_when_nothing_matches(cx: &mut TestA
     app.keys("mod-a backspace");
     app.pause();
     assert!(has(&mut app, "t:main.e2e_keep") && has(&mut app, "t:main.e2e_other"));
+}
+
+fn generation(app: &mut Driver) -> u64 {
+    let id = app.connection.id.clone();
+    let generation = app.cx.update(|_, cx| crate::schema::get(cx, &id).map(|entry| entry.generation()));
+    generation.expect("the schema is cached")
+}
+
+fn saved_filter(app: &mut Driver) -> SchemaFilter {
+    let saved = app.env.bar.list_connections().into_iter().find(|c| c.id == app.connection.id);
+    saved.expect("the connection is saved").schema_filter
+}
+
+fn toggle_schema_filter(app: &mut Driver, include: Option<&str>, exclude: Option<&str>) {
+    app.menu_pick_from_end("schema-options", FILTER_SCHEMAS_FROM_END);
+    app.click("schema-filter-enabled");
+    for (selector, pattern) in [("schema-filter-include", include), ("schema-filter-exclude", exclude)] {
+        if let Some(pattern) = pattern {
+            app.click(selector);
+            app.type_text(pattern);
+        }
+    }
+}
+
+fn save_schema_filter(app: &mut Driver) {
+    app.click("schema-filter-save");
+    app.settle_dialog_closed();
+}
+
+#[gpui_kit::test]
+fn a_saved_schema_filter_hides_schemas_without_reloading_them(cx: &mut TestAppContext) {
+    let mut app = prepared(cx, "CREATE TABLE e2e_kept (id INTEGER)");
+    let loaded = generation(&mut app);
+    toggle_schema_filter(&mut app, None, Some("^main$"));
+    save_schema_filter(&mut app);
+    listed_row(&mut app, "s:main", false);
+    assert_eq!(generation(&mut app), loaded, "the tree keeps what it loaded");
+    let tree = tree(&mut app);
+    assert!(app.cx.update(|_, cx| tree.read(cx).says_all_filtered(cx)), "the empty tree says why");
+
+    toggle_schema_filter(&mut app, None, None);
+    save_schema_filter(&mut app);
+    listed_row(&mut app, "t:main.e2e_kept", true);
+    let filter = saved_filter(&mut app);
+    assert_eq!((filter.enabled, filter.exclude.as_str()), (false, "^main$"), "switching it off keeps the pattern");
+}
+
+#[gpui_kit::test]
+fn a_filter_switched_off_saves_with_a_broken_pattern(cx: &mut TestAppContext) {
+    let mut app = prepared(cx, "CREATE TABLE e2e_kept (id INTEGER)");
+    toggle_schema_filter(&mut app, Some("("), None);
+    app.click("schema-filter-save");
+    assert!(app.dialog_open() && saved_filter(&mut app) == SchemaFilter::default(), "it can't save switched on");
+    app.click("schema-filter-enabled");
+    save_schema_filter(&mut app);
+    let filter = saved_filter(&mut app);
+    assert_eq!((filter.enabled, filter.include.as_str()), (false, "("));
+    listed_row(&mut app, "t:main.e2e_kept", true);
 }
 
 #[gpui_kit::test]

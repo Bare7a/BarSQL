@@ -231,7 +231,7 @@
     "removeFromConnection": "Quitar de esta conexión",
     "moveQueryTo": "Mover a",
     "filterSchemas": "Filtrar esquemas…",
-    "schemasFiltered": "El filtro de esquemas oculta todos los esquemas. Cámbialo en Opciones del esquema."
+    "schemasFiltered": "El filtro oculta todos los esquemas"
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",
@@ -820,11 +820,11 @@
   },
   "schemaFilter": {
     "title": "Filtrar esquemas",
-    "enabled": "Filtrar los esquemas listados",
+    "enabled": "Usar el filtro",
     "include": "Incluir (regex)",
     "exclude": "Excluir (regex)",
-    "hint": "| significa «o»: ^test.*|-\\d$ mantiene los nombres que empiezan por test o terminan en guion y dígito. Sin distinguir mayúsculas, coincide en cualquier parte del nombre salvo que se ancle con ^ o $. Deja Incluir vacío para mantener todos los esquemas. Excluir tiene prioridad.",
+    "hint": "Sin distinguir mayúsculas, coincide en cualquier parte del nombre. Excluir tiene prioridad.",
     "invalid": "Regex no válida: {{error}}",
-    "failed": "No se pudo guardar el filtro de esquemas"
+    "spaces": "Los espacios al principio o al final cuentan"
   }
 }

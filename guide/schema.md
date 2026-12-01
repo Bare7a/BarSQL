@@ -7,7 +7,7 @@
 - Tables show their size on disk from the catalog's own figures (PostgreSQL, MySQL / MariaDB, SQL Server and ClickHouse): PostgreSQL's and MySQL 8's are estimates as of their last statistics update, which MySQL 8 caches for up to a day, and **Refresh** reads them again
 - Columns show an icon for their type, and gold primary-key and blue foreign-key icons, as the grid and ER diagram do. Hover one for its full type, foreign-key target, default, whether it's generated, and the values an enum allows
 - Search tables and columns instantly, with the matches highlighted
-- **Filter schemas…** in the tree's options menu hides schemas by name, with an include and an exclude regex. They ignore case and match anywhere in the name unless anchored, `|` means or (`^test.*|-\d$`), an empty include keeps every schema, and exclude wins. The filter is saved with the connection, for all its databases, and switching it off keeps the patterns
+- **Filter schemas…** in the tree's options menu hides schemas by name with include and exclude regexes, saved with the connection. On MySQL / MariaDB and ClickHouse it filters the database lists too
 - Arrow keys move through the tree, `→` / `←` expand and collapse, and `Enter` expands a row or inserts a column's name
 - **Click** a column to insert its name at the cursor
 - The 👁 button on a table (or **Browse data**) opens its rows in the grid, editable when it has a primary key

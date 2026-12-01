@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use barsql_app::{BuilderRef, EditorTab, RunEvent, TablePlace};
-use barsql_core::{ConnectionConfig, DatabaseInfo, SavedQuery, scope};
+use barsql_core::{ConnectionConfig, DatabaseInfo, SavedQuery, SchemaFilter, scope};
 use barsql_sql::design;
 use barsql_sql::lang::{self, TxnControl, detect_transaction_control};
 use barsql_sql::params::{find_params, param_names, substitute};
@@ -517,6 +517,7 @@ impl QueryTab {
             database_pane::ensure_listed(&base, cx);
         }
         let movable = self.movable(cx);
+        let filter = self.connection.database_filter().cloned();
         let tab = cx.entity().downgrade();
         let picker = Button::new("tab-database")
             .debug_selector(|| "tab-database".into())
@@ -529,7 +530,9 @@ impl QueryTab {
                     let key = if listed.is_some() { "connection.noDatabases" } else { "connection.loadingDatabases" };
                     return menu.item(PopupMenuItem::new(t(cx, key)).disabled(true));
                 };
-                for db in listed.iter().filter(|db| !db.system || db.name == current) {
+                // Compiled as the menu opens, with the Databases list's rule.
+                let matcher = filter.as_ref().map(SchemaFilter::matcher).unwrap_or_default();
+                for db in listed.iter().filter(|db| (!db.system && matcher.keeps(&db.name)) || db.name == current) {
                     let (tab, name) = (tab.clone(), db.name.clone());
                     menu = menu.item(
                         PopupMenuItem::new(db.name.clone())

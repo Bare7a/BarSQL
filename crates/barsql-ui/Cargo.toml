@@ -19,7 +19,6 @@ gpui-kit.workspace = true
 jiff.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 lsp-types.workspace = true
-regex.workspace = true
 rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true

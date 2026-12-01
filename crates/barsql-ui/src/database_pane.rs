@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
-use barsql_core::{ConnectionConfig, DatabaseInfo};
+use barsql_core::{ConnectionConfig, DatabaseInfo, SchemaMatcher};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -110,6 +110,7 @@ pub struct DatabasePane {
     needle: String,
     collapsed: bool,
     show_system: bool,
+    schema_matcher: SchemaMatcher,
     rows: f32,
     next_load: u64,
     nav: ListNav<UniformListScrollHandle>,
@@ -149,6 +150,7 @@ impl DatabasePane {
             needle: String::new(),
             collapsed: setting_bool(cx, COLLAPSED_KEY, false),
             show_system: setting_bool(cx, SYSTEM_KEY, false),
+            schema_matcher: SchemaMatcher::default(),
             rows: ROWS.0,
             next_load: 0,
             nav: ListNav::with_scroll(UniformListScrollHandle::new(), cx),
@@ -161,6 +163,8 @@ impl DatabasePane {
         let key = |c: &Option<ConnectionConfig>| c.as_ref().map(|c| (c.id.clone(), c.fingerprint()));
         let same = key(&self.connection) == key(&connection);
         let moved = shown != self.shown;
+        // Databases are schemas on MySQL and ClickHouse, so the schema filter hides them here too.
+        self.schema_matcher.set(connection.as_ref().and_then(ConnectionConfig::database_filter));
         self.connection = connection;
         self.shown = shown;
         if !same {
@@ -307,7 +311,12 @@ impl DatabasePane {
         .detach();
     }
 
-    // The connection's own database and the one shown stay, even when they're system ones.
+    // The connection's own database and the one shown stay, even when they're system ones or filtered out.
+    fn kept(&self, db: &DatabaseInfo, own: &str) -> bool {
+        let listed = (self.show_system || !db.system) && self.schema_matcher.keeps(&db.name);
+        listed || db.name == own || db.name == self.shown
+    }
+
     fn visible(&self) -> Vec<DatabaseInfo> {
         let (Listed::Ready(all), Some(base)) = (&self.listed, &self.connection) else { return Vec::new() };
         let own = base.default_database();
@@ -315,7 +324,7 @@ impl DatabasePane {
         let pinned = self.pinned();
         let mut shown: Vec<DatabaseInfo> = all
             .iter()
-            .filter(|db| self.show_system || !db.system || db.name == own || db.name == self.shown)
+            .filter(|db| self.kept(db, &own))
             .filter(|db| needle.is_empty() || db.name.to_lowercase().contains(&needle))
             .cloned()
             .collect();
@@ -324,7 +333,8 @@ impl DatabasePane {
     }
 
     fn filtered(&self) -> bool {
-        matches!(&self.listed, Listed::Ready(all) if all.iter().filter(|db| !db.system).count() > FILTER_AFTER)
+        let Listed::Ready(all) = &self.listed else { return false };
+        all.iter().filter(|db| !db.system && self.schema_matcher.keeps(&db.name)).count() > FILTER_AFTER
     }
 
     fn step(&mut self, step: isize, cx: &mut Context<Self>) {
@@ -645,8 +655,9 @@ impl DatabasePane {
 impl Render for DatabasePane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let shown: Rc<[DatabaseInfo]> = self.visible().into();
+        let own = self.connection.as_ref().map(ConnectionConfig::default_database).unwrap_or_default();
         let count = match &self.listed {
-            Listed::Ready(all) => Some(all.iter().filter(|db| self.show_system || !db.system).count()),
+            Listed::Ready(all) => Some(all.iter().filter(|db| self.kept(db, &own)).count()),
             _ => None,
         };
         let filter = (!self.collapsed && self.filtered()).then(|| {
@@ -667,7 +678,7 @@ impl Render for DatabasePane {
 
 #[cfg(test)]
 mod tests {
-    use barsql_core::{ConnectionConfig, DatabaseInfo, DriverType};
+    use barsql_core::{ConnectionConfig, DatabaseInfo, DriverType, SchemaFilter};
     use gpui_kit::{TestAppContext, VisualTestContext};
 
     use super::DatabasePane;
@@ -713,6 +724,37 @@ mod tests {
             pane.toggle_pin("sales", cx);
             pane.set_show_system(false, cx);
         });
+    }
+
+    #[gpui_kit::test]
+    fn the_schema_filter_hides_databases_only_where_they_are_schemas(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let window = cx.add_window(DatabasePane::new);
+        let pane = window.root(cx).unwrap();
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        let mysql = ConnectionConfig {
+            id: "server".into(),
+            driver: DriverType::MySql,
+            database: "app".into(),
+            show_all_databases: true,
+            schema_filter: SchemaFilter { enabled: true, exclude: "^log".into(), ..Default::default() },
+            ..Default::default()
+        };
+        let listed = || {
+            vec![db("app", true, false), db("logs", true, false), db("log_old", true, false), db("sales", true, false)]
+        };
+        let names = |cx: &mut VisualTestContext| pane.read_with(cx, |pane, _| pane.listed());
+        pane.update(cx, |pane, cx| {
+            pane.set_connection(Some(mysql.clone()), "logs".into(), cx);
+            pane.show_list(listed(), cx);
+        });
+        assert_eq!(names(cx), ["app", "logs", "sales"], "the shown database stays");
+        let postgres = ConnectionConfig { driver: DriverType::Postgres, ..mysql };
+        pane.update(cx, |pane, cx| {
+            pane.set_connection(Some(postgres), "logs".into(), cx);
+            pane.show_list(listed(), cx);
+        });
+        assert_eq!(names(cx), ["app", "logs", "log_old", "sales"], "Postgres databases aren't its schemas");
     }
 
     #[gpui_kit::test]

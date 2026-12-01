@@ -492,6 +492,14 @@ impl Driver<'_> {
         self.pause();
     }
 
+    // Counts up from the menu's last item, for menus whose first items are disabled in some states.
+    pub fn menu_pick_from_end(&mut self, selector: &'static str, ups: usize) {
+        self.click(selector);
+        self.cx.update(|window, cx| window.draw(cx).clear(cx));
+        self.keys(&format!("{}enter", "up ".repeat(ups + 1)));
+        self.pause();
+    }
+
     // As `context_submenu`, for a button's menu ending in the submenu. Up reaches it past items that may be disabled.
     #[cfg(feature = "e2e")]
     pub fn menu_last_submenu(&mut self, selector: &'static str, pick: usize) {

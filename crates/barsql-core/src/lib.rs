@@ -11,7 +11,9 @@ pub mod shared;
 pub mod structure;
 
 pub use capabilities::Capabilities;
-pub use config::{ConfigError, ConnectionConfig, DriverType, ExtensionFile, ExtensionsConfig, SchemaFilter, SshConfig};
+pub use config::{
+    ConfigError, ConnectionConfig, DriverType, ExtensionFile, ExtensionsConfig, SchemaFilter, SchemaMatcher, SshConfig,
+};
 pub use dialect::SqlDialect;
 pub use query::{
     ExtensionFailure, HistoryEntry, MessageLevel, QueryError, ResultSummary, Row, RowDelete, RowUpdate, SavedQuery,

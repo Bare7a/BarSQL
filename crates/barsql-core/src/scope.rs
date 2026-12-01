@@ -2,7 +2,7 @@
 // database swapped. The connection's own database keeps the base id, so its tabs, history and tree state stay put.
 
 use crate::capabilities::DefaultSchema;
-use crate::config::ConnectionConfig;
+use crate::config::{ConnectionConfig, SchemaFilter};
 
 pub const SEPARATOR: char = '/';
 
@@ -50,6 +50,11 @@ impl ConnectionConfig {
             DefaultSchema::Database => self.default_browse_schema(),
             DefaultSchema::Named(_) => self.database.clone(),
         }
+    }
+
+    // The schema filter, for the database lists of an engine whose databases are its schemas.
+    pub fn database_filter(&self) -> Option<&SchemaFilter> {
+        (self.driver.capabilities().default_schema == DefaultSchema::Database).then_some(&self.schema_filter)
     }
 
     // Called on the saved connection. Its own database gives the connection back unchanged.

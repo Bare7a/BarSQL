@@ -45,9 +45,9 @@ fn import(app: &mut Driver) -> (i64, i64) {
     shown(app).result.expect("an import result")
 }
 
-// Import data, from the schema tree's options menu.
+// Second from the end on SQLite, so Collapse all turning on as the schema loads can't shift it.
 fn toolbar_import(app: &mut Driver) {
-    app.menu_pick("schema-options", 1);
+    app.menu_pick_from_end("schema-options", 1);
 }
 
 #[gpui_kit::test]

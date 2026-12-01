@@ -3,7 +3,9 @@ use std::ops::Range;
 use std::time::Duration;
 
 use barsql_core::capabilities::DefaultSchema;
-use barsql_core::{ColumnInfo, ConnectionConfig, DriverType, ObjectKind, ObjectRef, SqlDialect, TableInfo};
+use barsql_core::{
+    ColumnInfo, ConnectionConfig, DriverType, ObjectKind, ObjectRef, SchemaMatcher, SqlDialect, TableInfo,
+};
 use barsql_sql::alter::ConstraintKind;
 use barsql_sql::dml::preview_select;
 use barsql_sql::lang::quoting::build_qualified_table;
@@ -24,7 +26,7 @@ use crate::form::{LargeButton as _, ToolButton as _};
 use crate::i18n::{I18n, bytes, count, t, t_count, t_with};
 use crate::list_nav::{self, BarClearance, LIST_INSET};
 use crate::query_builder::TableDrag;
-use crate::schema::{self, Schemas};
+use crate::schema::{self, ConnectionSchema, Schemas};
 use crate::schema_actions::{self, Applied, Change};
 use crate::schema_objects::{
     Badge, Group, ObjectRow, constraint_rows, group_key, index_rows, routine_rows, routines_key, trigger_rows,
@@ -34,7 +36,7 @@ use crate::spinner::Spinner;
 use crate::state::{self, set_setting_json, setting_json};
 use crate::toast;
 use crate::tokens::{ICON_SM, ICON_XS, RADIUS, RADIUS_SM, TEXT_2XS, TEXT_BASE, TEXT_SM, TEXT_XS, TINT};
-use crate::{form, hover_card, schema_filter_dialog};
+use crate::{form, hover_card};
 
 // How far a table's Browse button sits from the end of its row.
 const BROWSE_INSET: Rems = rems(0.308);
@@ -85,8 +87,8 @@ pub enum SchemaTreeEvent {
     Connected(String),
     // A dialog changed a table, so its open table views need to follow.
     TableChanged { connection_id: String, schema: String, table: String, change: TableChange },
-    // The saved connection changed, like its schema filter, so the connection list reloads.
-    ConnectionSaved,
+    // Filter schemas…, which the sidebar opens on the saved connection.
+    EditSchemaFilter,
 }
 
 // The table the active tab shows. Its row is marked.
@@ -144,6 +146,7 @@ pub struct SchemaTree {
     connection: Option<ConnectionConfig>,
     // A MySQL or ClickHouse database picked from the Databases list: only its row shows.
     only_schema: Option<String>,
+    schema_matcher: SchemaMatcher,
     search: Entity<InputState>,
     needle: String,
     // Keyed `connection:schema` and `connection:schema:table`, and persisted.
@@ -195,6 +198,7 @@ impl SchemaTree {
         Self {
             connection: None,
             only_schema: None,
+            schema_matcher: SchemaMatcher::default(),
             search,
             needle: String::new(),
             expanded_schemas: setting_json(cx, SCHEMA_EXPANDED_KEY),
@@ -219,8 +223,7 @@ impl SchemaTree {
 
     pub fn set_connection(&mut self, connection: Option<ConnectionConfig>, cx: &mut Context<Self>) {
         let same = self.connection.as_ref().map(|c| &c.id) == connection.as_ref().map(|c| &c.id);
-        let filter = |c: &Option<ConnectionConfig>| c.as_ref().map(|c| c.schema_filter.clone());
-        let refiltered = filter(&self.connection) != filter(&connection);
+        let refiltered = self.schema_matcher.set(connection.as_ref().map(|c| &c.schema_filter));
         self.only_schema = connection
             .as_ref()
             .filter(|c| c.shows_all_databases())
@@ -231,6 +234,11 @@ impl SchemaTree {
             self.error = None;
             self.connecting = false;
         }
+        // The cache's error may come from a schema the filter now hides; schema_changed puts it back if not.
+        let cached = self.connection.as_ref().and_then(|c| schema::get(cx, &c.id)).and_then(|d| d.error());
+        if refiltered && self.error.as_deref() == cached {
+            self.error = None;
+        }
         // A live connection loads its schema on first view, even if it connected after the tree showed it.
         if let Some(conn) = self.connection.clone().filter(|c| state::bar(cx).is_connected(&c.id)) {
             self.load(&conn, false, cx);
@@ -240,12 +248,32 @@ impl SchemaTree {
         }
     }
 
-    // The schemas the tree lists: the connection's filter keeps them, and a picked MySQL or ClickHouse database
-    // lists only its own.
-    fn keeps(&self) -> impl Fn(&str) -> bool + use<> {
-        let filter = self.connection.as_ref().map(|c| schema_filter_dialog::keeps(&c.schema_filter));
-        let only = self.only_schema.clone();
-        move |name| filter.as_ref().is_none_or(|keep| keep(name)) && only.as_ref().is_none_or(|only| only == name)
+    // A picked MySQL or ClickHouse database lists only its own, which the Databases list already filtered.
+    fn keeps(&self, name: &str) -> bool {
+        match &self.only_schema {
+            Some(only) => only == name,
+            None => self.schema_matcher.keeps(name),
+        }
+    }
+
+    fn picked(&self, name: &str) -> bool {
+        self.only_schema.as_ref().is_none_or(|only| only == name)
+    }
+
+    // Hidden by the filter rather than by a pick.
+    fn filtered(&self, name: &str) -> bool {
+        self.picked(name) && !self.keeps(name)
+    }
+
+    // The filter, not a picked database the list lacks, hides every schema.
+    fn filtered_out(&self, cx: &App) -> bool {
+        // Any row means a schema is kept, which spares a scan of every schema on each frame.
+        if !self.rows.is_empty() {
+            return false;
+        }
+        let Some(conn) = self.connection.as_ref().filter(|c| c.schema_filter.enabled) else { return false };
+        let Some(schemas) = schema::get(cx, &conn.id).and_then(|d| d.schemas()) else { return false };
+        schemas.iter().any(|s| self.picked(&s.name)) && !schemas.iter().any(|s| self.keeps(&s.name))
     }
 
     pub fn set_active_table(&mut self, table: Option<ActiveTable>, cx: &mut Context<Self>) {
@@ -279,13 +307,18 @@ impl SchemaTree {
         }
     }
 
-    // Toolbar import, into the connection's first schema, or the one database shown.
+    // Toolbar import, into the first schema the tree lists, or the one database shown.
     pub fn import_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let first = self.connection.as_ref().and_then(|c| {
-            schema::get(cx, &c.id).and_then(|d| d.schemas()).and_then(|s| s.first()).map(|s| s.name.clone())
-        });
-        let schema = self.only_schema.clone().or(first);
+        let schema = self.import_schema(cx);
         self.import(schema.unwrap_or_default(), None, window, cx);
+    }
+
+    fn import_schema(&self, cx: &App) -> Option<String> {
+        let first = self.connection.as_ref().and_then(|c| {
+            let schemas = schema::get(cx, &c.id).and_then(|d| d.schemas())?;
+            schemas.iter().find(|s| self.keeps(&s.name)).map(|s| s.name.clone())
+        });
+        self.only_schema.clone().or(first)
     }
 
     // A finished import reloads the schema.
@@ -352,8 +385,8 @@ impl SchemaTree {
         if let Some(conn) = self.connection.clone()
             && let Some(data) = schema::get(cx, &conn.id)
         {
-            if let Some(error) = data.error() {
-                self.error = Some(error.to_string());
+            if let Some(error) = self.shown_error(data) {
+                self.error = Some(error);
             }
             if self.expand_on_load && data.schemas().is_some() && !data.loading() {
                 self.expand_on_load = false;
@@ -361,7 +394,7 @@ impl SchemaTree {
                     .schemas()
                     .unwrap_or_default()
                     .iter()
-                    .filter(|s| data.tables(&s.name).is_some())
+                    .filter(|s| data.tables(&s.name).is_some() && self.keeps(&s.name))
                     .map(|s| format!("{}:{}", conn.id, s.name))
                     .collect();
                 for key in loaded {
@@ -374,17 +407,24 @@ impl SchemaTree {
         self.rebuild(cx);
     }
 
+    // A failed table load in a schema the filter hides isn't shown.
+    fn shown_error(&self, data: &ConnectionSchema) -> Option<String> {
+        let error = data.error()?;
+        let mut failed = data.failed_schemas().peekable();
+        let hidden = data.schemas().is_some() && failed.peek().is_some() && failed.all(|name| self.filtered(name));
+        (!hidden).then(|| error.to_string())
+    }
+
     // Loads tables of open schemas and columns of open tables. A search loads every schema's tables, plus the
     // columns of tables whose names don't match.
     fn hydrate(&mut self, conn: &ConnectionConfig, cx: &mut Context<Self>) {
         let Some(data) = schema::get(cx, &conn.id) else { return };
         let Some(schemas) = data.schemas() else { return };
         let searching = !self.needle.is_empty();
-        let keep = self.keeps();
         let mut tables_to_load = Vec::new();
         let mut columns_to_load = Vec::new();
         let mut sizes_to_load = Vec::new();
-        for sch in schemas.iter().filter(|s| keep(&s.name)) {
+        for sch in schemas.iter().filter(|s| self.keeps(&s.name)) {
             let key = format!("{}:{}", conn.id, sch.name);
             let open = self.expanded_schemas.get(&key) == Some(&true);
             let Some(tables) = data.tables(&sch.name) else {
@@ -526,8 +566,7 @@ impl SchemaTree {
         let Some(data) = schema::get(cx, &conn.id) else { return rows };
         let Some(schemas) = data.schemas() else { return rows };
         let needle = self.needle.as_str();
-        let keep = self.keeps();
-        for sch in schemas.iter().filter(|s| keep(&s.name)) {
+        for sch in schemas.iter().filter(|s| self.keeps(&s.name)) {
             let key = format!("{}:{}", conn.id, sch.name);
             let all = data.tables(&sch.name).unwrap_or_default();
             let loading = data.tables_loading(&sch.name);
@@ -1260,13 +1299,22 @@ impl SchemaTree {
         self.rebuild(cx);
     }
 
-    // Includes tables hidden under a closed schema.
-    fn has_open(&self) -> bool {
+    // Includes tables hidden under a closed schema, but none in a schema the filter hides.
+    fn has_open(&self, cx: &App) -> bool {
         let Some(conn) = &self.connection else { return false };
         let prefix = format!("{}:", conn.id);
+        let schemas = schema::get(cx, &conn.id).and_then(|d| d.schemas()).unwrap_or_default();
+        let hidden: HashSet<String> =
+            schemas.iter().filter(|s| self.filtered(&s.name)).map(|s| format!("{prefix}{}", s.name)).collect();
+        // A schema's own key, or one of its tables' and groups' keys after a `:`.
+        let shown = |key: &str| {
+            key.starts_with(&prefix)
+                && !hidden.contains(key)
+                && !key.match_indices(':').any(|(at, _)| at >= prefix.len() && hidden.contains(&key[..at]))
+        };
         let schemas_and_tables = self.expanded_schemas.iter().chain(&self.expanded_tables);
-        schemas_and_tables.filter(|(_, open)| **open).any(|(key, _)| key.starts_with(&prefix))
-            || self.expanded_groups.iter().any(|key| key.starts_with(&prefix))
+        schemas_and_tables.filter(|(_, open)| **open).any(|(key, _)| shown(key))
+            || self.expanded_groups.iter().any(|key| shown(key))
     }
 
     // With no cursor yet, Down starts at the top and Up at the bottom.
@@ -1633,13 +1681,17 @@ impl SchemaTree {
 
     fn options_menu(&self, enabled: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let this = cx.entity().downgrade();
-        let (open, writable) = (self.has_open(), self.writable());
+        let writable = self.writable();
         let driver = self.connection.as_ref().map(|c| c.driver.clone()).unwrap_or_default();
         let server_views = views(&driver, ViewScope::Server).next().is_some();
         let filtered = self.connection.as_ref().is_some_and(|c| c.schema_filter.enabled);
         let button = form::options_button("schema-options", t(cx, "sidebar.schemaOptions")).disabled(!enabled);
         form::sidebar_menu(button, move |menu, window, cx| {
             let (collapse, import, views_for, filter) = (this.clone(), this.clone(), this.clone(), this.clone());
+            let (open, hidden) = this.upgrade().map_or((false, false), |tree| {
+                let tree = tree.read(cx);
+                (tree.has_open(cx), tree.filtered_out(cx))
+            });
             let driver = driver.clone();
             menu.item(
                 PopupMenuItem::new(t(cx, "sidebar.collapseAll"))
@@ -1653,7 +1705,7 @@ impl SchemaTree {
             .item(
                 PopupMenuItem::new(t(cx, "sidebar.importData"))
                     .icon(Icon::new(Lucide::Upload))
-                    .disabled(!writable)
+                    .disabled(!writable || hidden)
                     .on_click(move |_, window, cx| {
                         let _ = import.update(cx, |tree, cx| tree.import_default(window, cx));
                     }),
@@ -1662,8 +1714,8 @@ impl SchemaTree {
                 PopupMenuItem::new(t(cx, "sidebar.filterSchemas"))
                     .icon(Icon::new(Lucide::Funnel))
                     .checked(filtered)
-                    .on_click(move |_, window, cx| {
-                        let _ = filter.update(cx, |tree, cx| tree.edit_schema_filter(window, cx));
+                    .on_click(move |_, _, cx| {
+                        let _ = filter.update(cx, |_, cx| cx.emit(SchemaTreeEvent::EditSchemaFilter));
                     }),
             )
             .when(server_views, |menu| {
@@ -1673,21 +1725,6 @@ impl SchemaTree {
                 })
             })
         })
-    }
-
-    // Saved on the connection itself, for each of its databases.
-    fn edit_schema_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(base) = self.connection.as_ref().map(|c| barsql_core::scope::base_id(&c.id).to_string()) else {
-            return;
-        };
-        let Some(saved) = state::bar(cx).list_connections().into_iter().find(|c| c.id == base) else { return };
-        let this = cx.entity().downgrade();
-        schema_filter_dialog::open(saved, window, cx, move |_, cx| {
-            let _ = this.update(cx, |tree, cx| {
-                cx.emit(SchemaTreeEvent::ConnectionSaved);
-                tree.refresh(cx);
-            });
-        });
     }
 
     // A failed connect names the connection and offers Connect again, in place of the Not connected page. A schema
@@ -1892,7 +1929,7 @@ impl Render for SchemaTree {
         let data = schema::get(cx, &conn.id);
         let loading = data.is_some_and(|d| d.loading());
         let schemas_empty = data.and_then(|d| d.schemas()).is_some_and(<[_]>::is_empty);
-        let all_filtered = data.and_then(|d| d.schemas()).is_some() && self.rows.is_empty() && self.needle.is_empty();
+        let all_filtered = self.filtered_out(cx);
         let connected = self.connected(cx);
         let body = if loading {
             form::loading_state(t(cx, "sidebar.loadingSchemasTables"), cx).into_any_element()
@@ -1912,7 +1949,7 @@ impl Render for SchemaTree {
             }
         } else if schemas_empty && self.error.is_none() {
             self.message(None, t(cx, "sidebar.noSchemasRefresh"), cx).into_any_element()
-        } else if all_filtered && self.error.is_none() {
+        } else if all_filtered {
             self.message(Some(Lucide::Funnel), t(cx, "sidebar.schemasFiltered"), cx).into_any_element()
         } else if self.rows.is_empty() && !self.needle.is_empty() {
             self.message(None, t(cx, "sidebar.noMatches"), cx).into_any_element()
@@ -1988,6 +2025,10 @@ impl SchemaTree {
 impl SchemaTree {
     pub(crate) fn says_no_matches(&self) -> bool {
         self.rows.is_empty() && !self.needle.is_empty()
+    }
+
+    pub(crate) fn says_all_filtered(&self, cx: &App) -> bool {
+        self.filtered_out(cx)
     }
 
     #[cfg(feature = "e2e")]

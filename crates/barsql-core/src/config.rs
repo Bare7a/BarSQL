@@ -1,5 +1,6 @@
 use std::fmt;
 
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -162,8 +163,7 @@ pub struct ConnectionConfig {
     pub extra: Map<String, Value>,
 }
 
-// The schemas the schema tree lists. Each pattern is a case-insensitive regex found anywhere in the name: an empty
-// include keeps every schema, and exclude wins. Switching it off keeps the patterns.
+// Case-insensitive regexes for the schemas the tree lists; exclude wins.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SchemaFilter {
@@ -173,11 +173,65 @@ pub struct SchemaFilter {
     pub include: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub exclude: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl SchemaFilter {
     fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    fn normalize(&mut self) {
+        for text in [&mut self.include, &mut self.exclude] {
+            if text.trim().is_empty() {
+                text.clear();
+            }
+        }
+    }
+
+    // A pattern that doesn't compile keeps everything; the dialog won't switch one on.
+    pub fn matcher(&self) -> SchemaMatcher {
+        let compiled = |text: &str| if self.enabled { pattern(text).ok().flatten() } else { None };
+        let (include, exclude) = (compiled(&self.include), compiled(&self.exclude));
+        SchemaMatcher { filter: Some(self.clone()), include, exclude }
+    }
+
+    // The last line of the regex crate's message, which draws the pattern above it.
+    pub fn pattern_error(text: &str) -> Option<String> {
+        let error = pattern(text).err()?.to_string();
+        Some(error.lines().last().unwrap_or_default().trim_start_matches("error: ").to_string())
+    }
+}
+
+// Spaces count in a regex, so only a blank pattern is none.
+fn pattern(text: &str) -> Result<Option<Regex>, regex::Error> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    RegexBuilder::new(text).case_insensitive(true).build().map(Some)
+}
+
+#[derive(Default)]
+pub struct SchemaMatcher {
+    filter: Option<SchemaFilter>,
+    include: Option<Regex>,
+    exclude: Option<Regex>,
+}
+
+impl SchemaMatcher {
+    // Recompiles only for another filter, and says whether it did.
+    pub fn set(&mut self, filter: Option<&SchemaFilter>) -> bool {
+        if self.filter.as_ref() == filter {
+            return false;
+        }
+        *self = filter.map(SchemaFilter::matcher).unwrap_or_default();
+        true
+    }
+
+    pub fn keeps(&self, name: &str) -> bool {
+        self.include.as_ref().is_none_or(|r| r.is_match(name))
+            && self.exclude.as_ref().is_none_or(|r| !r.is_match(name))
     }
 }
 
@@ -244,6 +298,7 @@ impl ConnectionConfig {
         self.take_url_token();
         self.ssh.normalize();
         self.extensions.normalize();
+        self.schema_filter.normalize();
     }
 
     // Turso's dashboard hands out URLs with `?authToken=…`. The token goes in its own field, so the URL can be
@@ -861,5 +916,77 @@ mod tests {
         let cfg = ConnectionConfig { driver: DriverType::Postgres, host: "h".into(), ..Default::default() };
         // The fingerprint before url and authToken existed.
         assert_eq!(cfg.fingerprint(), hex::encode(Sha256::digest(b"postgres|h|0|||||||false|false||0|||||||false")));
+    }
+
+    fn matcher(enabled: bool, include: &str, exclude: &str) -> SchemaMatcher {
+        SchemaFilter { enabled, include: include.into(), exclude: exclude.into(), ..Default::default() }.matcher()
+    }
+
+    #[test]
+    fn a_schema_filter_keeps_what_include_finds_unless_exclude_does() {
+        let filter = matcher(true, "^app|sales", "_old$");
+        assert!(filter.keeps("App_core"));
+        assert!(filter.keeps("eu_sales"));
+        assert!(!filter.keeps("app_old"));
+        assert!(!filter.keeps("public"));
+    }
+
+    #[test]
+    fn the_schema_filters_example_is_an_or() {
+        let filter = matcher(true, r"^test.*|-\d$", "");
+        assert!(filter.keeps("Test_orders"));
+        assert!(filter.keeps("shop-2"));
+        assert!(!filter.keeps("shop-v"));
+        assert!(!filter.keeps("my_test"));
+    }
+
+    #[test]
+    fn a_blank_include_keeps_all_and_a_filter_off_ignores_its_patterns() {
+        assert!(matcher(true, "", "^pg_").keeps("public"));
+        assert!(matcher(true, "  ", "^pg_").keeps("public"));
+        assert!(!matcher(true, "", "^pg_").keeps("PG_toast"));
+        assert!(matcher(false, "^app", "^pg_").keeps("pg_toast"));
+    }
+
+    #[test]
+    fn a_broken_pattern_says_why_and_keeps_everything() {
+        assert_eq!(SchemaFilter::pattern_error("(").as_deref(), Some("unclosed group"));
+        assert_eq!(SchemaFilter::pattern_error("^app"), None);
+        assert!(matcher(true, "(", "[").keeps("public"));
+    }
+
+    #[test]
+    fn spaces_count_in_a_schema_pattern() {
+        let trailing = matcher(true, "", " $");
+        assert!(trailing.keeps("public"));
+        assert!(!trailing.keeps("archive "));
+        assert_eq!(SchemaFilter::pattern_error(r"prod\ "), None);
+        let filter = SchemaFilter { include: "  ".into(), exclude: " $".into(), ..Default::default() };
+        let mut cfg = ConnectionConfig { schema_filter: filter, ..pg() };
+        cfg.normalize();
+        assert_eq!((cfg.schema_filter.include.as_str(), cfg.schema_filter.exclude.as_str()), ("", " $"));
+    }
+
+    #[test]
+    fn a_matcher_compiles_again_only_for_another_filter() {
+        let mut matcher = SchemaMatcher::default();
+        let filter = SchemaFilter { enabled: true, exclude: "^pg_".into(), ..Default::default() };
+        assert!(matcher.set(Some(&filter)));
+        assert!(!matcher.set(Some(&filter.clone())));
+        assert!(!matcher.keeps("pg_toast"));
+        assert!(matcher.set(None));
+        assert!(matcher.keeps("pg_toast"));
+    }
+
+    #[test]
+    fn the_schema_filter_stays_out_of_the_file_until_set_and_keeps_unknown_fields() {
+        assert!(serde_json::to_value(pg()).unwrap().get("schemaFilter").is_none());
+        let json = r#"{"driver":"postgres","schemaFilter":{"enabled":true,"exclude":"^pg_","later":1}}"#;
+        let cfg: ConnectionConfig = serde_json::from_str(json).unwrap();
+        assert!(cfg.schema_filter.enabled && cfg.schema_filter.exclude == "^pg_");
+        assert_eq!(
+            serde_json::to_value(&cfg).unwrap()["schemaFilter"],
+            serde_json::json!({ "enabled": true, "exclude": "^pg_", "later": 1 })
+        );
     }
 }

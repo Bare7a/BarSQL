@@ -22,6 +22,7 @@ use crate::i18n::t;
 use crate::saved_panel::{SavedEvent, SavedPanel};
 use crate::schema;
 use crate::schema_actions::{Applied, Change};
+use crate::schema_filter_dialog;
 use crate::schema_tree::{ActiveTable, SchemaTree, SchemaTreeEvent, TableChange};
 use crate::state;
 use crate::tokens::{DOT, ICON_SM, ICON_XS, RADIUS, STRIP, TEXT_BASE, TEXT_SM, TOP_BAR};
@@ -98,7 +99,7 @@ impl Sidebar {
         let saved = cx.new(|cx| SavedPanel::new(window, cx));
         let history = cx.new(|cx| HistoryPanel::new(window, cx));
         let subscriptions = vec![
-            cx.subscribe(&schema_tree, |this, _, event: &SchemaTreeEvent, cx| {
+            cx.subscribe_in(&schema_tree, window, |this, _, event: &SchemaTreeEvent, window, cx| {
                 let event = match event {
                     SchemaTreeEvent::Insert(text) => SidebarEvent::Insert(text.clone()),
                     SchemaTreeEvent::Connected(id) => {
@@ -131,7 +132,7 @@ impl Sidebar {
                         title: title.clone(),
                         run: false,
                     },
-                    SchemaTreeEvent::ConnectionSaved => return this.reload_connections(cx),
+                    SchemaTreeEvent::EditSchemaFilter => return this.edit_schema_filter(window, cx),
                     SchemaTreeEvent::TableChanged { connection_id, schema, table, change } => {
                         SidebarEvent::TableChanged {
                             connection_id: connection_id.clone(),
@@ -377,6 +378,15 @@ impl Sidebar {
         connection_dialog::open(config, window, cx, move |_, _, cx| {
             let _ = this.update(cx, |sidebar, cx| sidebar.reload_connections(cx));
         })
+    }
+
+    // Saved on the connection itself, for each of its databases.
+    fn edit_schema_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(base) = self.selected_base().cloned() else { return };
+        let this = cx.entity().downgrade();
+        schema_filter_dialog::open(base, window, cx, move |_, cx| {
+            let _ = this.update(cx, |sidebar, cx| sidebar.reload_connections(cx));
+        });
     }
 
     // SQLite files opened from the OS or dropped on the window become a prefilled new connection.

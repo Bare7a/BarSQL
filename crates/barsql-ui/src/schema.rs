@@ -98,6 +98,10 @@ impl ConnectionSchema {
         self.tables_loading.contains(schema)
     }
 
+    pub fn failed_schemas(&self) -> impl Iterator<Item = &str> {
+        self.tables_failed.iter().map(String::as_str)
+    }
+
     pub fn size(&self, schema: &str, table: &str) -> Option<TableSize> {
         self.sizes.get(schema)?.done()?.get(table).copied()
     }
@@ -121,6 +125,11 @@ impl ConnectionSchema {
     #[cfg(test)]
     pub fn references_loading(&self, schema: &str, table: &str) -> bool {
         matches!(self.references.get(&column_cache_key(schema, table)), Some(Load::Running(_)))
+    }
+
+    #[cfg(test)]
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     fn next_load(&mut self) -> u64 {
@@ -242,6 +251,15 @@ pub fn reload(connection_id: &str, driver: DriverType, cx: &mut App) {
 pub fn forget(connection_id: &str, cx: &mut App) {
     let entry = entry(cx, connection_id);
     *entry = ConnectionSchema { generation: entry.generation + 1, ..Default::default() };
+}
+
+// A schema beside SQLite's lone `main`, whose tables failed to load.
+#[cfg(test)]
+pub fn add_failed_schema(connection_id: &str, name: &str, cx: &mut App) {
+    let entry = entry(cx, connection_id);
+    entry.schemas.get_or_insert_default().push(SchemaInfo { name: name.into() });
+    entry.tables_failed.insert(name.into());
+    entry.error = Some(format!("{name} failed"));
 }
 
 pub fn loaded_ids(cx: &App) -> Vec<String> {

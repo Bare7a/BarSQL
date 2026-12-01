@@ -231,7 +231,7 @@
     "removeFromConnection": "Aus dieser Verbindung entfernen",
     "moveQueryTo": "Verschieben nach",
     "filterSchemas": "Schemas filtern…",
-    "schemasFiltered": "Der Schemafilter blendet alle Schemas aus. Ändern Sie ihn in den Schema-Optionen."
+    "schemasFiltered": "Der Filter blendet alle Schemas aus"
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",
@@ -811,11 +811,11 @@
   },
   "schemaFilter": {
     "title": "Schemas filtern",
-    "enabled": "Aufgelistete Schemas filtern",
+    "enabled": "Filter verwenden",
     "include": "Einschließen (Regex)",
     "exclude": "Ausschließen (Regex)",
-    "hint": "| bedeutet „oder“: ^test.*|-\\d$ behält Namen, die mit test beginnen oder mit Bindestrich und Ziffer enden. Ohne Beachtung der Groß-/Kleinschreibung, Treffer irgendwo im Namen, außer mit ^ oder $ verankert. Ein leeres Einschließen behält alle Schemas. Ausschließen hat Vorrang.",
+    "hint": "Ohne Beachtung der Groß-/Kleinschreibung, Treffer irgendwo im Namen. Ausschließen hat Vorrang.",
     "invalid": "Kein gültiger Regex: {{error}}",
-    "failed": "Der Schemafilter konnte nicht gespeichert werden"
+    "spaces": "Leerzeichen am Anfang oder Ende zählen mit"
   }
 }

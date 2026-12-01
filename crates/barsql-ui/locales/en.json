@@ -253,7 +253,7 @@
     "removeFromConnection": "Remove from this connection",
     "moveQueryTo": "Move to",
     "filterSchemas": "Filter schemas…",
-    "schemasFiltered": "The schema filter hides every schema. Change it in Schema options."
+    "schemasFiltered": "The filter hides every schema"
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",
@@ -840,11 +840,11 @@
   },
   "schemaFilter": {
     "title": "Filter schemas",
-    "enabled": "Filter the schemas listed",
+    "enabled": "Use the filter",
     "include": "Include (regex)",
     "exclude": "Exclude (regex)",
-    "hint": "Use | for “or”: ^test.*|-\\d$ keeps names that start with test or end with a dash and a digit. Case-insensitive, matched anywhere in the name unless anchored with ^ or $. Leave Include empty to keep every schema. Exclude wins.",
+    "hint": "Ignores case and matches anywhere in the name. Exclude wins.",
     "invalid": "Not a valid regex: {{error}}",
-    "failed": "Could not save the schema filter"
+    "spaces": "Leading or trailing spaces count"
   }
 }
