@@ -45,7 +45,17 @@
     "rowCount_one": "{{count}} fila",
     "rowCount_other": "{{count}} filas",
     "columnCount_one": "{{count}} columna",
-    "columnCount_other": "{{count}} columnas"
+    "columnCount_other": "{{count}} columnas",
+    "rowsLoaded": "Cargadas ({{count}})",
+    "loadedRowCount_one": "{{count}} fila cargada",
+    "loadedRowCount_other": "{{count}} filas cargadas",
+    "table": "Tabla",
+    "hintText": "Valores separados por tabuladores, sin fila de encabezado",
+    "hintCsv": "Valores separados por comas, con fila de encabezado",
+    "hintJson": "Un array con un objeto por fila",
+    "hintMarkdown": "Una tabla con fila de encabezado",
+    "hintSql": "Una sentencia INSERT por fila",
+    "showInFolder": "Mostrar en la carpeta"
   },
   "editor": {
     "moveToDatabase": "Cambiar de base de datos",

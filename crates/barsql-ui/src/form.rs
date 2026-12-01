@@ -276,26 +276,33 @@ pub fn section(cx: &App) -> Div {
 }
 
 pub fn select(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App) -> Button {
-    labeled_select(id, None, label.into(), cx.theme().foreground, cx)
+    labeled_select(id, None, label.into(), None, cx)
 }
 
 pub fn select_with_icon(id: impl Into<ElementId>, icon: Icon, label: impl Into<SharedString>, cx: &App) -> Button {
-    labeled_select(id, Some(icon), label.into(), cx.theme().foreground, cx)
+    labeled_select(id, Some(icon), label.into(), None, cx)
 }
 
 // A select with nothing chosen yet, dimmed like an input's placeholder.
 pub fn select_placeholder(id: impl Into<ElementId>, placeholder: impl Into<SharedString>, cx: &App) -> Button {
-    labeled_select(id, None, placeholder.into(), cx.theme().muted_foreground, cx)
+    labeled_select(id, None, placeholder.into(), Some(cx.theme().muted_foreground), cx)
 }
 
-fn labeled_select(id: impl Into<ElementId>, icon: Option<Icon>, label: SharedString, color: Hsla, cx: &App) -> Button {
+// Without a color the label takes the button's, which dims when it's disabled.
+fn labeled_select(
+    id: impl Into<ElementId>,
+    icon: Option<Icon>,
+    label: SharedString,
+    color: Option<Hsla>,
+    cx: &App,
+) -> Button {
     let theme = cx.theme();
     Button::new(id).outline().w_full().h(rems(FIELD_REM)).pl(rems(0.769)).pr(rems(0.615)).bg(theme.background).child(
         h_flex()
             .w_full()
             .gap(rems(0.462))
             .text_size(TEXT_BASE)
-            .text_color(color)
+            .when_some(color, |el, color| el.text_color(color))
             .children(icon.map(|icon| icon.size(ICON_SM)))
             .child(div().flex_1().min_w_0().truncate().child(label))
             .child(Icon::new(IconName::ChevronDown).size(ICON_MD).text_color(theme.muted_foreground)),

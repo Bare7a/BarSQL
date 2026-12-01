@@ -45,7 +45,17 @@
     "rowCount_one": "{{count}} Zeile",
     "rowCount_other": "{{count}} Zeilen",
     "columnCount_one": "{{count}} Spalte",
-    "columnCount_other": "{{count}} Spalten"
+    "columnCount_other": "{{count}} Spalten",
+    "rowsLoaded": "Geladen ({{count}})",
+    "loadedRowCount_one": "{{count}} geladenen Zeile",
+    "loadedRowCount_other": "{{count}} geladenen Zeilen",
+    "table": "Tabelle",
+    "hintText": "Tabulatorgetrennte Werte ohne Kopfzeile",
+    "hintCsv": "Kommagetrennte Werte mit Kopfzeile",
+    "hintJson": "Ein Array mit einem Objekt pro Zeile",
+    "hintMarkdown": "Eine Tabelle mit Kopfzeile",
+    "hintSql": "Eine INSERT-Anweisung pro Zeile",
+    "showInFolder": "Im Ordner anzeigen"
   },
   "editor": {
     "moveToDatabase": "Datenbank wechseln",

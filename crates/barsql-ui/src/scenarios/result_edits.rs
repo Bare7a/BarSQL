@@ -5,6 +5,7 @@ use gpui_kit::{Entity, Modifiers, TestAppContext};
 
 use super::driver::{Driver, open};
 use crate::actions::{CloseTab, ToggleJsonPanel};
+use crate::export_dialog::Opened as ExportOpened;
 use crate::grid::Grid;
 use crate::query_tab::TxnState;
 
@@ -67,6 +68,24 @@ fn an_edited_query_result_saves_to_its_table(cx: &mut TestAppContext) {
     assert_eq!(app.cell(0, 1).as_deref(), Some("Alicia"), "the grid keeps what was written");
     assert_eq!(app.cell(0, 2).as_deref(), Some("ALICE"), "until the query runs again");
     assert_eq!(app.query("SELECT name FROM e2e_qe WHERE id = 1")[0][0], Value::Text("Alicia".into()));
+}
+
+fn export_table(app: &mut Driver) -> String {
+    app.click("export-results");
+    let dialog = app.cx.update(|_, cx| cx.try_global::<ExportOpened>().and_then(|opened| opened.0.upgrade()));
+    let table = app.cx.update(|_, cx| dialog.expect("the export dialog").read(cx).insert_table(cx));
+    app.click("export-dismiss");
+    table
+}
+
+#[gpui_kit::test]
+fn sql_inserts_from_a_result_go_into_its_table_when_every_column_is_its_own(cx: &mut TestAppContext) {
+    let mut app = editable(cx, "SELECT id, name FROM e2e_qe ORDER BY id");
+    assert_eq!(export_table(&mut app), "e2e_qe");
+    app.run("SELECT id, name AS n FROM e2e_qe ORDER BY id");
+    let results = app.results();
+    app.settle(|cx| cx.update(|_, cx| results.read(cx).editing_table().is_some()));
+    assert_eq!(export_table(&mut app), "", "a renamed column isn't the table's, so the name is left to the user");
 }
 
 // Apply swaps in the saved rows without moving the focus.

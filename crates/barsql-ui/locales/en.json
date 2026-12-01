@@ -45,7 +45,17 @@
     "rowCount_one": "{{count}} row",
     "rowCount_other": "{{count}} rows",
     "columnCount_one": "{{count}} column",
-    "columnCount_other": "{{count}} columns"
+    "columnCount_other": "{{count}} columns",
+    "rowsLoaded": "Loaded ({{count}})",
+    "loadedRowCount_one": "{{count}} loaded row",
+    "loadedRowCount_other": "{{count}} loaded rows",
+    "table": "Table",
+    "hintText": "Tab-separated values with no header row",
+    "hintCsv": "Comma-separated values with a header row",
+    "hintJson": "An array with one object per row",
+    "hintMarkdown": "A table with a header row",
+    "hintSql": "One INSERT statement per row",
+    "showInFolder": "Show in folder"
   },
   "editor": {
     "runAll": "Run all",

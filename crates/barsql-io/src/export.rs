@@ -5,6 +5,8 @@ use barsql_sql::{Dialect, quote_ident_in, quote_literal_in};
 use serde_json::Value as Json;
 
 pub const EXPORT_CHUNK_ROWS: usize = 5000;
+// SQL INSERTs go into this table when none is named.
+pub const DEFAULT_TABLE: &str = "results";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExportFormat {
@@ -99,7 +101,7 @@ impl Exporter {
             Some(dialect) => quote_ident_in(Dialect::of(dialect), id),
             None => format!("\"{}\"", id.replace('"', "\"\"")),
         };
-        let table = table_name.filter(|t| !t.is_empty()).unwrap_or("results");
+        let table = table_name.filter(|t| !t.is_empty()).unwrap_or(DEFAULT_TABLE);
         let sql_prefix = format!(
             "INSERT INTO {} ({}) VALUES (",
             quote(table),

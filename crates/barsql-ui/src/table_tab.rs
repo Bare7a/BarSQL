@@ -607,7 +607,12 @@ impl TableTab {
                 });
                 cell_viewer::open_editor(name, type_name, value, on_save, window, cx);
             }
-            GridEvent::Export => crate::export_dialog::open(grid.read(cx).export_source(), window, cx),
+            GridEvent::Export => {
+                let mut source = grid.read(cx).export_source();
+                source.more_rows = self.has_more;
+                source.name = Some(self.title.to_string());
+                crate::export_dialog::open(source, window, cx);
+            }
             GridEvent::FocusedRowChanged => cx.emit(TableTabEvent::FocusedRowChanged),
             GridEvent::HiddenChanged => cx.emit(TableTabEvent::Edited),
             _ => {}

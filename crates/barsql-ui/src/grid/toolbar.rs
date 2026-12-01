@@ -9,7 +9,7 @@ use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Selectable, 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::view::Grid;
+use super::view::{Grid, GridEvent};
 use super::{copy_format, set_copy_format};
 use crate::form::{self, ToolButton};
 use crate::i18n::{t, t_with};
@@ -122,10 +122,7 @@ pub fn toolbar(
                         .debug_selector(|| "export-results".into())
                         .tool(Icon::new(Lucide::Download), ICON_XS, t(cx, "results.export"))
                         .tooltip(t(cx, "tooltip.exportOptions"))
-                        .on_click(move |_, window, cx| {
-                            let source = export.read(cx).export_source();
-                            crate::export_dialog::open(source, window, cx);
-                        }),
+                        .on_click(move |_, _, cx| export.update(cx, |_, cx| cx.emit(GridEvent::Export))),
                 ),
         )
 }

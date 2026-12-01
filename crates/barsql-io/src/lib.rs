@@ -14,7 +14,8 @@ pub use csv::{CsvField, CsvReader, csv_values};
 pub use csv_import::{CsvOptions, ImportPreview, count_rows, infer_column_type, new_reader, preview_file};
 pub use detect::{FileFormat, detect_format};
 pub use export::{
-    EXPORT_FORMATS, ExportChunk, ExportFormat, Exporter, export_to_string, is_space, restringify_json, sql_literal,
+    DEFAULT_TABLE, EXPORT_FORMATS, ExportChunk, ExportFormat, Exporter, export_to_string, is_space, restringify_json,
+    sql_literal,
 };
 pub use format::{format_query, format_sql};
 pub use json_import::{JsonCell, JsonError, JsonReader, JsonShape, count_json_rows, json_cell, preview_json};

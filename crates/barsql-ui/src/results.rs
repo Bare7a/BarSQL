@@ -337,6 +337,7 @@ pub struct ResultsPanel {
     // The tab's connection, where a name an error calls unknown may have a near one, and where edits go.
     connection: Option<ConnectionConfig>,
     tab_id: String,
+    title: SharedString,
     // The Messages tab is showing, in place of the active result.
     messages_open: bool,
     // A tab was picked during this run, so its end leaves the choice alone.
@@ -379,6 +380,16 @@ impl ResultsPanel {
 
     pub fn set_tab(&mut self, tab_id: String) {
         self.tab_id = tab_id;
+    }
+
+    pub fn set_title(&mut self, title: SharedString) {
+        self.title = title;
+    }
+
+    fn export(&self, grid: &Entity<Grid>, window: &mut Window, cx: &mut App) {
+        let mut source = grid.read(cx).export_source();
+        source.name = Some(self.title.to_string());
+        crate::export_dialog::open(source, window, cx);
     }
 
     pub fn pending_edits(&self) -> usize {
@@ -953,9 +964,10 @@ impl ResultsPanel {
                         }))
                     })
                 })
-                .item(PopupMenuItem::new(t(cx, "results.contextExportAs")).on_click(move |_, window, cx| {
-                    crate::export_dialog::open(export.read(cx).export_source(), window, cx);
-                }));
+                .item(
+                    PopupMenuItem::new(t(cx, "results.contextExportAs"))
+                        .on_click(move |_, _, cx| export.update(cx, |_, cx| cx.emit(GridEvent::Export))),
+                );
         }
         if let Some(plan) = plan {
             menu = menu.item(
@@ -1253,7 +1265,7 @@ impl ResultsPanel {
                 let value = grid.set().display(*row, *column).map(str::to_string);
                 cell_viewer::open(name, type_name, value, window, cx);
             }
-            GridEvent::Export => crate::export_dialog::open(grid.read(cx).export_source(), window, cx),
+            GridEvent::Export => self.export(grid, window, cx),
             GridEvent::FocusedRowChanged if self.is_active(grid) => cx.emit(ResultsEvent::FocusedRowChanged),
             GridEvent::EditCell { row, column, value } => {
                 let cell = [(*row, *column, value.clone())];
@@ -1349,6 +1361,11 @@ impl ResultsPanel {
         let writable = self.editable();
         let Some(set) = self.sets.get_mut(index).filter(|set| set.grid.as_ref() == Some(grid)) else { return };
         set.editor = writable.then(|| ResultEditor::new(table.clone(), grid.read(cx).set())).flatten();
+        // SQL INSERTs name the table only when every column is its own, under the same name.
+        let names = grid.read(cx).set().columns.iter().map(|meta| Some(meta.name.as_str()));
+        if table.columns.iter().map(Option::as_deref).eq(names) {
+            grid.update(cx, |grid, _| grid.set_table_name(Some(table.table.clone())));
+        }
         set.table = Some(table);
         self.sync_overlay(index, cx);
     }

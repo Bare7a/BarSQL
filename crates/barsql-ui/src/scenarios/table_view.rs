@@ -163,6 +163,28 @@ fn hiding_a_column_scopes_the_export_to_the_visible_ones(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+fn a_table_with_more_pages_exports_its_loaded_rows_under_its_own_name(cx: &mut TestAppContext) {
+    let mut app = prepared(
+        cx,
+        &format!(
+            "CREATE TABLE e2e_tvpages {PEOPLE}; WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 150)
+             INSERT INTO e2e_tvpages SELECT i, 'p' || i FROM n"
+        ),
+    );
+    browse(&mut app, "e2e_tvpages");
+    app.click("export-results");
+    let dialog = app.cx.update(|_, cx| cx.try_global::<ExportOpened>().and_then(|opened| opened.0.upgrade())).unwrap();
+    let (label, summary, file) = app.cx.update(|_, cx| {
+        let dialog = dialog.read(cx);
+        (dialog.rows_label(cx), dialog.summary(cx), dialog.suggested_file(cx))
+    });
+    assert_eq!(label, "Loaded (100)", "only the first page is in the grid");
+    assert!(summary.contains("100 loaded rows"), "{summary}");
+    assert_eq!(file, "e2e_tvpages.csv");
+    app.click("export-dismiss");
+}
+
+#[gpui_kit::test]
 fn a_reopened_table_view_keeps_its_sort_and_hidden_columns(cx: &mut TestAppContext) {
     let mut app = prepared(
         cx,

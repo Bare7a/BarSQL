@@ -18,6 +18,21 @@ pub fn open_path(path: &Path, cx: &mut App) {
     cx.open_with_system(path);
 }
 
+#[cfg(test)]
+#[derive(Default)]
+pub struct Revealed(pub Vec<PathBuf>);
+
+#[cfg(test)]
+impl gpui_kit::Global for Revealed {}
+
+// Opens the file's folder with the file picked.
+pub fn reveal_path(path: &Path, cx: &mut App) {
+    #[cfg(test)]
+    return cx.default_global::<Revealed>().0.push(path.to_path_buf());
+    #[cfg(not(test))]
+    cx.reveal_path(path);
+}
+
 use crate::i18n::t_with;
 use crate::toast;
 
@@ -94,10 +109,6 @@ pub fn pick_folder(title: &str, cx: &App) -> Task<Option<PathBuf>> {
         return stub;
     }
     run(rfd::AsyncFileDialog::new().set_title(title).pick_folder(), cx)
-}
-
-pub fn pick_export_path(ext: &str, cx: &App) -> Task<Option<PathBuf>> {
-    pick_save_path(&format!("export.{ext}"), cx)
 }
 
 pub fn pick_save_path(file_name: &str, cx: &App) -> Task<Option<PathBuf>> {

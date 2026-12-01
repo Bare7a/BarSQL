@@ -45,7 +45,17 @@
     "rowCount_one": "{{count}} ред",
     "rowCount_other": "{{count}} реда",
     "columnCount_one": "{{count}} колона",
-    "columnCount_other": "{{count}} колони"
+    "columnCount_other": "{{count}} колони",
+    "rowsLoaded": "Заредени ({{count}})",
+    "loadedRowCount_one": "{{count}} зареден ред",
+    "loadedRowCount_other": "{{count}} заредени реда",
+    "table": "Таблица",
+    "hintText": "Стойности, разделени с табулация, без заглавен ред",
+    "hintCsv": "Стойности, разделени със запетая, със заглавен ред",
+    "hintJson": "Масив с по един обект за всеки ред",
+    "hintMarkdown": "Таблица със заглавен ред",
+    "hintSql": "По един израз INSERT за всеки ред",
+    "showInFolder": "Покажи в папката"
   },
   "editor": {
     "moveToDatabase": "Смяна на базата данни",

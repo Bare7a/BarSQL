@@ -432,7 +432,11 @@ impl StructureTab {
                 });
                 cell_viewer::open_editor(name, String::new(), value, on_save, window, cx);
             }
-            GridEvent::Export => crate::export_dialog::open(grid.read(cx).export_source(), window, cx),
+            GridEvent::Export => {
+                let mut source = grid.read(cx).export_source();
+                source.name = Some(self.title(cx).to_string());
+                crate::export_dialog::open(source, window, cx);
+            }
             _ => {}
         }
     }

@@ -183,6 +183,10 @@ pub struct ExportSource {
     pub selected_rows: Vec<usize>,
     pub visible: Vec<usize>,
     pub selected_columns: Vec<usize>,
+    // The server has rows the grid hasn't loaded yet.
+    pub more_rows: bool,
+    // The tab's title, which names the file.
+    pub name: Option<String>,
 }
 
 // For the JSON row panel, with only the visible columns. `number` is the gutter's, from 1.
@@ -804,6 +808,8 @@ impl Grid {
             selected_rows,
             visible: self.columns.clone(),
             selected_columns: self.columns.iter().copied().filter(|c| self.selection.columns.contains(c)).collect(),
+            more_rows: false,
+            name: None,
         }
     }
 

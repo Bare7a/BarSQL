@@ -322,6 +322,7 @@ impl QueryTab {
         ];
         schema::ensure_loaded(&connection.id, connection.driver.clone(), cx);
         let title = dotted_title(&tab.title, &connection.name).unwrap_or(tab.title);
+        results.update(cx, |results, _| results.set_title(title.clone().into()));
         let mut this = Self {
             id: tab.id,
             title: title.into(),
@@ -553,6 +554,7 @@ impl QueryTab {
     }
 
     pub fn set_title(&mut self, title: SharedString, cx: &mut Context<Self>) {
+        self.results.update(cx, |results, _| results.set_title(title.clone()));
         self.title = title;
         cx.emit(QueryTabEvent::Edited);
         cx.notify();
