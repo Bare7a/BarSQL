@@ -9,6 +9,7 @@ use gpui_kit::{Entity, Focusable as _, Modifiers, MouseButton, TestAppContext, V
 
 use super::{Place, QueryBuilder};
 use crate::er_diagram::layout::BODY_PAD;
+use crate::er_diagram::link::Mark;
 use crate::query_tab::{QueryTab, QueryTabEvent, new_tab_id};
 use crate::results::ResultStatus;
 use crate::schema;
@@ -364,6 +365,42 @@ fn the_remove_button_ends_in_line_with_the_rows(cx: &mut TestAppContext) {
     let icon_end = button.right() - zoomed * ((crate::form::TOOL_REM - crate::tokens::ICON_XS.0) / 2.);
     let text_end = row.right() - zoomed * 0.615;
     assert!((icon_end - text_end).abs() < px(0.5), "the X ends at {icon_end:?}, the rows at {text_end:?}");
+}
+
+// A join on keys ends as the ER diagram's lines do; one on other columns stays plain.
+#[gpui_kit::test]
+fn a_join_on_keys_ends_like_the_er_diagrams_lines(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    seed(&env, "CREATE TABLE tags (id INTEGER PRIMARY KEY, label TEXT)");
+    seed(&env, "CREATE TABLE notes (id INTEGER PRIMARY KEY, tag INTEGER REFERENCES tags(id), body TEXT)");
+    let sql = "SELECT * FROM notes n JOIN tags t ON t.id = n.tag JOIN things ON things.name = n.body";
+    let (_, builder, cx) = open(&env, cx, sql);
+    columns_of(&builder, 3, cx);
+    let marks = cx.update(|_, cx| {
+        let builder = builder.read(cx);
+        builder.curves(&builder.cards(cx)).iter().map(|line| line.link.marks).collect::<Vec<_>>()
+    });
+    assert_eq!(marks, [(Mark::One, Mark::Many), (Mark::None, Mark::None)]);
+}
+
+// The card under the pointer lights its joins, wherever on it the pointer is.
+#[gpui_kit::test]
+fn the_card_under_the_pointer_lights_its_joins(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    seed(&env, "CREATE TABLE tags (id INTEGER PRIMARY KEY, thing INTEGER)");
+    let (_, builder, cx) = open(&env, cx, "SELECT * FROM things CROSS JOIN tags");
+    columns_of(&builder, 2, cx);
+    draw(cx);
+    for over in ["qb-header-1", "qb-remove-1", "qb-more-1"] {
+        let at = cx.debug_bounds(over).unwrap_or_else(|| panic!("{over} is drawn")).center();
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+        draw(cx);
+        assert_eq!(cx.update(|_, cx| builder.read(cx).hovered), Some(1), "over {over}");
+    }
+    let canvas = cx.debug_bounds("qb-canvas").expect("the canvas is drawn");
+    cx.simulate_mouse_move(canvas.bottom_left() + point(px(4.), px(-4.)), None, Modifiers::default());
+    draw(cx);
+    assert_eq!(cx.update(|_, cx| builder.read(cx).hovered), None, "off the cards");
 }
 
 // Laid out cards sit in the middle of the canvas, and a dragged one moves from where it's drawn.

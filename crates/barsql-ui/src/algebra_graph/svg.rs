@@ -9,7 +9,7 @@ use super::{
     join_parts, line_count,
 };
 use crate::er_diagram::ALIAS_W;
-use crate::er_diagram::svg::{FONT, MARGIN, REM, escape, fit, hex, inner, paint};
+use crate::er_diagram::svg::{FONT, MARGIN, REM, escape, fit, hex, inner, link, paint};
 
 // The canvas' spacing and type sizes in px at 100%.
 const PAD: f32 = 0.615 * REM;
@@ -61,17 +61,8 @@ pub fn render(layout: &Layout, titles: &[String], rows: &[Option<String>], look:
 }
 
 fn edges(out: &mut String, layout: &Layout, color: Hsla) {
-    let px = |(x, y): (f32, f32)| (x * REM, y * REM);
     for &(parent, child) in &layout.edges {
-        let edge = layout.edge_path(parent, child);
-        let [(x1, y1), (cx1, cy1), (cx2, cy2), (x2, y2)] = edge.points.map(px);
-        let [(lx, ly), (rx, ry)] = edge.head.map(px);
-        let stroke = paint("stroke", color);
-        let _ = write!(
-            out,
-            r#"<path d="M{x1} {y1} C{cx1} {cy1} {cx2} {cy2} {x2} {y2}" fill="none" stroke-width="1.5" {stroke}/>"#
-        );
-        let _ = write!(out, r#"<path d="M{x2} {y2} L{lx} {ly} L{rx} {ry} Z" {}/>"#, paint("fill", color));
+        link(out, &layout.edge_path(parent, child), color);
     }
 }
 

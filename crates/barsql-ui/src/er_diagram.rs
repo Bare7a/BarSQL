@@ -1,4 +1,5 @@
 pub(crate) mod layout;
+pub(crate) mod link;
 pub(crate) mod search;
 pub(crate) mod svg;
 #[cfg(test)]
@@ -20,7 +21,7 @@ use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Selectable, 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use self::layout::{BODY_PAD, BOX_W, ErTable, HEADER_H, Layout, Spot, arrange, find, key_count};
+use self::layout::{BODY_PAD, BOX_W, ErTable, HEADER_H, Layout, arrange, find, key_count};
 use self::search::Search;
 use self::zoom::Viewport;
 use crate::assets::icon_svg;
@@ -374,7 +375,7 @@ impl ErDiagram {
             muted: theme.muted_foreground,
             key: theme.warning,
             link: theme.primary,
-            edge: theme.muted_foreground.opacity(0.6),
+            edge: link::color(theme, 0.6),
         };
         let icons = [Lucide::KeyRound, Lucide::Link, Lucide::Table2, Lucide::View].map(icon_svg);
         let family = font(theme.font_family.clone());
@@ -403,7 +404,7 @@ impl ErDiagram {
         let boxes: Vec<AnyElement> =
             tables.iter().enumerate().map(|(ix, table)| self.table_box(ix, table, focus, &near, &lit, cx)).collect();
         let theme = cx.theme();
-        let base = theme.muted_foreground.opacity(if focus.is_some() { 0.15 } else { 0.6 });
+        let base = link::color(theme, if focus.is_some() { 0.15 } else { 0.6 });
         let accent = theme.primary;
         let (all, picked) = (layout.clone(), layout.clone());
         let content = div()
@@ -591,49 +592,11 @@ pub(crate) fn paint_dots(bounds: Bounds<Pixels>, offset: Point<Pixels>, zoom: f3
     }
 }
 
-// A crow's foot marks the referencing column, the many end, and a bar the referenced one. `only` draws just those
-// edges, thicker and with arrowheads where they arrive.
+// `only` draws just those edges, lit.
 fn paint_edges(layout: &Layout, only: Option<&[usize]>, bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
-    let rem = window.rem_size();
-    let at = |(x, y): Spot| point(bounds.left() + rem * x, bounds.top() + rem * y);
-    let width = if only.is_some() { px(2.) } else { px(1.5) };
     for (ix, edge) in layout.edges.iter().enumerate() {
-        if only.is_some_and(|only| !only.contains(&ix)) {
-            continue;
-        }
-        let path = layout.path(edge);
-        let mut line = PathBuilder::stroke(width);
-        line.move_to(at(path.from));
-        line.cubic_bezier_to(at(path.to), at(path.controls.0), at(path.controls.1));
-        if let Ok(line) = line.build() {
-            window.paint_path(line, color);
-        }
-        let mut crow = PathBuilder::stroke(width);
-        for (start, end) in path.prongs {
-            crow.move_to(at(start));
-            crow.line_to(at(end));
-        }
-        if let Ok(crow) = crow.build() {
-            window.paint_path(crow, color);
-        }
-        let end = match only {
-            Some(_) => {
-                let mut head = PathBuilder::fill();
-                head.move_to(at(path.head[0]));
-                head.line_to(at(path.head[1]));
-                head.line_to(at(path.head[2]));
-                head.close();
-                head.build()
-            }
-            None => {
-                let mut bar = PathBuilder::stroke(width);
-                bar.move_to(at(path.bar.0));
-                bar.line_to(at(path.bar.1));
-                bar.build()
-            }
-        };
-        if let Ok(end) = end {
-            window.paint_path(end, color);
+        if only.is_none_or(|only| only.contains(&ix)) {
+            link::paint(&layout.path(edge), color, only.is_some(), bounds, window);
         }
     }
 }

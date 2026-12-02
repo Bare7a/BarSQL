@@ -17,6 +17,7 @@ use gpui_kit::*;
 
 use crate::assets::icon_svg;
 use crate::er_diagram::layout::{BODY_PAD, BOX_GAP as GAP_X, HEADER_H, LINK_GAP as GAP_Y, MARGIN};
+use crate::er_diagram::link::{self, Link, Mark};
 use crate::er_diagram::search::Search;
 use crate::er_diagram::zoom::{self, Viewport};
 use crate::er_diagram::{FADED, TextWidths, alias_label, paint_dots, save_svg};
@@ -298,42 +299,21 @@ fn body_element(body: &Body, ix: usize, theme: &Theme) -> Option<AnyElement> {
     Some(element.into_any_element())
 }
 
-// A child-to-parent curve in rems, and its arrowhead's back corners.
-struct EdgePath {
-    points: [(f32, f32); 4],
-    head: [(f32, f32); 2],
-}
-
 impl Layout {
-    fn edge_path(&self, parent: usize, child: usize) -> EdgePath {
+    // From an operator's top up to the bottom of the one that reads it, with an arrowhead there.
+    fn edge_path(&self, parent: usize, child: usize) -> Link {
         let (from, to) = (self.boxes[child], self.boxes[parent]);
         let (x1, y1, x2, y2) = (from.0 + NODE_W / 2., from.1, to.0 + NODE_W / 2., to.1 + to.2);
-        let reach = (y1 - y2) / 2.;
-        EdgePath {
-            points: [(x1, y1), (x1, y1 - reach), (x2, y2 + reach), (x2, y2)],
-            head: [(x2 - 0.346, y2 + 0.692), (x2 + 0.346, y2 + 0.692)],
-        }
+        let ends = (((x1, y1), (0., -1.)), ((x2, y2), (0., 1.)));
+        Link::new(ends.0, ends.1, (Mark::None, Mark::Arrow), link::reach)
     }
 }
 
-// A line from each operator up to the one that reads it, with an arrowhead where it arrives.
-fn paint_edges(layout: &Layout, color: Hsla, bounds: Bounds<Pixels>, window: &mut Window) {
-    let rem = window.rem_size();
-    let at = |(x, y): (f32, f32)| point(bounds.left() + rem * x, bounds.top() + rem * y);
+// `lit` draws just the lines at that operator, lit.
+fn paint_edges(layout: &Layout, lit: Option<usize>, color: Hsla, bounds: Bounds<Pixels>, window: &mut Window) {
     for &(parent, child) in &layout.edges {
-        let EdgePath { points: [start, c1, c2, end], head } = layout.edge_path(parent, child);
-        let mut path = PathBuilder::stroke(px(1.5));
-        path.move_to(at(start));
-        path.cubic_bezier_to(at(end), at(c1), at(c2));
-        if let Ok(path) = path.build() {
-            window.paint_path(path, color);
-        }
-        let mut arrow = PathBuilder::fill();
-        arrow.move_to(at(end));
-        head.into_iter().for_each(|corner| arrow.line_to(at(corner)));
-        arrow.close();
-        if let Ok(arrow) = arrow.build() {
-            window.paint_path(arrow, color);
+        if lit.is_none_or(|ix| ix == parent || ix == child) {
+            link::paint(&layout.edge_path(parent, child), color, lit.is_some(), bounds, window);
         }
     }
 }
@@ -836,7 +816,7 @@ impl AlgebraGraph {
             border: theme.border,
             text: theme.foreground,
             muted: theme.muted_foreground,
-            edge: theme.muted_foreground.opacity(0.6),
+            edge: link::color(theme, 0.6),
             tones,
             table_icon: &table_icon,
             mono: &theme.mono_font_family,
@@ -950,24 +930,32 @@ impl Render for AlgebraGraph {
         self.viewport.fit_once(window);
         let layout = self.layout.clone();
         let base = palette(cx);
-        let edge = theme.muted_foreground.opacity(0.6);
+        // A picked operator's lines light up in its colour, over the rest faded.
+        let picked = self.selected.map(|ix| (ix, tone(layout.flat[ix].node.symbol, base)));
+        let edge = link::color(&theme, if picked.is_some() { 0.15 } else { 0.6 });
         let nodes: Vec<AnyElement> = (0..layout.flat.len())
             .map(|ix| {
                 let tone = tone(layout.flat[ix].node.symbol, base);
                 self.node(ix, tone, cx)
             })
             .collect();
+        let (all, lit) = (layout.clone(), layout.clone());
         let content = div()
             .relative()
             .flex_none()
             .w(rems(layout.width))
             .h(rems(layout.height))
             .child(
-                canvas(|_, _, _| {}, move |bounds, _, window, _| paint_edges(&layout, edge, bounds, window))
+                canvas(|_, _, _| {}, move |bounds, _, window, _| paint_edges(&all, None, edge, bounds, window))
                     .absolute()
                     .inset_0(),
             )
-            .children(nodes);
+            .children(nodes)
+            .children(picked.map(|(ix, tone)| {
+                canvas(|_, _, _| {}, move |bounds, _, window, _| paint_edges(&lit, Some(ix), tone, bounds, window))
+                    .absolute()
+                    .inset_0()
+            }));
         let area = zoom::area("ra-graph", &self.viewport, Self::viewport, cx)
             .on_click(cx.listener(|this, _, _, cx| {
                 if !this.viewport.panned && this.selected.is_some() {

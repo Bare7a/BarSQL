@@ -7,6 +7,7 @@ use barsql_sql::display_type;
 use gpui_kit::{Hsla, Rgba};
 
 use super::layout::{BODY_PAD, BOX_W, ErTable, HEADER_H, Layout, ROW_H, Spot};
+use super::link::Link;
 
 // One rem at the default zoom, and the margin around the diagram, in px.
 pub(crate) const REM: f32 = 13.;
@@ -170,17 +171,24 @@ pub fn render(
 }
 
 fn edges(out: &mut String, layout: &Layout, palette: &Palette) {
-    let p = |(x, y): Spot| format!("{} {}", x * REM, y * REM);
-    let _ = write!(out, r#"<g fill="none" {} stroke-width="1.5">"#, paint("stroke", palette.edge));
     for edge in &layout.edges {
-        let path = layout.path(edge);
-        let (c1, c2) = path.controls;
-        let _ = write!(out, r#"<path d="M{} C{} {} {}"/>"#, p(path.from), p(c1), p(c2), p(path.to));
-        for (start, end) in path.prongs.into_iter().chain([path.bar]) {
-            let _ = write!(out, r#"<path d="M{} L{}"/>"#, p(start), p(end));
-        }
+        link(out, &layout.path(edge), palette.edge);
     }
-    out.push_str("</g>");
+}
+
+// A line and its ends, as the canvas draws them unlit.
+pub(crate) fn link(out: &mut String, link: &Link, color: Hsla) {
+    let p = |(x, y): Spot| format!("{} {}", x * REM, y * REM);
+    let [start, c1, c2, end] = link.curve;
+    let mut d = format!("M{} L{} C{} {} {} L{}", p(link.from), p(start), p(c1), p(c2), p(end), p(link.to));
+    let (strokes, heads) = link.ends(false);
+    for (start, end) in strokes {
+        let _ = write!(d, " M{} L{}", p(start), p(end));
+    }
+    let _ = write!(out, r#"<path d="{d}" fill="none" stroke-width="1.5" {}/>"#, paint("stroke", color));
+    for [tip, left, right] in heads {
+        let _ = write!(out, r#"<path d="M{} L{} L{} Z" {}/>"#, p(tip), p(left), p(right), paint("fill", color));
+    }
 }
 
 // Cut to `room` px with an ellipsis, as the canvas truncates.

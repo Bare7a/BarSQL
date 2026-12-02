@@ -21,7 +21,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 pub(crate) use self::geometry::Place;
-use self::geometry::{CARD_W, Curve, HEADER_H, MARGIN, arrange, beside, card_height, curve, extent};
+use self::geometry::{CARD_W, HEADER_H, MARGIN, arrange, beside, card_height, curve, extent};
+use crate::er_diagram::link::{self, Link, Mark};
 use crate::er_diagram::zoom::{self, Viewport};
 use crate::form::{self, ToolButton as _};
 use crate::i18n::{t, t_with};
@@ -101,6 +102,13 @@ struct Moving {
     place: Place,
 }
 
+// A line of the join on `table`, between the cards at `ends`.
+struct JoinLine {
+    table: usize,
+    ends: (usize, usize),
+    link: Link,
+}
+
 // Whether the panel beside the canvas shows, for every builder.
 const PANEL_KEY: &str = "barsql-builder-panel";
 
@@ -169,6 +177,8 @@ pub struct QueryBuilder {
     auto: bool,
     // Centred, as the diagrams are, until a card is dragged or dropped; a kept layout starts where it was.
     centred: bool,
+    // Its joins light up, as a focused ER table's keys do.
+    hovered: Option<usize>,
     moving: Option<Moving>,
     // The column dragged to another, and the pointer.
     linking: Option<(ColumnRef, Point<Pixels>)>,
@@ -208,6 +218,7 @@ impl QueryBuilder {
             fitted: None,
             auto: false,
             centred,
+            hovered: None,
             moving: None,
             linking: None,
             expanded: HashSet::new(),
@@ -605,6 +616,7 @@ impl QueryBuilder {
             let place = self.places.remove(ix);
             self.remembered.insert(self.design.tables[ix].key().to_lowercase(), place);
         }
+        self.hovered = None;
         if ix < self.found.len() {
             self.found.remove(ix);
         }
@@ -792,29 +804,50 @@ impl QueryBuilder {
         )
     }
 
-    // Each join's lines: column to column, or header to header for a condition with no pair.
-    fn curves(&self, cards: &Cards) -> Vec<(usize, Curve)> {
+    // Each join's lines: column to column, ended as the ER diagram ends keys, or header to header for a condition with
+    // no pair.
+    fn curves(&self, cards: &Cards) -> Vec<JoinLine> {
         let mut out = vec![];
+        let mark = |column: &ColumnRef, other: usize| self.mark_of(column, other, cards);
         for (ix, table) in self.design.tables.iter().enumerate() {
             let Some(join) = &table.join else { continue };
             let end = |column: &ColumnRef| Some((*self.places.get(column.table)?, row_of(column, cards)));
             for pair in &join.on {
-                if let (Some(a), Some(b)) = (end(&pair.left), end(&pair.right)) {
-                    out.push((ix, curve(a, b)));
+                let (left, right) = (&pair.left, &pair.right);
+                if let (Some(a), Some(b)) = (end(left), end(right)) {
+                    let link = curve(a, b, (mark(left, right.table), mark(right, left.table)));
+                    out.push(JoinLine { table: ix, ends: (left.table, right.table), link });
                 }
             }
             let before = ix.checked_sub(1).and_then(|prev| self.places.get(prev).copied());
             if let (Some(prev), Some(&place)) = (before, self.places.get(ix)) {
                 for column in &join.using {
-                    let row = |table: usize| row_of(&ColumnRef::new(table, column), cards);
-                    out.push((ix, curve((place, row(ix)), (prev, row(ix - 1)))));
+                    let (here, there) = (ColumnRef::new(ix, column), ColumnRef::new(ix - 1, column));
+                    let marks = (mark(&here, ix - 1), mark(&there, ix));
+                    let link = curve((place, row_of(&here, cards)), (prev, row_of(&there, cards)), marks);
+                    out.push(JoinLine { table: ix, ends: (ix, ix - 1), link });
                 }
                 if join.on.is_empty() && join.using.is_empty() {
-                    out.push((ix, curve((place, None), (prev, None))));
+                    let link = curve((place, None), (prev, None), (Mark::None, Mark::None));
+                    out.push(JoinLine { table: ix, ends: (ix, ix - 1), link });
                 }
             }
         }
         out
+    }
+
+    // A bar for a primary key, a crow's foot for a foreign key to the other end's table.
+    fn mark_of(&self, column: &ColumnRef, other: usize, cards: &Cards) -> Mark {
+        let Some((columns, _)) = cards.get(column.table).and_then(Option::as_ref) else { return Mark::None };
+        let Some(info) = columns.iter().find(|c| c.name.eq_ignore_ascii_case(&column.column)) else {
+            return Mark::None;
+        };
+        let other = self.design.tables.get(other).map_or("", |table| table.name.as_str());
+        match (info.is_primary, info.is_foreign && info.foreign_table.eq_ignore_ascii_case(other)) {
+            (true, _) => Mark::One,
+            (false, true) => Mark::Many,
+            (false, false) => Mark::None,
+        }
     }
 
     fn card(&self, ix: usize, cards: &Cards, cx: &mut Context<Self>) -> AnyElement {
@@ -904,6 +937,14 @@ impl QueryBuilder {
             .border_color(if target { theme.primary.opacity(0.5) } else { theme.border })
             .bg(theme::opaque(theme.background))
             .text_size(TEXT_SM)
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                match (*hovered, this.hovered == Some(ix)) {
+                    (true, _) => this.hovered = Some(ix),
+                    (false, true) => this.hovered = None,
+                    (false, false) => return,
+                }
+                cx.notify();
+            }))
             .child(header)
             .child(er_diagram::box_body(rows))
             .into_any_element()
@@ -1149,14 +1190,19 @@ impl QueryBuilder {
         let mut labelled = HashSet::new();
         let labels: Vec<AnyElement> = curves
             .iter()
-            .filter(|(table, _)| labelled.insert(*table))
-            .filter_map(|(table, curve)| self.join_label(*table, curve.middle(), cx))
+            .filter(|line| labelled.insert(line.table))
+            .filter_map(|line| self.join_label(line.table, line.link.middle(), cx))
             .collect();
         let pending = self.linking.as_ref().and_then(|(from, at)| {
             let place = *self.places.get(from.table)?;
-            Some((curve((place, row_of(from, cards)), (place, None)).from, self.on_canvas(*at, rem)))
+            let plain = (Mark::None, Mark::None);
+            Some((curve((place, row_of(from, cards)), (place, None), plain).from, self.on_canvas(*at, rem)))
         });
-        let (edge, accent) = (theme.muted_foreground.opacity(0.6), theme.primary);
+        let edge = link::color(&theme, if self.hovered.is_some() { 0.15 } else { 0.6 });
+        let accent = theme.primary;
+        let at_hovered = |line: &&JoinLine| self.hovered.is_some_and(|card| line.ends.0 == card || line.ends.1 == card);
+        let lit: Vec<Link> = curves.iter().filter(at_hovered).map(|line| line.link).collect();
+        let lines: Vec<Link> = curves.into_iter().map(|line| line.link).collect();
         let boxes: Vec<AnyElement> = (0..self.design.tables.len()).map(|ix| self.card(ix, cards, cx)).collect();
         let content = div()
             .relative()
@@ -1166,12 +1212,22 @@ impl QueryBuilder {
             .child(
                 canvas(
                     |_, _, _| {},
-                    move |bounds, _, window, _| paint_curves(&curves, pending, edge, accent, bounds, window),
+                    move |bounds, _, window, _| paint_curves(&lines, pending, edge, accent, bounds, window),
                 )
                 .absolute()
                 .inset_0(),
             )
             .children(boxes)
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        lit.iter().for_each(|line| link::paint(line, accent, true, bounds, window))
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
             .children(labels);
         let area = zoom::area("qb-canvas", &self.viewport, Self::viewport, cx)
             .debug_selector(|| "qb-canvas".into())
@@ -1250,7 +1306,7 @@ fn aggregate_column(design: &mut Design, target: &ColumnRef, func: Option<Aggreg
 
 // The joins' lines, and one from a dragged column to the pointer.
 fn paint_curves(
-    curves: &[(usize, Curve)],
+    lines: &[Link],
     pending: Option<((f32, f32), Place)>,
     color: Hsla,
     accent: Hsla,
@@ -1259,13 +1315,8 @@ fn paint_curves(
 ) {
     let rem = window.rem_size();
     let at = |(x, y): (f32, f32)| point(bounds.left() + rem * x, bounds.top() + rem * y);
-    for (_, curve) in curves {
-        let mut line = PathBuilder::stroke(px(1.5));
-        line.move_to(at(curve.from));
-        line.cubic_bezier_to(at(curve.to), at(curve.controls.0), at(curve.controls.1));
-        if let Ok(line) = line.build() {
-            window.paint_path(line, color);
-        }
+    for line in lines {
+        link::paint(line, color, false, bounds, window);
     }
     if let Some((from, to)) = pending {
         let mut line = PathBuilder::stroke(px(2.));

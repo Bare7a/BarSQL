@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use barsql_core::ColumnInfo;
 
+use super::link::{self, Link, Mark};
 use crate::fuzzy::substring_rank;
 
 pub const BOX_W: f32 = 16.923;
@@ -93,56 +94,34 @@ pub fn box_height(rows: usize) -> f32 {
     }
 }
 
-pub struct EdgePath {
-    pub from: Spot,
-    pub to: Spot,
-    pub controls: (Spot, Spot),
-    pub prongs: [(Spot, Spot); 3],
-    pub bar: (Spot, Spot),
-    pub head: [Spot; 3],
-}
-
-// A line between rows of two boxes at the given corners: its ends, its controls, and its bend, 1 rightwards, -1
-// leftwards or 0 looping out on the right from boxes in one column. It leaves the facing sides, level at both ends.
-pub fn route(from: (Spot, Option<usize>), to: (Spot, Option<usize>)) -> (Spot, Spot, (Spot, Spot), f32) {
+// A line between rows of two boxes at the given corners, leaving the sides that face each other level at both ends.
+// Boxes in one column loop out on the right.
+pub fn route(from: (Spot, Option<usize>), to: (Spot, Option<usize>), marks: (Mark, Mark)) -> Link {
     let row_y = |(_, y): Spot, row: Option<usize>| match row {
         Some(row) => y + HEADER_H + BODY_PAD + ROW_H * (row as f32 + 0.5),
         None => y + HEADER_H / 2.,
     };
     let ((a, a_row), (b, b_row)) = (from, to);
     let (y1, y2) = (row_y(a, a_row), row_y(b, b_row));
-    let (x1, x2, bend) = if b.0 + BOX_W <= a.0 {
-        (a.0, b.0 + BOX_W, -1.)
+    let (x1, x2, out) = if b.0 + BOX_W <= a.0 {
+        (a.0, b.0 + BOX_W, (-1., 1.))
     } else if b.0 >= a.0 + BOX_W {
-        (a.0 + BOX_W, b.0, 1.)
+        (a.0 + BOX_W, b.0, (1., -1.))
     } else {
-        (a.0 + BOX_W, b.0 + BOX_W, 0.)
+        (a.0 + BOX_W, b.0 + BOX_W, (1., 1.))
     };
-    let reach = ((x2 - x1).abs() / 2.).max(2.308);
-    let controls = match bend {
-        0. => ((x1 + reach, y1), (x2 + reach, y2)),
-        _ => ((x1 + reach * bend, y1), (x2 - reach * bend, y2)),
-    };
-    ((x1, y1), (x2, y2), controls, bend)
+    let looped = out.0 == out.1;
+    Link::new(((x1, y1), (out.0, 0.)), ((x2, y2), (out.1, 0.)), marks, |apart| match looped {
+        true => (apart / 2.).max(2.308),
+        false => link::reach(apart).max(0.769),
+    })
 }
 
 impl Layout {
-    pub fn path(&self, edge: &Edge) -> EdgePath {
+    // From the referencing column's row, with a crow's foot, to the referenced one's, with a bar.
+    pub fn path(&self, edge: &Edge) -> Link {
         let (from, to) = (self.boxes[edge.from.0], self.boxes[edge.to.0]);
-        let ((x1, y1), (x2, y2), controls, bend) = route(((from.x, from.y), edge.from.1), ((to.x, to.y), edge.to.1));
-        // `inward` is the way the line arrives: +1 into a box's left side, -1 into its right.
-        let inward = if bend > 0. { 1. } else { -1. };
-        // The prongs meet outside the box and spread to its side. A loop leaves to the right.
-        let (out, foot, half) = (if bend == 0. { 1. } else { bend }, 0.692, 0.346);
-        let (bar, back) = (x2 - inward * 0.462, x2 - inward * foot);
-        EdgePath {
-            from: (x1, y1),
-            to: (x2, y2),
-            controls,
-            prongs: [-half, 0., half].map(|dy| ((x1 + out * foot, y1), (x1, y1 + dy))),
-            bar: ((bar, y2 - half), (bar, y2 + half)),
-            head: [(x2, y2), (back, y2 - half), (back, y2 + half)],
-        }
+        route(((from.x, from.y), edge.from.1), ((to.x, to.y), edge.to.1), (Mark::Many, Mark::One))
     }
 
     // The edges at a table, either way, and the tables at their other ends.
