@@ -825,6 +825,36 @@ fn a_right_click_in_a_lane_neither_scrolls_nor_opens_the_menu(cx: &mut TestAppCo
     assert!(!focused(&grid, cx), "a cell's menu still opens, and takes the focus");
 }
 
+// Shift+F10 opens the menu on the selection, though a header was right-clicked last.
+#[gpui_kit::test]
+fn shift_f10_opens_the_selections_menu(cx: &mut TestAppContext) {
+    let (_env, grid, cx) = open(cx, 3);
+    let title = header_title(&grid, 1, cx);
+    press(cx, title, MouseButton::Right);
+    assert!(matches!(read(&grid, cx, |g| g.menu_target), Some(Target::Header { col: 1, .. })));
+    cx.simulate_keystrokes("escape");
+    cx.update(|window, cx| {
+        let focus = grid.read(cx).focus_handle.clone();
+        window.focus(&focus, cx);
+    });
+    cx.simulate_keystrokes("shift-f10");
+    assert_eq!(read(&grid, cx, |g| g.menu_target), None);
+    assert!(!focused(&grid, cx), "the menu opened and took the focus");
+}
+
+// As a right-click there, Shift+F10 in a cell's editor opens no grid menu, whose items act on the old value.
+#[gpui_kit::test]
+fn shift_f10_in_a_cells_editor_opens_no_grid_menu(cx: &mut TestAppContext) {
+    let (_env, grid, cx) = open(cx, 3);
+    grid.update(cx, |grid, cx| grid.set_overlay(TableOverlay { editable: true, ..Default::default() }, cx));
+    cx.simulate_keystrokes("right enter x shift-f10");
+    let editor_focused = cx.update(|window, cx| {
+        let input = grid.read(cx).editing.as_ref().map(|editing| editing.input.clone());
+        input.is_some_and(|input| gpui_kit::Focusable::focus_handle(input.read(cx), cx).is_focused(window))
+    });
+    assert!(editor_focused);
+}
+
 // The grid with something opaque over its right lane, like a dialog or popover.
 struct Covered {
     grid: Entity<Grid>,

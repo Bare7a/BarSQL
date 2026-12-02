@@ -18,8 +18,8 @@ use crate::sql_language::SqlLanguage;
 use crate::tokens::{RADIUS, TEXT_2XS};
 use crate::{completion, form, schema, theme};
 
-// GPUI Kit's hover popover can't scroll or be restyled, so the SQL editor draws its own card. The provider hands
-// each request to the card and tells GPUI Kit there's nothing to show.
+// GPUI Kit's hover popover only draws Markdown and can't be restyled, so the SQL editor draws its own card. The
+// provider hands each request to the card and tells GPUI Kit there's nothing to show.
 
 // Kept clear of the window's edges.
 const MARGIN: Pixels = px(8.);

@@ -385,6 +385,7 @@ impl ChartView {
             move |mut menu, _, _| {
                 for (ix, name, type_name) in &options {
                     let (this, ix, name, type_name) = (this.clone(), *ix, name.clone(), type_name.clone());
+                    let label = name.clone();
                     let item = PopupMenuItem::element(move |_, cx| {
                         h_flex()
                             .w_full()
@@ -398,7 +399,8 @@ impl ChartView {
                                     .text_color(cx.theme().muted_foreground)
                                     .child(type_name.clone()),
                             )
-                    });
+                    })
+                    .accessibility_label(label);
                     menu = menu.item(item.checked(ix == current).on_click(move |_, _, cx| {
                         let _ = this.update(cx, |view, cx| view.edit(cx, |s| s.label = ix));
                     }));

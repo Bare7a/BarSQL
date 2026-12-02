@@ -10,7 +10,7 @@ use barsql_sql::type_name::{TypeFamily, type_family};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::input::{Copy, Input, InputState, Paste, Redo, SelectAll, Undo};
-use gpui_kit::component::menu::ContextMenuExt;
+use gpui_kit::component::menu::{ContextMenuExt, ShowContextMenu};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -1242,6 +1242,7 @@ impl Render for Grid {
                 .bg(crate::theme::opaque(theme.background))
                 // Its own Cut/Copy/Paste menu, not the grid's, which would also take focus and commit the edit.
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_action(|_: &ShowContextMenu, _, _| {})
                 // The input passes on a Copy with nothing selected, and the grid's would copy the cell's old value.
                 .on_action(|_: &Copy, _, _| {})
                 .on_action(cx.listener(|this, _: &NextCell, window, cx| this.step_edit(true, window, cx)))
@@ -1300,6 +1301,8 @@ impl Render for Grid {
             .on_scroll(cx.listener(Self::scroll_wheel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::right_down))
+            // Shift+F10 opens the menu on the selection, not on what was last right-clicked.
+            .capture_action(cx.listener(|this, _: &ShowContextMenu, _, _| this.menu_target = None))
             .child(
                 canvas(
                     {

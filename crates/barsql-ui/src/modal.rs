@@ -88,6 +88,7 @@ impl Modal {
         let theme = cx.theme().clone();
         let max_height = (window.viewport_size().height * 0.9).floor();
         let close_group = SharedString::from(format!("{}-close", self.id));
+        let focus = content_focus(&self.id, window, cx);
         let header = h_flex()
             .flex_none()
             .justify_between()
@@ -144,6 +145,7 @@ impl Modal {
             .rounded(RADIUS_LG)
             .child(
                 v_flex()
+                    .track_focus(&focus)
                     .relative()
                     .max_h(max_height)
                     .when_some(self.height, |el, height| el.h(height.min(max_height)))
@@ -151,6 +153,21 @@ impl Modal {
                     .child(content),
             )
     }
+}
+
+// Takes a new dialog's focus, which GPUI Kit would give its first control (often Cancel) though Enter confirms.
+fn content_focus(id: &SharedString, window: &mut Window, cx: &mut App) -> FocusHandle {
+    let focus = window
+        .use_keyed_state(SharedString::from(format!("{id}-focus")), cx, |_, cx| cx.focus_handle())
+        .read(cx)
+        .clone();
+    let content = focus.clone();
+    window.defer(cx, move |window, cx| {
+        if content.within_focused(window, cx) && !content.is_focused(window) {
+            content.focus(window, cx);
+        }
+    });
+    focus
 }
 
 // Quick Search and the command palette, which look alike.

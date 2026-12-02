@@ -360,9 +360,11 @@ impl SavedPanel {
             let Some(connection_id) = connection_id.clone() else { return menu };
             // The icon lines the caption up with the items.
             let caption = t(cx, "sidebar.sharedFolders");
+            let label = caption.clone();
             let heading = PopupMenuItem::element(move |_, cx| {
                 div().text_size(TEXT_2XS).text_color(cx.theme().muted_foreground).child(caption.clone())
-            });
+            })
+            .accessibility_label(label);
             menu = menu.separator().item(heading.icon(Icon::new(Lucide::Users)).disabled(true));
             let folders = saved_queries::folders(cx).to_vec();
             for folder in &folders {

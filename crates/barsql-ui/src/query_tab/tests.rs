@@ -483,7 +483,6 @@ fn wait_for_table(env: &Env, table: &str, cx: &mut VisualTestContext) {
     });
 }
 
-// GPUI Kit's popover stopped at 30 columns in a 500px box with no bar. The card lists every column on one line each.
 #[gpui_kit::test]
 fn hovering_a_table_lists_every_column_and_scrolls(cx: &mut TestAppContext) {
     let env = Env::new(cx);

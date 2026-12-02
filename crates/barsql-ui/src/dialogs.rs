@@ -344,3 +344,67 @@ pub fn unsaved(
             })
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui_kit::base::test_support::find;
+    use gpui_kit::{Context, IntoElement, Render, TestAppContext, VisualTestContext, Window, div};
+
+    use super::{Confirm, confirm};
+    use crate::test_support::{Env, in_root};
+
+    struct Blank;
+
+    impl Render for Blank {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    fn ask() -> Confirm {
+        Confirm {
+            title: "Drop things?".into(),
+            description: "This can't be undone.".into(),
+            detail: None,
+            confirm: "Drop".into(),
+            danger: true,
+        }
+    }
+
+    fn assert_no_button_focused(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        for id in ["confirm-cancel", "confirm-ok"] {
+            let button = cx.update(|window, _| find(window, &[], &id.into())).expect(id);
+            assert_eq!(button.focused(), Some(false), "{id}");
+        }
+    }
+
+    // Enter confirms, so a focused Cancel would show one choice and take another.
+    #[gpui_kit::test]
+    fn a_new_confirmation_focuses_neither_button(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let (_, cx) = in_root(cx, |_, _| Blank);
+        let confirmed = Rc::new(Cell::new(false));
+        let done = confirmed.clone();
+        cx.update(|window, cx| confirm(ask(), window, cx, move |_, _| done.set(true)));
+        assert_no_button_focused(cx);
+        cx.simulate_keystrokes("enter");
+        assert!(confirmed.get());
+    }
+
+    // As when quitting asks to roll back and then to discard drafts.
+    #[gpui_kit::test]
+    fn a_confirmation_right_after_another_focuses_neither_button(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let (_, cx) = in_root(cx, |_, _| Blank);
+        cx.update(|window, cx| confirm(ask(), window, cx, |window, cx| confirm(ask(), window, cx, |_, _| {})));
+        assert_no_button_focused(cx);
+        cx.simulate_keystrokes("enter");
+        assert_no_button_focused(cx);
+    }
+}
