@@ -25,6 +25,8 @@ pub struct AlgebraNode {
     pub table: Option<TableRef>,
     // How many rows a VALUES leaf has.
     pub rows: Option<usize>,
+    // A leaf's alias, which ends its detail.
+    pub alias: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,7 +80,8 @@ const MAX_INLINED: usize = 4000;
 
 impl AlgebraNode {
     fn new(symbol: &'static str, detail: impl Into<String>, children: Vec<AlgebraNode>) -> Self {
-        Self { symbol, detail: detail.into(), children, items: vec![], span: None, table: None, rows: None }
+        let detail = detail.into();
+        Self { symbol, detail, children, items: vec![], span: None, table: None, rows: None, alias: None }
     }
 
     fn items(mut self, items: Vec<Item>) -> Self {
@@ -296,8 +299,7 @@ impl Builder<'_> {
                     return self.inline(cte, &written, alias.as_ref(), span);
                 }
                 let mut leaf = leaf(&written, alias.as_ref(), span);
-                let alias = alias.as_ref().map(|alias| alias.name.value.clone());
-                leaf.table = Some(TableRef { name: written, parts: values(name), alias });
+                leaf.table = Some(TableRef { name: written, parts: values(name), alias: leaf.alias.clone() });
                 leaf
             }
             TableFactor::Derived { query, alias, .. } => renamed(self.query(query, ctes), alias.as_ref(), span),
@@ -324,11 +326,12 @@ impl Builder<'_> {
 }
 
 fn leaf(text: &str, alias: Option<&Alias>, span: Option<Range<usize>>) -> AlgebraNode {
-    let detail = match alias {
-        Some(alias) => format!("{text} {}", alias.name.value),
+    let alias = alias.map(|alias| alias.name.value.clone());
+    let detail = match &alias {
+        Some(alias) => format!("{text} {alias}"),
         None => text.to_string(),
     };
-    AlgebraNode::new("", detail, vec![]).span(span)
+    AlgebraNode { alias, ..AlgebraNode::new("", detail, vec![]).span(span) }
 }
 
 fn top_node(top: &Top, input: AlgebraNode) -> AlgebraNode {

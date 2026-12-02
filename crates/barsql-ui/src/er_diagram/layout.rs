@@ -8,8 +8,11 @@ use crate::fuzzy::substring_rank;
 pub const BOX_W: f32 = 16.923;
 pub const HEADER_H: f32 = 2.154;
 pub const ROW_H: f32 = 1.692;
-const GAP_X: f32 = 6.154;
-pub const GAP_Y: f32 = 1.846;
+// Above a box's first row and below its last.
+pub const BODY_PAD: f32 = 0.385;
+// Gaps that lines cross, and gaps with none across; the graph's lie the other way.
+pub const LINK_GAP: f32 = 2.846;
+pub const BOX_GAP: f32 = 2.308;
 pub const MARGIN: f32 = 1.538;
 // The layout aims for a diagram this much wider than tall, like the dialog it opens in.
 const ASPECT: f32 = 1.6;
@@ -43,7 +46,7 @@ impl ErTable {
     }
 
     pub fn height(&self, keys_only: bool) -> f32 {
-        HEADER_H + ROW_H * self.shown(keys_only).len() as f32
+        box_height(self.shown(keys_only).len())
     }
 
     fn row(&self, column: &str, keys_only: bool) -> Option<usize> {
@@ -83,6 +86,13 @@ pub struct Layout {
 // A point in rems from the diagram's corner.
 pub type Spot = (f32, f32);
 
+pub fn box_height(rows: usize) -> f32 {
+    match rows {
+        0 => HEADER_H,
+        rows => HEADER_H + ROW_H * rows as f32 + 2. * BODY_PAD,
+    }
+}
+
 pub struct EdgePath {
     pub from: Spot,
     pub to: Spot,
@@ -96,7 +106,7 @@ pub struct EdgePath {
 // leftwards or 0 looping out on the right from boxes in one column. It leaves the facing sides, level at both ends.
 pub fn route(from: (Spot, Option<usize>), to: (Spot, Option<usize>)) -> (Spot, Spot, (Spot, Spot), f32) {
     let row_y = |(_, y): Spot, row: Option<usize>| match row {
-        Some(row) => y + HEADER_H + ROW_H * (row as f32 + 0.5),
+        Some(row) => y + HEADER_H + BODY_PAD + ROW_H * (row as f32 + 0.5),
         None => y + HEADER_H / 2.,
     };
     let ((a, a_row), (b, b_row)) = (from, to);
@@ -241,9 +251,9 @@ fn arrange_with(tables: &[ErTable], keys_only: bool, sweeps: usize) -> Layout {
         let mut y = MARGIN + if centred { (stack - tall) / 2. } else { 0. };
         for &ix in column {
             boxes[ix] = Placed { x: *x, y, h: heights[ix] };
-            y += heights[ix] + GAP_Y;
+            y += heights[ix] + BOX_GAP;
         }
-        *x += BOX_W + GAP_X;
+        *x += BOX_W + LINK_GAP;
     };
     for layer in &layers {
         for column in chunks(layer, &heights, stack, true) {
@@ -253,7 +263,7 @@ fn arrange_with(tables: &[ErTable], keys_only: bool, sweeps: usize) -> Layout {
     for column in chunks(&loose, &heights, stack, false) {
         place(&column, false, &mut x);
     }
-    let width = if n == 0 { 2. * MARGIN } else { x - GAP_X + MARGIN };
+    let width = if n == 0 { 2. * MARGIN } else { x - LINK_GAP + MARGIN };
     let height = boxes.iter().map(|b| b.y + b.h).fold(stack + MARGIN, f32::max) + MARGIN;
     Layout { boxes, edges, width, height }
 }
@@ -313,7 +323,7 @@ fn order_layers(layers: &mut [Vec<usize>], depth: &[usize], refs: &[Vec<usize>],
 
 fn stack_height(heights: impl Iterator<Item = f32>) -> f32 {
     let (sum, count) = heights.fold((0., 0), |(sum, count), h| (sum + h, count + 1));
-    sum + GAP_Y * (count.max(1) - 1) as f32
+    sum + BOX_GAP * (count.max(1) - 1) as f32
 }
 
 // A column split into as few stacks as fit `stack`. Linked columns split evenly, so their parts stand side by side
@@ -322,7 +332,7 @@ fn chunks(column: &[usize], heights: &[f32], stack: f32, even: bool) -> Vec<Vec<
     let mut greedy: Vec<Vec<usize>> = Vec::new();
     let mut used = f32::INFINITY;
     for &ix in column {
-        let add = heights[ix] + GAP_Y;
+        let add = heights[ix] + BOX_GAP;
         if used + heights[ix] > stack {
             greedy.push(Vec::new());
             used = 0.;
@@ -344,7 +354,7 @@ fn chunks(column: &[usize], heights: &[f32], stack: f32, even: bool) -> Vec<Vec<
             used = 0.;
         }
         even_parts.last_mut().unwrap().push(ix);
-        used += heights[ix] + GAP_Y;
+        used += heights[ix] + BOX_GAP;
     }
     let fits = even_parts.iter().all(|part| stack_height(part.iter().map(|&ix| heights[ix])) <= stack + 0.01);
     if fits { even_parts } else { greedy }
@@ -358,7 +368,7 @@ fn pick_stack(layers: &[Vec<usize>], loose: &[usize], heights: &[f32]) -> f32 {
     let shape = |stack: f32| {
         let columns: usize = layers.iter().map(|layer| chunks(layer, heights, stack, false).len()).sum::<usize>()
             + chunks(loose, heights, stack, false).len();
-        let width = columns as f32 * (BOX_W + GAP_X) - GAP_X + 2. * MARGIN;
+        let width = columns as f32 * (BOX_W + LINK_GAP) - LINK_GAP + 2. * MARGIN;
         let height = stack + 2. * MARGIN;
         ((width / height) / ASPECT).ln().abs()
     };
@@ -395,7 +405,7 @@ pub fn find(tables: &[ErTable], query: &str) -> Vec<usize> {
 mod tests {
     use barsql_core::ColumnInfo;
 
-    use super::{BOX_W, ErTable, HEADER_H, Layout, ROW_H, SWEEPS, arrange, arrange_with, find, key_count};
+    use super::{BODY_PAD, BOX_W, ErTable, HEADER_H, Layout, ROW_H, SWEEPS, arrange, arrange_with, find, key_count};
 
     fn column(name: &str, primary: bool, references: Option<&str>) -> ColumnInfo {
         ColumnInfo {
@@ -478,8 +488,9 @@ mod tests {
         let names: Vec<&str> = orders.columns.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["id", "user_id", "note"]);
         assert_eq!(orders.shown(true).len(), 2);
-        assert_eq!(orders.height(true), HEADER_H + 2. * ROW_H);
-        assert_eq!(orders.height(false), HEADER_H + 3. * ROW_H);
+        assert_eq!(orders.height(true), HEADER_H + 2. * ROW_H + 2. * BODY_PAD);
+        assert_eq!(orders.height(false), HEADER_H + 3. * ROW_H + 2. * BODY_PAD);
+        assert_eq!(table("empty", vec![]).height(false), HEADER_H, "no rows, no padding");
     }
 
     #[test]

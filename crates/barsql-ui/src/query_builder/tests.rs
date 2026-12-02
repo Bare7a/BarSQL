@@ -8,6 +8,7 @@ use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::{Entity, Focusable as _, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px, size};
 
 use super::{Place, QueryBuilder};
+use crate::er_diagram::layout::BODY_PAD;
 use crate::query_tab::{QueryTab, QueryTabEvent, new_tab_id};
 use crate::results::ResultStatus;
 use crate::schema;
@@ -321,8 +322,9 @@ fn an_unfolded_cards_last_row_ends_at_its_bottom_at_any_zoom(cx: &mut TestAppCon
         draw(cx);
         let card = cx.debug_bounds("qb-card-0").expect("the card is drawn");
         let last = cx.debug_bounds("qb-more-0").expect("Show fewer is drawn");
-        let gap = card.bottom() - px(1.) - last.bottom();
-        assert!(gap.abs() <= px(1.), "at {zoom} the last row ends {gap:?} above the card's bottom");
+        let pad = cx.update(|window, _| window.rem_size()) * (zoom * BODY_PAD);
+        let gap = card.bottom() - px(1.) - pad - last.bottom();
+        assert!(gap.abs() <= px(1.), "at {zoom} the last row ends {gap:?} off its padding above the card's bottom");
     }
 }
 
@@ -347,6 +349,45 @@ fn a_card_at_the_canvas_end_stays_clear_of_the_bars(cx: &mut TestAppContext) {
     let bar = Scrollbar::width();
     assert!(canvas.right() - card.right() >= bar, "{card:?} is under the bar of {canvas:?}");
     assert!(canvas.bottom() - card.bottom() >= bar, "{card:?} is under the bar of {canvas:?}");
+}
+
+// The header's X ends where the rows' types do.
+#[gpui_kit::test]
+fn the_remove_button_ends_in_line_with_the_rows(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (_, builder, cx) = open(&env, cx, "SELECT name FROM things");
+    columns_of(&builder, 1, cx);
+    draw(cx);
+    let zoomed = cx.update(|window, cx| window.rem_size() * builder.read(cx).viewport.zoom);
+    let button = cx.debug_bounds("qb-remove-0").expect("the X is drawn");
+    let row = cx.debug_bounds("qb-column-0-1").expect("name's row is drawn");
+    let icon_end = button.right() - zoomed * ((crate::form::TOOL_REM - crate::tokens::ICON_XS.0) / 2.);
+    let text_end = row.right() - zoomed * 0.615;
+    assert!((icon_end - text_end).abs() < px(0.5), "the X ends at {icon_end:?}, the rows at {text_end:?}");
+}
+
+// Laid out cards sit in the middle of the canvas, and a dragged one moves from where it's drawn.
+#[gpui_kit::test]
+fn cards_are_centred_until_one_is_dragged(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (_, builder, cx) = open(&env, cx, "SELECT name FROM things");
+    columns_of(&builder, 1, cx);
+    draw(cx);
+    let canvas = cx.debug_bounds("qb-canvas").expect("the canvas is drawn");
+    let card = cx.debug_bounds("qb-card-0").expect("the card is drawn");
+    let (left, right) = (card.left() - canvas.left(), canvas.right() - card.right());
+    let (above, below) = (card.top() - canvas.top(), canvas.bottom() - card.bottom());
+    assert!((left - right).abs() < px(2.) && (above - below).abs() < px(2.), "{card:?} in {canvas:?}");
+    let start = cx.debug_bounds("qb-header-0").expect("its header is drawn").center();
+    let end = start + point(px(40.), px(20.));
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(start + point(px(10.), px(0.)), MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+    draw(cx);
+    let moved = cx.debug_bounds("qb-card-0").expect("the card is drawn");
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    let shift = moved.origin - card.origin;
+    assert!((shift.x - px(40.)).abs() < px(1.) && (shift.y - px(20.)).abs() < px(1.), "moved by {shift:?}");
 }
 
 #[gpui_kit::test]

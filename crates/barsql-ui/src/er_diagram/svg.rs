@@ -6,11 +6,11 @@ use barsql_core::SqlDialect;
 use barsql_sql::display_type;
 use gpui_kit::{Hsla, Rgba};
 
-use super::layout::{BOX_W, ErTable, HEADER_H, Layout, ROW_H, Spot};
+use super::layout::{BODY_PAD, BOX_W, ErTable, HEADER_H, Layout, ROW_H, Spot};
 
 // One rem at the default zoom, and the margin around the diagram, in px.
 pub(crate) const REM: f32 = 13.;
-const MARGIN: f32 = 24.;
+pub(crate) const MARGIN: f32 = 24.;
 pub(crate) const FONT: &str = "Inter, -apple-system, 'Segoe UI', sans-serif";
 
 pub struct Palette {
@@ -26,7 +26,8 @@ pub struct Palette {
 
 pub struct Look<'a> {
     pub palette: Palette,
-    pub icons: [&'a str; 2],
+    // Key, link, table and view.
+    pub icons: [&'a str; 4],
     // A text's width in px at a size, semibold or not.
     pub measure: &'a dyn Fn(&str, f32, bool) -> f32,
 }
@@ -48,7 +49,7 @@ pub fn render(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width:.0}" height="{height:.0}" viewBox="0 0 {width:.0} {height:.0}" font-family="{FONT}">"#
     );
     out.push_str("<defs>");
-    for (id, icon) in ["key", "link"].iter().zip(look.icons) {
+    for (id, icon) in ["key", "link", "table", "view"].iter().zip(look.icons) {
         let _ = write!(
             out,
             r#"<symbol id="{id}" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{}</g></symbol>"#,
@@ -90,14 +91,22 @@ pub fn render(
             paint("stroke", palette.border)
         );
         let middle = y + header / 2. + 4.;
+        let (kind, color) = if table.view { ("view", palette.link) } else { ("table", palette.muted) };
+        let _ = write!(
+            out,
+            r##"<use href="#{kind}" x="{}" y="{}" width="{side}" height="{side}" color="{}"/>"##,
+            x + pad,
+            y + (header - side) / 2.,
+            hex(color)
+        );
         let estimate = rows(&table.name);
         let estimate_w = estimate.as_deref().map_or(0., |rows| (look.measure)(rows, 11., false) + gap);
         let _ = write!(
             out,
             r#"<text x="{}" y="{middle}" font-size="12" font-weight="600" {}>{}</text>"#,
-            x + pad,
+            x + pad + side + gap,
             paint("fill", palette.text),
-            escape(&fit(&table.name, w - pad * 2. - estimate_w, 12., true))
+            escape(&fit(&table.name, w - pad * 2. - side - gap - estimate_w, 12., true))
         );
         if let Some(rows) = estimate {
             let _ = write!(
@@ -109,7 +118,7 @@ pub fn render(
             );
         }
         for (row, column) in table.shown(keys_only).iter().enumerate() {
-            let top = y + header + ROW_H * REM * row as f32;
+            let top = y + header + (BODY_PAD + ROW_H * row as f32) * REM;
             let base = top + ROW_H * REM / 2. + 4.;
             let icon = match (column.is_primary, column.is_foreign) {
                 (true, _) => Some(("key", palette.key)),
@@ -258,7 +267,7 @@ mod tests {
         };
         let icon = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M1 1"/></svg>"#;
         let measure = |text: &str, size: f32, _: bool| text.chars().count() as f32 * size * 0.6;
-        let look = Look { palette, icons: [icon, icon], measure: &measure };
+        let look = Look { palette, icons: [icon; 4], measure: &measure };
         let rows = |table: &str| (table == "posts").then(|| "1.2k".to_string());
         let svg = render(&tables, &layout, false, None, &look, rows);
         assert!(svg.starts_with("<svg") && svg.ends_with("</svg>\n"));
@@ -268,6 +277,7 @@ mod tests {
         assert!(!svg.contains(long) && svg.contains("a_column_name_far…</text>"), "cut to the box");
         assert_eq!(svg.matches(r##"href="#key""##).count(), 2);
         assert_eq!(svg.matches(r##"href="#link""##).count(), 1);
+        assert_eq!(svg.matches(r##"href="#table""##).count(), 3, "an icon in each header");
         assert_eq!(svg.matches(" C").count(), 1, "one line for one key");
         assert!(svg.contains(r#"<path d="M1 1"/>"#), "icons keep their own paths");
         assert!(svg.contains(r##"stroke="#808080" stroke-opacity="0.60""##), "lines keep their opacity");

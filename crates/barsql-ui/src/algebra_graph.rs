@@ -16,24 +16,20 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::assets::icon_svg;
+use crate::er_diagram::layout::{BODY_PAD, BOX_GAP as GAP_X, HEADER_H, LINK_GAP as GAP_Y, MARGIN};
 use crate::er_diagram::search::Search;
 use crate::er_diagram::zoom::{self, Viewport};
-use crate::er_diagram::{FADED, TextWidths, save_svg};
+use crate::er_diagram::{FADED, TextWidths, alias_label, paint_dots, save_svg};
 use crate::form;
 use crate::fuzzy::substring_rank;
 use crate::i18n::{I18n, compact, t, t_count, t_with};
 use crate::schema;
 use crate::scrollbars::HoverScrollbar as _;
-use crate::tokens::{ICON_XS, RADIUS, STRIP, TEXT_2XS, TEXT_SM, TEXT_XS};
+use crate::tokens::{ICON_XS, RADIUS, STRIP, TEXT_2XS, TEXT_SM, TEXT_XS, TINT};
 use crate::{theme, toast};
 
 // Sizes are rems of the 13px root, like the ER diagram's.
 const NODE_W: f32 = 18.462;
-const HEADER_H: f32 = 2.154;
-const GAP_X: f32 = 2.308;
-const GAP_Y: f32 = 2.846;
-const MARGIN: f32 = 1.538;
-const BODY_PAD: f32 = 0.385;
 // What a body has room for across: the node less its padding.
 const INNER_W: f32 = NODE_W - 1.231;
 const PILL_H: f32 = 1.462;
@@ -79,9 +75,9 @@ struct Flat {
 }
 
 fn shallow(node: &AlgebraNode) -> AlgebraNode {
-    let AlgebraNode { symbol, detail, items, span, table, rows, .. } = node;
+    let AlgebraNode { symbol, detail, items, span, table, rows, alias, .. } = node;
     let (detail, items, span, table) = (detail.clone(), items.clone(), span.clone(), table.clone());
-    AlgebraNode { symbol, detail, children: vec![], items, span, table, rows: *rows }
+    AlgebraNode { symbol, detail, children: vec![], items, span, table, rows: *rows, alias: alias.clone() }
 }
 
 // A join's kind, if it says one, and its condition.
@@ -342,10 +338,16 @@ fn paint_edges(layout: &Layout, color: Hsla, bounds: Bounds<Pixels>, window: &mu
     }
 }
 
-// What a node's header says: an operator's name in the locale, or the table as written.
+// A table as written, less the alias after it.
+fn leaf_name(node: &AlgebraNode) -> &str {
+    let name = node.alias.as_deref().and_then(|alias| node.detail.strip_suffix(alias));
+    name.map_or(node.detail.as_str(), str::trim_end)
+}
+
+// What a node's header says: an operator's name in the locale, or the table.
 fn title(node: &AlgebraNode, cx: &App) -> String {
     match node.symbol.is_empty() {
-        true => node.detail.clone(),
+        true => leaf_name(node).to_string(),
         false => t(cx, &format!("algebra.ops.{}", op(node.symbol))).to_string(),
     }
 }
@@ -449,6 +451,7 @@ fn table_columns(cx: &App, connection_id: &str, table: &TableRef) -> Option<Vec<
 struct Preview {
     symbol: &'static str,
     title: SharedString,
+    alias: Option<String>,
     detail: String,
     tone: Hsla,
     dialect: Option<SqlDialect>,
@@ -470,6 +473,7 @@ impl Preview {
         Self {
             symbol: node.symbol,
             title,
+            alias: node.alias.clone(),
             detail: if says_more { node.detail.clone() } else { String::new() },
             tone,
             dialect: connection.driver.dialect(),
@@ -544,7 +548,8 @@ impl RenderOnce for Preview {
                         true => div().child(Icon::new(Lucide::Table2).size(ICON_XS).text_color(theme.muted_foreground)),
                         false => div().font_semibold().text_color(self.tone).child(self.symbol),
                     })
-                    .child(div().flex_1().min_w_0().truncate().font_semibold().child(self.title)),
+                    .child(div().min_w_0().truncate().font_semibold().child(self.title))
+                    .children(self.alias.map(|alias| alias_label(alias, cx))),
             )
             .when(!self.detail.is_empty(), |el| {
                 el.child(
@@ -875,8 +880,8 @@ impl AlgebraGraph {
             .map(|el| if has_body { el.h(rems(HEADER_H)).flex_none() } else { el.flex_1().min_h_0() })
             .px(rems(0.615))
             .gap(rems(0.462))
-            .bg(if picked { tone.opacity(0.14) } else { theme.secondary })
-            .when(has_body, |el| el.border_b_1().border_color(if picked { tone.opacity(0.4) } else { theme.border }))
+            .bg(if picked { tone.opacity(TINT) } else { theme.secondary })
+            .when(has_body, |el| el.border_b_1().border_color(theme.border))
             .child(match table {
                 true => div().child(Icon::new(Lucide::Table2).size(ICON_XS).text_color(theme.muted_foreground)),
                 false => div().flex_none().min_w(ICON_XS).font_semibold().text_color(tone).child(node.symbol),
@@ -884,12 +889,15 @@ impl AlgebraGraph {
             .child(
                 div()
                     .debug_selector(move || format!("ra-title-{ix}"))
-                    .flex_1()
                     .min_w_0()
                     .truncate()
                     .font_semibold()
                     .child(title.clone()),
             )
+            .children(
+                node.alias.clone().map(|alias| alias_label(alias, cx).debug_selector(move || format!("ra-alias-{ix}"))),
+            )
+            .child(div().flex_1())
             .children(
                 rows.map(|rows| div().flex_none().text_size(TEXT_XS).text_color(theme.muted_foreground).child(rows)),
             )
@@ -918,7 +926,7 @@ impl AlgebraGraph {
             .rounded(RADIUS)
             .border_1()
             .border_color(border)
-            .bg(theme.background)
+            .bg(theme::opaque(theme.background))
             .when(faded, |el| el.opacity(FADED))
             .text_size(TEXT_SM)
             .cursor_pointer()
@@ -967,11 +975,17 @@ impl Render for AlgebraGraph {
                 }
             }))
             .child(zoom::stage(zoom::zoomed(self.viewport.zoom, content)));
+        let (scroll, zoomed, dot) = (self.viewport.scroll.clone(), self.viewport.zoom, theme.border);
+        let dots =
+            canvas(|_, _, _| {}, move |bounds, _, window, _| paint_dots(bounds, scroll.offset(), zoomed, dot, window))
+                .absolute()
+                .inset_0();
         v_flex().size_full().track_focus(&self.focus).bg(theme.background).child(self.toolbar(window, cx)).child(
             div()
                 .relative()
                 .flex_1()
                 .min_h_0()
+                .child(dots)
                 .child(area)
                 .child(zoom::wheel_zoom(Self::viewport, cx))
                 .children(self.preview_card(window, cx))
@@ -1053,6 +1067,8 @@ mod tests {
         assert!((above - below).abs() < px(0.5), "{above:?} above the pill, {below:?} below it");
         let (leaf, title) = (bounds("ra-node-3"), bounds("ra-title-3"));
         assert!((leaf.center().y - title.center().y).abs() < px(0.5), "{title:?} in {leaf:?}");
+        let alias = bounds("ra-alias-3");
+        assert!(alias.left() > title.right() && (alias.center().y - title.center().y).abs() < px(0.5), "{alias:?}");
         let (join_line, condition) = (bounds("ra-code-2-0"), bounds("ra-code-1-0"));
         assert_eq!(join_line.size.height, condition.size.height, "a join's line keeps its full height");
     }

@@ -110,6 +110,19 @@ fn recursive_ctes_inline_once_and_read_themselves_as_a_leaf() {
 }
 
 #[test]
+fn leaves_keep_their_alias_apart() {
+    fn leaves(node: &AlgebraNode) -> Vec<&AlgebraNode> {
+        match node.children.is_empty() {
+            true => vec![node],
+            false => node.children.iter().flat_map(leaves).collect(),
+        }
+    }
+    let root = algebra("SELECT * FROM users AS u, generate_series(1, 3) g, t", SqlDialect::Postgres).unwrap();
+    let found: Vec<_> = leaves(&root).into_iter().map(|leaf| (leaf.detail.as_str(), leaf.alias.as_deref())).collect();
+    assert_eq!(found, [("users u", Some("u")), ("generate_series(1, 3) g", Some("g")), ("t", None)]);
+}
+
+#[test]
 fn copies_of_ctes_stop_adding_up() {
     let mut sql = "WITH c0 AS (SELECT * FROM t)".to_string();
     for n in 1..30 {

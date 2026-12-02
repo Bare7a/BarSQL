@@ -8,7 +8,8 @@ use super::{
     AND_W, BODY_PAD, Body, Flat, HEADER_H, INNER_W, LINE_GAP, LINE_H, Layout, NODE_W, PILL_GAP, PILL_H, is_count,
     join_parts, line_count,
 };
-use crate::er_diagram::svg::{FONT, REM, escape, fit, hex, inner, paint};
+use crate::er_diagram::ALIAS_W;
+use crate::er_diagram::svg::{FONT, MARGIN, REM, escape, fit, hex, inner, paint};
 
 // The canvas' spacing and type sizes in px at 100%.
 const PAD: f32 = 0.615 * REM;
@@ -35,7 +36,7 @@ pub struct Look<'a> {
 }
 
 pub fn render(layout: &Layout, titles: &[String], rows: &[Option<String>], look: &Look) -> String {
-    let (width, height) = (layout.width * REM, layout.height * REM);
+    let (width, height) = (layout.width * REM + MARGIN * 2., layout.height * REM + MARGIN * 2.);
     let mut out = String::new();
     let _ = write!(
         out,
@@ -47,6 +48,7 @@ pub fn render(layout: &Layout, titles: &[String], rows: &[Option<String>], look:
         inner(look.table_icon)
     );
     let _ = write!(out, r#"<rect width="100%" height="100%" {}/>"#, paint("fill", look.background));
+    let _ = write!(out, r#"<g transform="translate({MARGIN} {MARGIN})">"#);
     edges(&mut out, layout, look.edge);
     for (ix, flat) in layout.flat.iter().enumerate() {
         let tone = look.tones.get(ix).copied().unwrap_or(look.muted);
@@ -54,7 +56,7 @@ pub fn render(layout: &Layout, titles: &[String], rows: &[Option<String>], look:
         let rows = rows.get(ix).and_then(Option::as_deref);
         node(&mut out, ix, flat, layout.boxes[ix], (title, rows), tone, look);
     }
-    out.push_str("</svg>\n");
+    out.push_str("</g></svg>\n");
     out
 }
 
@@ -137,8 +139,14 @@ fn node(
         text(out, right, middle + SMALL * 0.35, SMALL, look.muted, r#" text-anchor="end""#, rows);
         right -= (look.measure)(rows, SMALL, false) + GAP;
     }
-    let shown = fit(title, right - left, TITLE, true, look.measure);
+    let alias = node.alias.as_deref().map(|alias| fit(alias, ALIAS_W * REM, SMALL, false, look.measure));
+    let alias_w = alias.as_deref().map_or(0., |alias| (look.measure)(alias, SMALL, false) + GAP);
+    let shown = fit(title, right - left - alias_w, TITLE, true, look.measure);
     text(out, left, middle + TITLE * 0.35, TITLE, look.text, r#" font-weight="600""#, &shown);
+    if let Some(alias) = alias {
+        let after = left + (look.measure)(&shown, TITLE, true) + GAP;
+        text(out, after, middle + SMALL * 0.35, SMALL, look.muted, "", &alias);
+    }
     body(out, &flat.body, x, y + header + BODY_PAD * REM, look);
     out.push_str("</g>");
     // GPUI draws a box's border inside it, over what it holds.
@@ -248,7 +256,7 @@ mod tests {
     use gpui_kit::hsla;
 
     use super::*;
-    use crate::algebra_graph::arrange;
+    use crate::algebra_graph::{arrange, leaf_name};
 
     #[test]
     fn the_svg_draws_each_operator_what_it_holds_and_its_lines() {
@@ -259,7 +267,7 @@ mod tests {
             .flat
             .iter()
             .map(|flat| match flat.node.symbol.is_empty() {
-                true => flat.node.detail.clone(),
+                true => leaf_name(&flat.node).to_string(),
                 false => format!("op {}", flat.node.symbol),
             })
             .collect();
@@ -285,8 +293,10 @@ mod tests {
         let svg = render(&layout, &titles, &rows, &look);
         assert!(svg.starts_with("<svg") && svg.ends_with("</svg>\n"));
         for text in [
-            ">users u<",
-            ">orders o<",
+            ">users<",
+            ">u<",
+            ">orders<",
+            ">o<",
             ">LEFT<",
             ">o.user_id = u.id<",
             ">AND<",

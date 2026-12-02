@@ -32,6 +32,7 @@ const CAPTION_H: f32 = 2.154;
 // The panel's padding; a row keeps RING of it inside its drop ring.
 const INSET: f32 = 0.923;
 const RING: f32 = 0.462;
+const ROW_GAP: f32 = 0.154;
 // Add and remove buttons centre this far from the right, under the toolbar's help button.
 const BUTTON_MID: f32 = STRIP_PAD.0 + form::FIELD_REM / 2.;
 
@@ -169,7 +170,7 @@ fn section(title: SharedString, add: AnyElement, empty: SharedString, rows: Vec<
     v_flex()
         .child(caption(title, Some(add), cx))
         .when(rows.is_empty(), |el| el.child(hint(empty, cx)))
-        .child(v_flex().px(rems(INSET - RING)).gap(rems(0.154)).children(rows))
+        .child(v_flex().px(rems(INSET - RING)).gap(rems(ROW_GAP)).children(rows))
 }
 
 // A row that reorders by its grip.
@@ -755,10 +756,23 @@ impl QueryBuilder {
                     .into_any_element()
             })
             .collect();
+        // Keys sit where the other sections' controls do in their rows.
+        let inset = (form::FIELD_REM - form::TOOL_REM) / 2.;
+        let empty = keys.is_empty();
         v_flex()
             .child(caption(t(cx, "queryBuilder.groupBy"), Some(add), cx))
-            .when(keys.is_empty(), |el| el.child(hint(t(cx, "queryBuilder.groupEmpty"), cx)))
-            .child(h_flex().flex_wrap().px(rems(INSET)).gap(rems(0.308)).children(keys))
+            .when(empty, |el| el.child(hint(t(cx, "queryBuilder.groupEmpty"), cx)))
+            .when(!empty, |el| {
+                el.child(
+                    h_flex()
+                        .flex_wrap()
+                        .px(rems(INSET))
+                        .py(rems(inset))
+                        .gap_x(rems(0.308))
+                        .gap_y(rems(2. * inset + ROW_GAP))
+                        .children(keys),
+                )
+            })
     }
 
     // What's picked, by its name in the results, then any column.

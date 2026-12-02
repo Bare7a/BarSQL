@@ -10,6 +10,7 @@ use gpui_kit::{
     TestAppContext, TouchPhase, VisualTestContext, point, px, size,
 };
 
+use super::layout::BODY_PAD;
 use super::{ErDiagram, MAX_TABLES, zoom};
 use crate::test_support::Env;
 
@@ -228,8 +229,9 @@ fn a_long_tables_last_row_ends_at_its_box_at_any_zoom(cx: &mut TestAppContext) {
             })
         });
         let (table, last) = (bounds(cx, "er-table-0"), bounds(cx, "er-row-0-39"));
-        let gap = table.bottom() - px(1.) - last.bottom();
-        assert!(gap.abs() <= px(1.), "at {zoom} the last row ends {gap:?} above the box's bottom");
+        let pad = cx.update(|window, _| window.rem_size()) * (zoom * BODY_PAD);
+        let gap = table.bottom() - px(1.) - pad - last.bottom();
+        assert!(gap.abs() <= px(1.), "at {zoom} the last row ends {gap:?} off its padding above the box's bottom");
     }
 }
 

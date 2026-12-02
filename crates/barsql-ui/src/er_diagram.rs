@@ -20,7 +20,7 @@ use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Selectable, 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use self::layout::{BOX_W, ErTable, HEADER_H, Layout, Spot, arrange, find, key_count};
+use self::layout::{BODY_PAD, BOX_W, ErTable, HEADER_H, Layout, Spot, arrange, find, key_count};
 use self::search::Search;
 use self::zoom::Viewport;
 use crate::assets::icon_svg;
@@ -35,6 +35,7 @@ use crate::{file_dialogs, theme, toast};
 pub const MAX_TABLES: usize = 200;
 // Boxes away from the picked table fade to this.
 pub(crate) const FADED: f32 = 0.3;
+pub(crate) const ALIAS_W: f32 = 4.615;
 
 enum State {
     Loading,
@@ -64,6 +65,12 @@ impl TextWidths {
         let shape = |ch| f32::from(self.text_system.layout_width(self.faces[face], px(size), ch));
         text.chars().map(|ch| *cache.entry((ch, face, size.to_bits())).or_insert_with(|| shape(ch))).sum()
     }
+}
+
+// A table's alias after its name, in the builder's and the graph's headers.
+pub(crate) fn alias_label(alias: impl Into<SharedString>, cx: &App) -> Div {
+    let muted = cx.theme().muted_foreground;
+    div().flex_none().max_w(rems(ALIAS_W)).truncate().text_size(TEXT_XS).text_color(muted).child(alias.into())
 }
 
 // Asks where to save `text` as `name`.svg, and says how that went.
@@ -369,11 +376,11 @@ impl ErDiagram {
             link: theme.primary,
             edge: theme.muted_foreground.opacity(0.6),
         };
-        let (key, link) = (icon_svg(Lucide::KeyRound), icon_svg(Lucide::Link));
+        let icons = [Lucide::KeyRound, Lucide::Link, Lucide::Table2, Lucide::View].map(icon_svg);
         let family = font(theme.font_family.clone());
         let widths = TextWidths::new(&[family.clone(), Font { weight: FontWeight::SEMIBOLD, ..family }], cx);
         let measure = |text: &str, size: f32, heavy: bool| widths.of(usize::from(heavy), text, size);
-        let look = svg::Look { palette, icons: [&key, &link], measure: &measure };
+        let look = svg::Look { palette, icons: icons.each_ref().map(String::as_str), measure: &measure };
         let rows = |table: &str| self.rows_estimate(table, cx);
         let text = svg::render(tables, &self.layout, self.keys_only, self.connection.driver.dialect(), &look, rows);
         save_svg(text, &self.schema, cx);
@@ -444,7 +451,8 @@ impl ErDiagram {
             .filter(|(table, _)| *table == ix)
             .filter_map(|(_, row)| row)
             .collect();
-        let rows = table.shown(self.keys_only).iter().enumerate().map(|(row, column)| {
+        let shown = table.shown(self.keys_only);
+        let rows = shown.iter().enumerate().map(|(row, column)| {
             let key = match (column.is_primary, column.is_foreign) {
                 (true, _) => Some(Icon::new(Lucide::KeyRound).size(ICON_XS).text_color(theme.warning)),
                 (false, true) => Some(Icon::new(Lucide::Link).size(ICON_XS).text_color(theme.primary)),
@@ -499,10 +507,8 @@ impl ErDiagram {
             }))
             .when(focused, |el| {
                 el.child(
-                    Button::new(("er-open", ix))
+                    header_button(("er-open", ix), Icon::new(IconName::ExternalLink))
                         .debug_selector(move || format!("er-open-{ix}"))
-                        .ghost()
-                        .tool_icon(Icon::new(IconName::ExternalLink), ICON_XS)
                         .tooltip(t(cx, "erDiagram.open"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
@@ -546,10 +552,21 @@ impl ErDiagram {
                 }
             }))
             .child(header)
-            .children(rows)
+            .when(!shown.is_empty(), |el| el.child(box_body(rows)))
             .test_support()
             .into_any_element()
     }
+}
+
+// The rows under a box's header, padded like a graph node's body.
+pub(crate) fn box_body(rows: impl IntoIterator<Item = impl IntoElement>) -> Div {
+    v_flex().flex_1().min_h_0().py(rems(BODY_PAD)).children(rows)
+}
+
+// An icon button at the end of a box's header, its icon ending where the rows' text does.
+pub(crate) fn header_button(id: impl Into<ElementId>, icon: impl Into<Icon>) -> Button {
+    let inset = (form::TOOL_REM - ICON_XS.0) / 2.;
+    Button::new(id).ghost().tool_icon(icon, ICON_XS).w(rems(form::TOOL_REM)).px_0().mr(rems(-inset))
 }
 
 // Doubling the spacing keeps zoomed-out dots from crowding.
