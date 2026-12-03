@@ -12,7 +12,7 @@ Just a focused, native desktop tool for **PostgreSQL**, **MySQL / MariaDB**, **S
 
 🌐 **[barsql.bare7a.eu](https://barsql.bare7a.eu)** · 🎬 **[Demo video](https://barsql.bare7a.eu/demo.mp4)** · 📖 **[User Guide](guide/README.md)**
 
-https://github.com/user-attachments/assets/e731d867-835e-4d0a-96cc-a0b6e0ca6417
+https://github.com/user-attachments/assets/fe74b50e-8ec3-4616-b81d-a3b9f565df37
 
 ---
 
