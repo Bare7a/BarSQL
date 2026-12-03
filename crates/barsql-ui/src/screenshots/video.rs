@@ -518,7 +518,7 @@ async fn algebra(cam: &Camera<'_>, cx: &mut AsyncApp) -> Res<()> {
     cam.hold(cx, 1800).await
 }
 
-// The same query on a canvas: its sum of views made a MAX, run, then the SQL it wrote.
+// The same query on a canvas: its sum of views made a MAX, then run.
 async fn builder(cam: &Camera<'_>, cx: &mut AsyncApp) -> Res<()> {
     cam.caption(cx, Some("Open any query in a visual builder"));
     cam.click_on(cx, "open-builder").await?;
@@ -543,9 +543,6 @@ async fn builder(cam: &Camera<'_>, cx: &mut AsyncApp) -> Res<()> {
         workspace.read(cx).active_grid(cx).is_some_and(|grid| grid.read(cx).rows_shown() > 0)
     })
     .await?;
-    cam.hold(cx, 1000).await?;
-    cam.caption(cx, Some("Then read the SQL it writes"));
-    cam.click_on(cx, "view-sql").await?;
     cam.hold(cx, 1800).await?;
     cam.caption(cx, None);
     // Off camera, so the tour's later tab clicks find the tabs they expect.

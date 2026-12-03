@@ -51,7 +51,11 @@ fn field(state: &Entity<InputState>, text: Rems, padding: Rems, window: &Window,
         .bg(theme.background)
         .text_size(text)
         .py_0()
-        .context_menu(crate::context_menu::input(state));
+        .context_menu(crate::context_menu::input(state))
+        // Inter's case forms lift a password's dots from the lowercase middle to the field's.
+        .when(state.read(cx).presentation().is_masked(), |input| {
+            input.font_features(FontFeatures(Arc::new(vec![("case".into(), 1)])))
+        });
     let input = match focused {
         true => input.border_2().border_color(theme.ring).px(padding.to_pixels(window.rem_size()) - px(1.)),
         false => input.px(padding),
