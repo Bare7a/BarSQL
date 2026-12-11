@@ -41,6 +41,9 @@ pub struct StructColumn {
     pub identity: Identity,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub generated: String,
+    // PostgreSQL 18: computed on read rather than stored.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub generated_virtual: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub collation: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]

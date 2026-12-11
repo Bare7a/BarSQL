@@ -111,6 +111,7 @@ mod tests {
     fn a_table_opens_and_its_alias_jumps_to_the_declaration() {
         let sql = "SELECT u.id FROM users u JOIN orders AS o ON o.user_id = u.id";
         assert_eq!(target(sql, "users", 1).as_deref(), Some("table public.users"));
+        assert_eq!(target("SELECT * FROM public.users", "users", 1).as_deref(), Some("table public.users"));
         assert_eq!(target(sql, "u.", 1).as_deref(), Some("declared u at 23"));
         assert_eq!(target(sql, "o.", 1).as_deref(), Some("declared o at 40"));
     }

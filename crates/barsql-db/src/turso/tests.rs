@@ -96,7 +96,6 @@ fn dropped_stream() -> Vec<Reply> {
         cursor("b1", None, 7),
         Reply::Send(response("400 Bad Request", "Received an invalid baton")),
         cursor("b2", None, 8),
-        ok(AUTOCOMMIT),
     ]
 }
 
@@ -126,7 +125,7 @@ fn executed(baton: &str, affected: u64) -> Reply {
 #[tokio::test]
 async fn saved_edits_start_their_transaction_on_a_new_stream() {
     let invalid = Reply::Send(response("400 Bad Request", "Received an invalid baton"));
-    let mut replies = vec![ok(""), ok(SELECT_ONE), cursor("b1", None, 7), ok(AUTOCOMMIT), invalid];
+    let mut replies = vec![ok(""), ok(SELECT_ONE), cursor("b1", None, 7), invalid];
     replies.extend([executed("b2", 0), executed("b2", 1), executed("b2", 0)]);
     let server = fake(replies).await;
     let engine = TursoEngine::connect(options(server.addr.port())).await.unwrap();
@@ -139,8 +138,8 @@ async fn saved_edits_start_their_transaction_on_a_new_stream() {
     std::mem::forget(session);
     let requests = server.requests();
     let sent = |ix: usize, sql: &str, baton: &str| requests[ix].contains(sql) && requests[ix].contains(baton);
-    assert!(sent(4, "BEGIN", r#""baton":"b9""#) && sent(5, "BEGIN", r#""baton":null"#), "{requests:?}");
-    assert!(sent(6, "DELETE", r#""baton":"b2""#) && sent(7, "COMMIT", r#""baton":"b2""#), "{requests:?}");
+    assert!(sent(3, "BEGIN", r#""baton":"b1""#) && sent(4, "BEGIN", r#""baton":null"#), "{requests:?}");
+    assert!(sent(5, "DELETE", r#""baton":"b2""#) && sent(6, "COMMIT", r#""baton":"b2""#), "{requests:?}");
 }
 
 // A deferred foreign key refuses the COMMIT itself, which leaves the transaction open on the stream until rolled back.
@@ -179,10 +178,8 @@ async fn a_refused_statement_ends_the_stream() {
         ok(""),
         ok(SELECT_ONE),
         cursor("b1", None, 1),
-        ok(AUTOCOMMIT),
         Reply::Send(response("400 Bad Request", refused)),
         cursor("b2", None, 8),
-        ok(AUTOCOMMIT),
     ])
     .await;
     let engine = TursoEngine::connect(options(server.addr.port())).await.unwrap();
@@ -194,19 +191,47 @@ async fn a_refused_statement_ends_the_stream() {
     assert_eq!(values(&run_on(&mut session, &["SELECT 8"]).await), ["8"]);
     std::mem::forget(session);
     let requests = server.requests();
-    assert!(requests[5].contains(r#""baton":null"#), "a new stream at once: {requests:?}");
+    assert!(requests[4].contains(r#""baton":null"#), "a new stream at once: {requests:?}");
 }
 
 #[tokio::test]
 async fn the_stream_follows_the_base_url_the_server_names() {
-    let other = fake(vec![ok(AUTOCOMMIT)]).await;
+    let other = fake(vec![cursor("b2", None, 6)]).await;
     let moved = format!("http://127.0.0.1:{}", other.addr.port());
     let server = fake(vec![ok(""), ok(SELECT_ONE), cursor("b1", Some(moved), 5)]).await;
     let engine = TursoEngine::connect(options(server.addr.port())).await.unwrap();
-    assert_eq!(values(&run(&engine, &["SELECT 5"]).await), ["5"]);
+    assert_eq!(values(&run(&engine, &["SELECT 5", "SELECT 6"]).await), ["5", "6"]);
     let followed = other.requests();
     assert_eq!(followed.len(), 1, "{followed:?}");
-    assert!(followed[0].starts_with("POST /v3/pipeline ") && followed[0].contains(r#""baton":"b1""#), "{followed:?}");
+    assert!(followed[0].starts_with("POST /v3/cursor ") && followed[0].contains(r#""baton":"b1""#), "{followed:?}");
+}
+
+#[tokio::test]
+async fn a_new_stream_starts_back_at_the_connections_url() {
+    let other = fake(vec![Reply::Send(response("400 Bad Request", "Received an invalid baton"))]).await;
+    let moved = format!("http://127.0.0.1:{}", other.addr.port());
+    let server = fake(vec![ok(""), ok(SELECT_ONE), cursor("b1", Some(moved), 5), cursor("b2", None, 6)]).await;
+    let engine = TursoEngine::connect(options(server.addr.port())).await.unwrap();
+    assert_eq!(values(&run(&engine, &["SELECT 5", "SELECT 6"]).await), ["5", "6"]);
+    assert_eq!(other.requests().len(), 1);
+    let requests = server.requests();
+    assert!(requests[3].contains("SELECT 6") && requests[3].contains(r#""baton":null"#), "{requests:?}");
+}
+
+#[tokio::test]
+async fn a_run_keeps_one_connection_and_checks_for_a_transaction_only_after_begin() {
+    let mut replies = vec![ok(""), ok(SELECT_ONE), cursor("b1", None, 7), cursor("b1", None, 8)];
+    replies.extend([cursor("b1", None, 0), ok(AUTOCOMMIT)]);
+    let server = fake(replies).await;
+    let engine = TursoEngine::connect(options(server.addr.port())).await.unwrap();
+    let mut session = Engine::Turso(engine.clone()).session().await.unwrap();
+    assert_eq!(values(&run_on(&mut session, &["SELECT 7", "SELECT 8"]).await), ["7", "8"]);
+    run_on(&mut session, &["/* x */ begin"]).await;
+    std::mem::forget(session);
+    let requests = server.requests();
+    let checks: Vec<usize> = (0..requests.len()).filter(|&i| requests[i].contains("get_autocommit")).collect();
+    assert_eq!((requests.len(), checks), (6, vec![5]), "{requests:?}");
+    assert_eq!(server.accepted(), 1);
 }
 
 #[tokio::test]

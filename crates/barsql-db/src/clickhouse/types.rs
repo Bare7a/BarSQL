@@ -4,8 +4,7 @@
 use std::fmt::Write as _;
 
 use crate::ChunkBuilder;
-use crate::display::{push_bytes, push_float};
-use crate::postgres::MAX_SAFE_INTEGER;
+use crate::display::{MAX_SAFE_INTEGER, push_bytes, push_float};
 use crate::temporal::parse_timestamp;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,7 +61,7 @@ pub(crate) fn push(kind: Kind, value: Option<&[u8]>, out: &mut ChunkBuilder) {
             other => out.push_text(|s| s.push_str(other)),
         },
         Kind::Integer => match value.parse::<i128>() {
-            Ok(n) if n.abs() <= MAX_SAFE_INTEGER => out.push_number(|s| {
+            Ok(n) if n.unsigned_abs() <= MAX_SAFE_INTEGER as u128 => out.push_number(|s| {
                 let _ = write!(s, "{n}");
             }),
             _ => out.push_text(|s| s.push_str(value)),
@@ -148,6 +147,11 @@ mod tests {
             ("DateTime64(6)", Some("2024-01-02T03:04:05.123000Z"), ("text", Some("2024-01-02T03:04:05.123Z"))),
             ("DateTime", Some("2024-01-02 03:04:05"), ("text", Some("2024-01-02 03:04:05"))),
             ("Nullable(String)", None, ("null", None)),
+            (
+                "Int128",
+                Some("-170141183460469231731687303715884105728"),
+                ("text", Some("-170141183460469231731687303715884105728")),
+            ),
         ];
         for (type_name, value, want) in cases {
             let want = (want.0.to_string(), want.1.map(str::to_string));

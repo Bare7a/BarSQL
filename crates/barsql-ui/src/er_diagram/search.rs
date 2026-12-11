@@ -15,11 +15,12 @@ pub struct Search {
 }
 
 impl Search {
-    // Enter and Shift+Enter step through what `rank` finds, and `show` brings each into view.
+    // Enter and Shift+Enter step through what `rank` finds, and `show` brings each into view; `rank` is None while
+    // there's nothing to search yet.
     pub fn new<V: 'static>(
         placeholder: SharedString,
         get: fn(&mut V) -> &mut Search,
-        rank: fn(&V, &str, &App) -> Vec<usize>,
+        rank: fn(&V, &str, &App) -> Option<Vec<usize>>,
         show: fn(&mut V, usize, &Window, &mut Context<V>),
         window: &mut Window,
         cx: &mut Context<V>,
@@ -33,7 +34,7 @@ impl Search {
                     if query == get(this).query {
                         return;
                     }
-                    let matches = rank(this, &query, cx);
+                    let Some(matches) = rank(this, &query, cx) else { return };
                     let search = get(this);
                     (search.query, search.matches, search.hit) = (query, matches, 0);
                     search.current()
@@ -63,6 +64,13 @@ impl Search {
             return None;
         }
         self.hit = (self.hit as isize + by).rem_euclid(self.matches.len() as isize) as usize;
+        self.current()
+    }
+
+    // What's typed, searched again now there's something to find; gives the hit.
+    pub fn rerun(&mut self, rank: impl FnOnce(&str) -> Vec<usize>, cx: &App) -> Option<usize> {
+        self.query = self.input.read(cx).value().to_string();
+        (self.matches, self.hit) = (rank(&self.query), 0);
         self.current()
     }
 

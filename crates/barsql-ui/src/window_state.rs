@@ -10,15 +10,23 @@ pub const DEBOUNCE: Duration = Duration::from_millis(500);
 pub const MIN_WIDTH: i64 = 800;
 pub const MIN_HEIGHT: i64 = 600;
 
-const NORMAL: &str = "normal";
-const MAXIMISED: &str = "maximised";
-const FULLSCREEN: &str = "fullscreen";
+// Stored as "", "normal", "maximised" or "fullscreen"; an unknown value reads as unset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowMode {
+    Normal,
+    Maximised,
+    Fullscreen,
+    #[default]
+    #[serde(rename = "", other)]
+    Unset,
+}
 
 // x and y are relative to the work area of the window's display.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct WindowState {
     #[serde(default)]
-    pub mode: String,
+    pub mode: WindowMode,
     #[serde(default)]
     pub width: i64,
     #[serde(default)]
@@ -57,9 +65,9 @@ pub fn initial_bounds(saved: Option<&WindowState>, cx: &App) -> WindowBounds {
         (Some(s), None) => Bounds::centered(None, size(px(s.width as f32), px(s.height as f32)), cx),
         (None, _) => Bounds::centered(None, default, cx),
     };
-    match saved.map(|s| s.mode.as_str()) {
-        None | Some(MAXIMISED) => WindowBounds::Maximized(bounds),
-        Some(FULLSCREEN) => WindowBounds::Fullscreen(bounds),
+    match saved.map(|s| s.mode) {
+        None | Some(WindowMode::Maximised) => WindowBounds::Maximized(bounds),
+        Some(WindowMode::Fullscreen) => WindowBounds::Fullscreen(bounds),
         Some(_) => WindowBounds::Windowed(bounds),
     }
 }
@@ -74,14 +82,14 @@ pub fn capture(last: &WindowState, window: &Window, cx: &App) -> WindowState {
         return placement(last, window.window_bounds(), work);
     }
     let mode = if window.is_fullscreen() {
-        FULLSCREEN
+        WindowMode::Fullscreen
     } else if window.is_maximized() {
-        MAXIMISED
+        WindowMode::Maximised
     } else {
-        NORMAL
+        WindowMode::Normal
     };
-    if mode != NORMAL {
-        return WindowState { mode: mode.into(), ..last.clone() };
+    if mode != WindowMode::Normal {
+        return WindowState { mode, ..last.clone() };
     }
     normal(last, window.bounds(), work)
 }
@@ -95,11 +103,11 @@ fn parked(bounds: Bounds<Pixels>, work: Option<Bounds<Pixels>>) -> bool {
 // maximised or fullscreen window still gives its normal bounds.
 fn placement(last: &WindowState, bounds: WindowBounds, work: Option<Bounds<Pixels>>) -> WindowState {
     let (mode, bounds) = match bounds {
-        WindowBounds::Fullscreen(bounds) => (FULLSCREEN, bounds),
-        WindowBounds::Maximized(bounds) => (MAXIMISED, bounds),
-        WindowBounds::Windowed(bounds) => (NORMAL, bounds),
+        WindowBounds::Fullscreen(bounds) => (WindowMode::Fullscreen, bounds),
+        WindowBounds::Maximized(bounds) => (WindowMode::Maximised, bounds),
+        WindowBounds::Windowed(bounds) => (WindowMode::Normal, bounds),
     };
-    WindowState { mode: mode.into(), ..normal(last, bounds, work) }
+    WindowState { mode, ..normal(last, bounds, work) }
 }
 
 fn normal(last: &WindowState, bounds: Bounds<Pixels>, work: Option<Bounds<Pixels>>) -> WindowState {
@@ -110,7 +118,7 @@ fn normal(last: &WindowState, bounds: Bounds<Pixels>, work: Option<Bounds<Pixels
     }
     let origin = work.map(|work| work.origin).unwrap_or_default();
     WindowState {
-        mode: NORMAL.into(),
+        mode: WindowMode::Normal,
         width,
         height,
         x: round(bounds.origin.x - origin.x),
@@ -131,12 +139,12 @@ pub fn stored_width(cx: &App, key: &str, default: f32, min: f32) -> Pixels {
 mod tests {
     use gpui_kit::{Bounds, WindowBounds, point, px, size};
 
-    use super::{WindowState, normal, parked, parse, placement};
+    use super::{WindowMode, WindowState, normal, parked, parse, placement};
 
     #[test]
     fn reads_a_stored_record() {
         let saved = parse(r#"{"mode":"normal","width":1280,"height":720,"x":40,"y":25}"#).unwrap();
-        assert_eq!(saved, WindowState { mode: "normal".into(), width: 1280, height: 720, x: 40, y: 25 });
+        assert_eq!(saved, WindowState { mode: WindowMode::Normal, width: 1280, height: 720, x: 40, y: 25 });
         assert_eq!(
             serde_json::to_string(&saved).unwrap(),
             r#"{"mode":"normal","width":1280,"height":720,"x":40,"y":25}"#
@@ -148,12 +156,29 @@ mod tests {
     }
 
     #[test]
+    fn every_stored_mode_reads_and_writes_the_same_text() {
+        for (text, mode) in [
+            ("", WindowMode::Unset),
+            ("normal", WindowMode::Normal),
+            ("maximised", WindowMode::Maximised),
+            ("fullscreen", WindowMode::Fullscreen),
+        ] {
+            let raw = format!(r#"{{"mode":"{text}","width":1,"height":2,"x":3,"y":4}}"#);
+            let saved = parse(&raw).unwrap();
+            assert_eq!(saved.mode, mode);
+            assert_eq!(serde_json::to_string(&saved).unwrap(), raw);
+        }
+        assert_eq!(parse(r#"{"width":1}"#).unwrap().mode, WindowMode::Unset);
+        assert_eq!(parse(r#"{"mode":"minimised"}"#).unwrap().mode, WindowMode::Unset, "an unknown mode still loads");
+    }
+
+    #[test]
     fn normal_bounds_are_kept_relative_to_the_work_area() {
-        let last = WindowState { mode: "maximised".into(), width: 1000, height: 700, x: 5, y: 6 };
+        let last = WindowState { mode: WindowMode::Maximised, width: 1000, height: 700, x: 5, y: 6 };
         let work = Some(Bounds::new(point(px(0.), px(25.)), size(px(1920.), px(1055.))));
         let bounds = Bounds::new(point(px(100.4), px(60.)), size(px(1200.), px(800.)));
         let captured = normal(&last, bounds, work);
-        assert_eq!(captured, WindowState { mode: "normal".into(), width: 1200, height: 800, x: 100, y: 35 });
+        assert_eq!(captured, WindowState { mode: WindowMode::Normal, width: 1200, height: 800, x: 100, y: 35 });
         let empty = Bounds::new(point(px(0.), px(0.)), size(px(0.), px(0.)));
         assert_eq!(normal(&last, empty, work), last, "a zero size keeps the last record");
         let minimised = Bounds::new(point(px(-32000.), px(-32000.)), size(px(1920.), px(1055.)));
@@ -163,12 +188,12 @@ mod tests {
 
     #[test]
     fn windows_placement_gives_the_mode_and_the_normal_bounds() {
-        let last = WindowState { mode: "normal".into(), width: 1000, height: 700, x: 5, y: 6 };
+        let last = WindowState { mode: WindowMode::Normal, width: 1000, height: 700, x: 5, y: 6 };
         let work = Some(Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1040.))));
         let restore = Bounds::new(point(px(200.), px(100.)), size(px(1200.), px(800.)));
-        let record = |mode: &str| WindowState { mode: mode.into(), width: 1200, height: 800, x: 200, y: 100 };
-        assert_eq!(placement(&last, WindowBounds::Maximized(restore), work), record("maximised"));
-        assert_eq!(placement(&last, WindowBounds::Fullscreen(restore), work), record("fullscreen"));
-        assert_eq!(placement(&last, WindowBounds::Windowed(restore), work), record("normal"));
+        let record = |mode| WindowState { mode, width: 1200, height: 800, x: 200, y: 100 };
+        assert_eq!(placement(&last, WindowBounds::Maximized(restore), work), record(WindowMode::Maximised));
+        assert_eq!(placement(&last, WindowBounds::Fullscreen(restore), work), record(WindowMode::Fullscreen));
+        assert_eq!(placement(&last, WindowBounds::Windowed(restore), work), record(WindowMode::Normal));
     }
 }

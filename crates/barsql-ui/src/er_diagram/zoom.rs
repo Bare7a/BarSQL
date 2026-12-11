@@ -24,8 +24,9 @@ const PAN_SLOP: Pixels = px(4.);
 // Unzoomed room round the content, for the bars that lie over the view's edges.
 pub const PAD: Pixels = Scrollbar::width();
 
-// What a pan drags; GPUI draws it, so it draws nothing.
-pub struct Pan;
+// What a pan drags, tagged with its canvas since every canvas hears it; GPUI draws it, so it draws nothing.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Pan(EntityId, &'static str);
 
 impl Render for Pan {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -119,6 +120,32 @@ impl Viewport {
         self.scroll.set_offset(centred(target, self.scroll.bounds().size, whole));
     }
 
+    // The content in view, in rems, `spare` views wider each way; None until the view is laid out. The offset is
+    // clamped as GPUI's prepaint will.
+    pub fn visible(&self, rem: Pixels, spare: f32) -> Option<Rect> {
+        let view = self.scroll.bounds().size;
+        if view.width <= px(0.) || view.height <= px(0.) {
+            return None;
+        }
+        let (margin, content, offset) =
+            (self.margin(rem, self.zoom), self.content(rem, self.zoom), self.scroll.offset());
+        let start = |offset: Pixels, view: Pixels, content: Pixels, margin: Pixels| {
+            -offset.clamp((view - content - margin * 2.).min(px(0.)), px(0.)) - margin
+        };
+        let scale = rem * self.zoom;
+        let (left, top) = (
+            start(offset.x, view.width, content.width, margin.x) / scale,
+            start(offset.y, view.height, content.height, margin.y) / scale,
+        );
+        let (width, height) = (view.width / scale, view.height / scale);
+        Some(Rect {
+            left: left - width * spare,
+            top: top - height * spare,
+            right: left + width * (1. + spare),
+            bottom: top + height * (1. + spare),
+        })
+    }
+
     // Where the content's point `(x, y)`, in rems, is in the window.
     pub fn in_window(&self, (x, y): (f32, f32), rem: Pixels) -> Point<Pixels> {
         let scale = rem * self.zoom;
@@ -139,6 +166,53 @@ impl Viewport {
     }
 }
 
+// A part of the content, in rems from its corner.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl Rect {
+    pub const ALL: Rect = Rect { left: f32::MIN, top: f32::MIN, right: f32::MAX, bottom: f32::MAX };
+
+    pub fn meets(&self, other: &Rect) -> bool {
+        self.left <= other.right && other.left <= self.right && self.top <= other.bottom && other.top <= self.bottom
+    }
+
+    pub fn holds(&self, other: &Rect) -> bool {
+        self.left <= other.left && self.top <= other.top && other.right <= self.right && other.bottom <= self.bottom
+    }
+
+    // What of the content `bounds` shows through the window's content mask.
+    pub fn shown(bounds: Bounds<Pixels>, window: &Window) -> Rect {
+        let (mask, rem) = (window.content_mask().bounds, window.rem_size());
+        let at = |by: Pixels, from: Pixels| (by - from) / rem;
+        Rect {
+            left: at(mask.left(), bounds.left()),
+            top: at(mask.top(), bounds.top()),
+            right: at(mask.right(), bounds.left()),
+            bottom: at(mask.bottom(), bounds.top()),
+        }
+    }
+}
+
+// Laid in the content: asks for a frame when what shows strays past what the last render built.
+pub fn culled(built: Rect) -> impl IntoElement {
+    gpui_kit::canvas(
+        move |bounds, window, _| {
+            if !built.holds(&Rect::shown(bounds, window)) {
+                window.request_animation_frame();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
 // The scrolling area, where a drag pans and a pinch zooms about the pointer.
 pub fn area<V: 'static>(
     id: &'static str,
@@ -146,6 +220,7 @@ pub fn area<V: 'static>(
     get: fn(&mut V) -> &mut Viewport,
     cx: &mut Context<V>,
 ) -> Stateful<Div> {
+    let owner = cx.entity_id();
     div()
         .id(id)
         .size_full()
@@ -156,9 +231,9 @@ pub fn area<V: 'static>(
             MouseButton::Left,
             cx.listener(move |this, event: &MouseDownEvent, _, _| get(this).press(event.position)),
         )
-        .on_drag(Pan, |_, _, _, cx| cx.new(|_| Pan))
+        .on_drag(Pan(owner, id), |pan, _, _, cx| cx.new(|_| *pan))
         .on_drag_move(cx.listener(move |this, event: &DragMoveEvent<Pan>, _, cx| {
-            if get(this).drag(event.event.position) {
+            if *event.drag(cx) == Pan(owner, id) && get(this).drag(event.event.position) {
                 cx.notify();
             }
         }))
@@ -173,13 +248,14 @@ pub fn area<V: 'static>(
 // Laid over the area: ⌘ or Ctrl with the wheel zooms about the pointer instead of scrolling.
 pub fn wheel_zoom<V: 'static>(get: fn(&mut V) -> &mut Viewport, cx: &mut Context<V>) -> impl IntoElement + use<V> {
     let this = cx.entity().downgrade();
-    canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
+    gpui_kit::canvas(
+        // Menus and dialogs over the canvas occlude it.
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
             let this = this.clone();
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 let zooming = event.modifiers.platform || event.modifiers.control;
-                if phase != DispatchPhase::Capture || !zooming || !bounds.contains(&event.position) {
+                if phase != DispatchPhase::Capture || !zooming || !hitbox.should_handle_scroll(window) {
                     return;
                 }
                 cx.stop_propagation();
@@ -195,6 +271,24 @@ pub fn wheel_zoom<V: 'static>(get: fn(&mut V) -> &mut Viewport, cx: &mut Context
     )
     .absolute()
     .inset_0()
+}
+
+// A canvas' layers: dots, `area` and the wheel zoom; callers size it, add overlays, then the scrollbar.
+pub fn canvas<V: 'static>(
+    viewport: &Viewport,
+    get: fn(&mut V) -> &mut Viewport,
+    dot: Hsla,
+    area: impl IntoElement,
+    cx: &mut Context<V>,
+) -> Div {
+    let (scroll, zoom) = (viewport.scroll.clone(), viewport.zoom);
+    let dots = gpui_kit::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| crate::er_diagram::paint_dots(bounds, scroll.offset(), zoom, dot, window),
+    )
+    .absolute()
+    .inset_0();
+    div().relative().child(dots).child(area).child(wheel_zoom(get, cx))
 }
 
 // The next step in or out from `zoom`, which may sit between steps after a pinch.

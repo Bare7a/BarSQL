@@ -259,6 +259,50 @@ fn columns_menu(
     menu
 }
 
+// What a one-line field holds of `text`: it drops line breaks and tabs.
+fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
+    match text.contains(['\n', '\r', '\t']) {
+        true => text.replace(['\n', '\r', '\t'], "").into(),
+        false => text.into(),
+    }
+}
+
+// `typed` into the field showing `old`, with the line breaks and tabs of the part it didn't change.
+pub(super) fn keep_breaks(old: &str, typed: &str) -> String {
+    let shown: Vec<char> = one_line(old).chars().collect();
+    let typed: Vec<char> = typed.chars().collect();
+    let prefix = shown.iter().zip(&typed).take_while(|(a, b)| a == b).count();
+    let rest = shown.len().min(typed.len()) - prefix;
+    let suffix = shown.iter().rev().zip(typed.iter().rev()).take(rest).take_while(|(a, b)| a == b).count();
+    let hidden = |c: &char| matches!(c, '\n' | '\r' | '\t');
+    // Byte offsets in `old` after `count` shown characters, breaks included.
+    let after = |count: usize| {
+        let mut seen = 0;
+        for (at, c) in old.char_indices() {
+            if !hidden(&c) {
+                if seen == count {
+                    return at;
+                }
+                seen += 1;
+            }
+        }
+        old.len()
+    };
+    let head = &old[..after(prefix)];
+    // The tail keeps the breaks between the changed span and it.
+    let tail = match (suffix, shown.len() - suffix) {
+        (0, _) => "",
+        (_, 0) => &old[head.len()..],
+        (_, first) => {
+            let last = after(first - 1);
+            let changed_end = last + old[last..].chars().next().map_or(0, char::len_utf8);
+            &old[changed_end.max(head.len())..]
+        }
+    };
+    let middle: String = typed[prefix..typed.len() - suffix].iter().collect();
+    format!("{head}{middle}{tail}")
+}
+
 impl QueryBuilder {
     fn choices(&self, cx: &App) -> Choices {
         let tables = self.design.tables.iter().enumerate();
@@ -304,7 +348,7 @@ impl QueryBuilder {
             }
         };
         let focused = state.read(cx).focus_handle(cx).is_focused(window);
-        if !focused && *state.read(cx).value() != *value {
+        if !focused && *state.read(cx).value() != *one_line(value) {
             state.update(cx, |state, cx| state.set_value(value.to_string(), window, cx));
         }
         if self.panel.focus_next == Some(field) {
@@ -314,22 +358,27 @@ impl QueryBuilder {
         state
     }
 
+    #[cfg(test)]
+    pub(super) fn field(&self, field: Field) -> Option<Entity<InputState>> {
+        self.panel.inputs.get(&field).map(|(state, _)| state.clone())
+    }
+
     pub(super) fn typed(&mut self, field: Field, text: String, cx: &mut Context<Self>) {
         let filled = |text: String| Some(text).filter(|text| !text.trim().is_empty());
         self.edit(cx, |design| match field {
             Field::Alias(ix) => design.set_alias(ix, text),
             Field::Value(clause, ix) => {
                 if let Some(Condition::Compare { value, .. }) = list(design, clause).get_mut(ix) {
-                    *value = text;
+                    *value = keep_breaks(value, &text);
                 }
             }
             Field::Raw(clause, ix) => {
                 if let Some(Condition::Raw(raw)) = list(design, clause).get_mut(ix) {
-                    *raw = text;
+                    *raw = keep_breaks(raw, &text);
                 }
             }
-            Field::Limit => design.limit = filled(text),
-            Field::Offset => design.offset = filled(text),
+            Field::Limit => design.limit = filled(keep_breaks(design.limit.as_deref().unwrap_or(""), &text)),
+            Field::Offset => design.offset = filled(keep_breaks(design.offset.as_deref().unwrap_or(""), &text)),
         });
     }
 

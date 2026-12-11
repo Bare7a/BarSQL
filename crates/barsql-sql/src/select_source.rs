@@ -1,6 +1,7 @@
 use barsql_core::DriverType;
 
 use crate::lang::tokens::{Token, TokenKind, tokenize};
+use crate::select::{MYSQL_MODIFIERS, RESERVED};
 
 // A lone SELECT from a single table, without a join, grouping or set operation, which would let a key from one row
 // stand beside values from another.
@@ -49,16 +50,6 @@ const PSEUDO_COLUMNS: [&str; 12] = [
     "current_timestamp",
     "localtime",
     "localtimestamp",
-];
-// MySQL's SELECT modifiers, which change how a query runs but not which rows it returns.
-const MODIFIERS: [&str; 7] = [
-    "sql_no_cache",
-    "sql_calc_found_rows",
-    "high_priority",
-    "straight_join",
-    "sql_small_result",
-    "sql_big_result",
-    "sql_buffer_result",
 ];
 
 pub fn select_source(driver: &DriverType, sql: &str) -> Option<SelectSource> {
@@ -161,7 +152,7 @@ fn skip_select_modifiers(code: &[&Token], at: &mut usize) -> Option<()> {
             if code.get(*at)?.is_keyword("with") && code.get(*at + 1)?.is_keyword("ties") {
                 *at += 2;
             }
-        } else if MODIFIERS.iter().any(|word| token.is_keyword(word)) {
+        } else if MYSQL_MODIFIERS.iter().any(|word| token.is_keyword(word)) {
             *at += 1;
         } else {
             return Some(());
@@ -244,30 +235,7 @@ fn skip_alias(code: &[&Token], at: &mut usize) {
 }
 
 fn is_clause_word(lower: &str) -> bool {
-    AFTER_TABLE.contains(&lower)
-        || NOT_ONE_TABLE.contains(&lower)
-        || [
-            "with",
-            "inner",
-            "left",
-            "right",
-            "full",
-            "cross",
-            "natural",
-            "outer",
-            "lateral",
-            "tablesample",
-            "use",
-            "force",
-            "ignore",
-            "partition",
-            "indexed",
-            "not",
-            "final",
-            "sample",
-            "on",
-        ]
-        .contains(&lower)
+    RESERVED.contains(&lower) || NOT_ONE_TABLE.contains(&lower)
 }
 
 // Indices from `from` on that sit outside any parentheses opened after it.
@@ -388,5 +356,12 @@ mod tests {
         );
         assert_eq!(items("SELECT public.users.id FROM users"), [column("id", None)]);
         assert_eq!(items("SELECT * FROM users"), [SelectItem::All]);
+    }
+
+    // The modifiers are the SELECT parser's, SQL_CACHE among them.
+    #[test]
+    fn mysql_modifiers_are_the_parsers() {
+        let source = select_source(&DriverType::MySql, "SELECT SQL_CACHE * FROM orders");
+        assert_eq!(source.map(|s| s.items), Some(vec![SelectItem::All]));
     }
 }

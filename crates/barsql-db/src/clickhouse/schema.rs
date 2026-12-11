@@ -211,7 +211,7 @@ impl ChEngine {
                 ColumnInfo {
                     enum_values: values,
                     name,
-                    is_nullable: data_type.starts_with("Nullable("),
+                    is_nullable: without_nullable(&data_type).0,
                     data_type,
                     default_val: text(r, 3),
                     is_computed: matches!(default_kind.as_str(), "MATERIALIZED" | "ALIAS"),
@@ -258,7 +258,7 @@ impl ChEngine {
             .await?;
         let skipping = self
             .rows(
-                "SELECT name, expr, type, granularity FROM system.data_skipping_indices
+                "SELECT name, expr, type_full, granularity FROM system.data_skipping_indices
                 WHERE database = {db:String} AND table = {t:String}
                 ORDER BY name",
                 &params,

@@ -25,7 +25,7 @@ impl CompletionContext<'_> {
     }
 
     fn columns_of(&self, schema: &str, table: &str) -> &[ColumnInfo] {
-        self.columns_by_table.get(&column_cache_key(schema, table)).map_or(&[], Vec::as_slice)
+        self.columns_by_table.get(&column_cache_key(schema, table)).map_or(&[], |c| c.as_slice())
     }
 }
 
@@ -396,14 +396,20 @@ pub fn suggest_cte_items(ctes: &[String], lc_prefix: &str, ctx: &CompletionConte
     items
 }
 
+const TABLES_PER_SCORE: usize = 100;
+
 pub fn suggest_tables(ctx: &CompletionContext, lc_prefix: &str, schema_filter: Option<&str>) -> Vec<CompletionItem> {
     let source: Vec<&TableInfo> = match schema_filter {
         Some(schema) => ctx.catalog.tables_in_schema(schema),
         None => ctx.catalog.tables.iter().collect(),
     };
     let mut items = Vec::new();
+    let mut per_score = [0; 3];
     for t in source {
         let Some(score) = name_score(&t.name, lc_prefix) else { continue };
+        // Completion keeps 100 items, the first of each tier and score, so later tables of a score never show.
+        let Some(count) = per_score.get_mut(usize::from(score)).filter(|n| **n < TABLES_PER_SCORE) else { continue };
+        *count += 1;
         let insert = format_sql_identifier(&t.name, ctx.driver());
         let kind = if schema_filter.is_some() { "table" } else { t.kind.as_str() };
         items.push(CompletionItem {
@@ -593,7 +599,7 @@ pub fn suggest_columns_for_table(
     lc_prefix: &str,
 ) -> Vec<CompletionItem> {
     let key = column_cache_key(&binding.schema, &binding.table);
-    let cols = ctx.columns_by_table.get(&key).map_or(ctx.columns, Vec::as_slice);
+    let cols = ctx.columns_by_table.get(&key).map_or(ctx.columns, |c| c.as_slice());
     let mut items = Vec::new();
     push_column_items(&mut items, cols, 0, lc_prefix, ctx, None);
     items
@@ -602,4 +608,22 @@ pub fn suggest_columns_for_table(
 // For a caret touching a clause keyword. Without the space `email` would insert as `WHEREemail`.
 pub fn with_leading_space(items: Vec<CompletionItem>) -> Vec<CompletionItem> {
     items.into_iter().map(|item| CompletionItem { insert_text: format!(" {}", item.insert_text), ..item }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tables_past_the_item_cap_are_not_built() {
+        let table = |name: String| TableInfo { schema: "public".into(), name, kind: "table".into() };
+        let tables = (0..1000).flat_map(|i| [table(format!("t_{i}")), table(format!("x_t_{i}"))]).collect();
+        let catalog = Catalog::new(DriverType::Postgres, Vec::new(), tables);
+        let (columns, labels) = (ColumnMap::new(), SqlLabels::default());
+        let ctx = CompletionContext { catalog: &catalog, columns_by_table: &columns, columns: &[], labels: &labels };
+        let items = suggest_tables(&ctx, "t", None);
+        let firsts: Vec<&str> = items.iter().map(|i| i.label.as_str()).filter(|l| l.starts_with("t_")).collect();
+        assert_eq!((items.len(), firsts.len()), (200, 100));
+        assert_eq!((firsts[0], firsts[99]), ("t_0", "t_99"));
+    }
 }

@@ -1,28 +1,37 @@
+use std::collections::HashMap;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::path::Path;
 
 use barsql_core::HistoryEntry;
 use barsql_core::clock::now_rfc3339;
 use barsql_core::scope::{base_id, same_connection};
 
-use crate::{load_json_file, save_json_file, update};
+use crate::JsonStore;
 
 pub const HISTORY_LIMIT: usize = 500;
 
 // Stored oldest-first so appends are cheap. Listing walks back from the end for newest-first.
 pub struct HistoryStore {
-    path: PathBuf,
-    entries: Mutex<Vec<HistoryEntry>>,
+    store: JsonStore<Vec<HistoryEntry>>,
 }
 
 impl HistoryStore {
     pub fn open(data_dir: &Path) -> io::Result<Self> {
-        let path = data_dir.join("query_history.json");
-        let mut entries: Vec<HistoryEntry> = load_json_file(&path)?;
+        let store: JsonStore<Vec<HistoryEntry>> = JsonStore::open(data_dir.join("query_history.json"))?;
         // A hand-edited file shouldn't stay oversized until the next add.
-        trim(&mut entries);
-        Ok(Self { path, entries: Mutex::new(entries) })
+        store.lock().commit(trim);
+        Ok(Self { store })
+    }
+
+    // The id and time `add` would give an entry that has none.
+    pub fn stamped(mut entry: HistoryEntry) -> HistoryEntry {
+        if entry.id.is_empty() {
+            entry.id = uuid::Uuid::new_v4().to_string();
+        }
+        if entry.executed_at.is_empty() {
+            entry.executed_at = now_rfc3339();
+        }
+        entry
     }
 
     pub fn add(&self, entry: HistoryEntry) -> io::Result<HistoryEntry> {
@@ -31,45 +40,41 @@ impl HistoryStore {
 
     // A whole run in one write, since each write saves the whole file. It saves a borrowed view, not a copy.
     pub fn add_all(&self, added: Vec<HistoryEntry>) -> io::Result<Vec<HistoryEntry>> {
-        let mut entries = self.lock();
-        let added: Vec<HistoryEntry> = added
-            .into_iter()
-            .map(|mut entry| {
-                if entry.id.is_empty() {
-                    entry.id = uuid::Uuid::new_v4().to_string();
-                }
-                if entry.executed_at.is_empty() {
-                    entry.executed_at = now_rfc3339();
-                }
-                entry
-            })
-            .collect();
+        let mut entries = self.store.lock();
+        let added: Vec<HistoryEntry> = added.into_iter().map(Self::stamped).collect();
         if added.is_empty() {
             return Ok(added);
         }
-        let skip = (entries.len() + added.len()).saturating_sub(HISTORY_LIMIT);
-        let next: Vec<&HistoryEntry> = entries.iter().chain(&added).skip(skip).collect();
-        save_json_file(&self.path, &next)?;
-        entries.extend(added.iter().cloned());
-        trim(&mut entries);
+        {
+            let all: Vec<&HistoryEntry> = entries.iter().chain(&added).collect();
+            let keep = kept(&all);
+            let next: Vec<&HistoryEntry> = all.iter().zip(keep).filter(|(_, keep)| *keep).map(|(e, _)| *e).collect();
+            entries.write(&next)?;
+        }
+        entries.commit(|entries| {
+            entries.extend(added.iter().cloned());
+            trim(entries);
+        });
         Ok(added)
     }
 
     pub fn list(&self, connection_id: &str, limit: usize) -> Vec<HistoryEntry> {
         let limit = if limit == 0 { 100 } else { limit };
-        self.lock()
-            .iter()
-            .rev()
-            .filter(|e| connection_id.is_empty() || same_connection(&e.connection_id, connection_id))
-            .take(limit)
-            .cloned()
-            .collect()
+        self.store.read(|entries| {
+            entries
+                .iter()
+                .rev()
+                .filter(|e| connection_id.is_empty() || same_connection(&e.connection_id, connection_id))
+                .take(limit)
+                .cloned()
+                .collect()
+        })
     }
 
     // Each connection's last run on any of its databases, newest first, without copying the SQL.
     pub fn last_runs(&self) -> Vec<(String, String)> {
         let mut last: Vec<(String, String)> = Vec::new();
-        for entry in self.lock().iter().rev() {
+        for entry in self.store.lock().iter().rev() {
             let id = base_id(&entry.connection_id);
             if !last.iter().any(|(seen, _)| seen == id) {
                 last.push((id.to_string(), entry.executed_at.clone()));
@@ -80,11 +85,11 @@ impl HistoryStore {
 
     // Puts back a deleted entry where it was, by when it ran. For undoing a delete.
     pub fn restore(&self, entry: HistoryEntry) -> io::Result<()> {
-        let mut entries = self.lock();
+        let mut entries = self.store.lock();
         if entries.iter().any(|e| e.id == entry.id) {
             return Ok(());
         }
-        update(&self.path, &mut *entries, |next| {
+        entries.update(|next| {
             let at = next.partition_point(|e| e.executed_at <= entry.executed_at);
             next.insert(at, entry);
             trim(next);
@@ -92,29 +97,36 @@ impl HistoryStore {
     }
 
     pub fn delete(&self, id: &str) -> io::Result<bool> {
-        let mut entries = self.lock();
+        let mut entries = self.store.lock();
         if !entries.iter().any(|e| e.id == id) {
             return Ok(false);
         }
-        update(&self.path, &mut *entries, |next| next.retain(|e| e.id != id))?;
+        entries.update(|next| next.retain(|e| e.id != id))?;
         Ok(true)
     }
 
     pub fn clear(&self, connection_id: &str) -> io::Result<()> {
-        update(&self.path, &mut *self.lock(), |next| {
+        self.store.update(|next| {
             next.retain(|e| !connection_id.is_empty() && !same_connection(&e.connection_id, connection_id))
         })
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Vec<HistoryEntry>> {
-        self.entries.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 fn trim(entries: &mut Vec<HistoryEntry>) {
-    if entries.len() > HISTORY_LIMIT {
-        entries.drain(..entries.len() - HISTORY_LIMIT);
+    let mut keep = kept(&entries.iter().collect::<Vec<_>>()).into_iter();
+    entries.retain(|_| keep.next().unwrap_or(true));
+}
+
+// Each connection keeps its newest HISTORY_LIMIT, so one long script can't push out the others' history.
+fn kept(entries: &[&HistoryEntry]) -> Vec<bool> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    let mut keep = vec![true; entries.len()];
+    for (i, entry) in entries.iter().enumerate().rev() {
+        let count = counts.entry(base_id(&entry.connection_id)).or_default();
+        *count += 1;
+        keep[i] = *count <= HISTORY_LIMIT;
     }
+    keep
 }
 
 #[cfg(test)]
@@ -185,12 +197,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let h = HistoryStore::open(tmp.path()).unwrap();
         for i in 0..HISTORY_LIMIT + 5 {
-            h.add(entry(if i % 2 == 0 { "a" } else { "b" }, &format!("SELECT {i}"))).unwrap();
+            h.add(entry("a", &format!("SELECT {i}"))).unwrap();
         }
-        let all = h.list("", HISTORY_LIMIT + 50);
+        h.add(entry("b", "SELECT b")).unwrap();
+        let all = h.list("a", HISTORY_LIMIT + 50);
         assert_eq!(all.len(), HISTORY_LIMIT);
         assert_eq!(all[0].sql, format!("SELECT {}", HISTORY_LIMIT + 4));
         assert_eq!(all.last().unwrap().sql, "SELECT 5");
+        assert_eq!(h.list("", 0)[0].sql, "SELECT b");
         assert_eq!(h.list("a", 0).len(), 100);
         assert!(h.list("b", 3).iter().all(|e| e.connection_id == "b"));
         let first = all[0].clone();
@@ -214,6 +228,20 @@ mod tests {
         let reloaded = HistoryStore::open(tmp.path()).unwrap().list("c1", HISTORY_LIMIT);
         assert_eq!(reloaded, listed);
         assert!(h.add_all(Vec::new()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_long_script_keeps_the_other_connections_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let h = HistoryStore::open(tmp.path()).unwrap();
+        h.add(entry("c2", "SELECT 2")).unwrap();
+        h.add(entry("c1/sales", "SELECT 0")).unwrap();
+        let run: Vec<HistoryEntry> = (1..=HISTORY_LIMIT).map(|i| entry("c1", &format!("SELECT {i}"))).collect();
+        h.add_all(run).unwrap();
+        assert_eq!(h.list("c2", 0).len(), 1);
+        assert_eq!(h.list("c1", HISTORY_LIMIT + 1).len(), HISTORY_LIMIT, "a connection's databases share its limit");
+        let reloaded = HistoryStore::open(tmp.path()).unwrap();
+        assert_eq!(reloaded.list("", HISTORY_LIMIT + 5).len(), HISTORY_LIMIT + 1);
     }
 
     #[test]

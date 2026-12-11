@@ -401,3 +401,39 @@ async fn mariadb_structure_and_edit_match_the_fixture() {
     let _serial = common::serial().await;
     common::structure_fixture_test(&connect("MARIADB", "33307").await, "structure/mariadb.json").await;
 }
+
+// Catalog reads skip the pool's reset, but a session's state must still not reach the next session.
+#[tokio::test]
+async fn catalog_reads_keep_sessions_apart_and_bit_defaults_stay_sql() {
+    let _serial = common::serial().await;
+    for (prefix, port) in SERVERS {
+        let engine = connect(prefix, port).await;
+        let database = mysql_config(prefix, port).database;
+        let table = format!("barsql_catalog_lease_{}", prefix.to_lowercase());
+        let mut session = engine.session().await.unwrap();
+        for sql in [
+            format!("DROP TABLE IF EXISTS {table}"),
+            format!(
+                "CREATE TABLE {table} (id int PRIMARY KEY, flag bit(1) DEFAULT b'1', at timestamp NULL DEFAULT CURRENT_TIMESTAMP)"
+            ),
+            "SET @barsql_leak = 1".to_string(),
+            "USE information_schema".to_string(),
+        ] {
+            session.buffered(&sql, &Cancel::new()).await.unwrap_or_else(|err| panic!("{prefix} {sql}: {err:?}"));
+        }
+        drop(session);
+        for _ in 0..3 {
+            let structure = engine.table_structure("", &table).await.unwrap();
+            let defaults: Vec<&str> = structure.columns.iter().map(|c| c.default.as_str()).collect();
+            assert_eq!(defaults[1], "b'1'", "{prefix}");
+            assert!(defaults[2].to_ascii_uppercase().starts_with("CURRENT_TIMESTAMP"), "{prefix} {defaults:?}");
+            assert_eq!(engine.connection_info().await.unwrap().database, database, "{prefix}");
+        }
+        let mut session = engine.session().await.unwrap();
+        let state = session.buffered("SELECT @barsql_leak, DATABASE()", &Cancel::new()).await.unwrap();
+        assert_eq!((state.text(0, 0), state.text(0, 1)), (None, Some(database.as_str())), "{prefix}");
+        session.buffered(&format!("DROP TABLE {table}"), &Cancel::new()).await.unwrap();
+        drop(session);
+        engine.close().await;
+    }
+}

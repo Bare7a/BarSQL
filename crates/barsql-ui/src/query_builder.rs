@@ -4,6 +4,8 @@ mod panel;
 mod tests;
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use barsql_core::capabilities::DefaultSchema;
 use barsql_core::{ColumnInfo, ConnectionConfig, SqlDialect, TableInfo, scope};
@@ -23,14 +25,14 @@ use gpui_kit::*;
 pub(crate) use self::geometry::Place;
 use self::geometry::{CARD_W, HEADER_H, MARGIN, arrange, beside, card_height, curve, extent};
 use crate::er_diagram::link::{self, Link, Mark};
-use crate::er_diagram::zoom::{self, Viewport};
+use crate::er_diagram::zoom::{self, Rect, Viewport};
 use crate::form::{self, ToolButton as _};
 use crate::i18n::{t, t_with};
 use crate::scrollbars::HoverScrollbar as _;
 use crate::spinner::Spinner;
 use crate::state::{set_setting_bool, setting_bool};
 use crate::tokens::{DIMMED, ICON_XS, RADIUS, TEXT_2XS, TEXT_SM, TEXT_XS};
-use crate::{dialogs, er_diagram, list_nav, schema, theme};
+use crate::{algebra_graph, dialogs, er_diagram, list_nav, schema, theme};
 
 // A table dragged from the schema tree onto the canvas.
 #[derive(Clone)]
@@ -79,6 +81,14 @@ fn on_edit(
     let this = this.clone();
     move |_, _, cx| {
         let _ = this.update(cx, |this, cx| this.edit(cx, &change));
+    }
+}
+
+// What a card's place and folding are kept by: the alias, else the name with its schema.
+fn card_key(table: &Table) -> String {
+    match (&table.alias, table.qualifier.is_empty()) {
+        (None, false) => format!("{}.{}", table.qualifier.join("."), table.name).to_lowercase(),
+        _ => table.key().to_lowercase(),
     }
 }
 
@@ -142,6 +152,9 @@ impl Rows {
 // Each table's columns once loaded, with the rows its card lists, worked out once a frame.
 type Cards = Vec<Option<(schema::Columns, Rows)>>;
 
+// Each column's name and shown type.
+type Labels = Rc<[(SharedString, SharedString)]>;
+
 fn card_heights(cards: &Cards) -> Vec<f32> {
     cards.iter().map(|card| card_height(card.as_ref().map_or(1, |(_, rows)| rows.lines()))).collect()
 }
@@ -191,8 +204,16 @@ pub struct QueryBuilder {
     width_save: Task<()>,
     // Columns asked for that haven't come; a failed load waits for a reload.
     asked: HashSet<(String, String)>,
+    // The connection's schemas were listed when last looked; a disconnect or reload clears them.
+    listed: bool,
     // A frame was asked for to measure a canvas with no room.
     measuring: bool,
+    // The card last pressed, built even out of view so its menu or drag stays.
+    pressed: Option<usize>,
+    // Each card's remove button, to keep a focused card built.
+    card_focus: Vec<FocusHandle>,
+    // Each column list's names and shown types, by the list's address.
+    labels: HashMap<usize, (schema::Columns, Labels)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -203,10 +224,11 @@ impl QueryBuilder {
         let subscriptions = vec![cx.observe_global::<schema::Schemas>(|this, cx| this.schema_changed(cx))];
         schema::ensure_loaded(&connection.id, connection.driver.clone(), cx);
         let centred = places.is_empty();
+        let dialect = connection.driver.dialect().unwrap_or(SqlDialect::Postgres);
         Self {
             connection,
             focus: cx.focus_handle(),
-            design: Design::default(),
+            design: Design { dialect, ..Design::default() },
             source: String::new(),
             problem: None,
             places: vec![],
@@ -226,7 +248,11 @@ impl QueryBuilder {
             panel: panel::Panel::default(),
             width_save: Task::ready(()),
             asked: HashSet::new(),
+            listed: false,
             measuring: false,
+            pressed: None,
+            card_focus: vec![],
+            labels: HashMap::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -259,7 +285,7 @@ impl QueryBuilder {
         }
         let mut places = self.remembered.clone();
         for (table, place) in self.design.tables.iter().zip(&self.places) {
-            places.insert(table.key().to_lowercase(), *place);
+            places.insert(card_key(table), *place);
         }
         let mut places: Vec<(String, Place)> = places.into_iter().collect();
         places.sort_by(|a, b| a.0.cmp(&b.0));
@@ -272,6 +298,8 @@ impl QueryBuilder {
             self.asked.clear();
         }
         self.connection = connection;
+        self.design.dialect = self.dialect();
+        self.labels.clear();
         self.resolve(cx);
         cx.notify();
     }
@@ -298,13 +326,15 @@ impl QueryBuilder {
             let columns = schema::get(cx, &self.connection.id)?.columns(&schema, &name)?;
             Some(columns.iter().map(|c| c.name.clone()).collect())
         };
+        // Blank SQL reads as the default design, which has PostgreSQL's rules.
         design::import(sql, &self.connection.driver, &columns)
+            .map(|design| Design { dialect: self.dialect(), ..design })
     }
 
     // Tables it already had keep their places, and what the schema cache found for them.
     fn set_design(&mut self, design: Design, cx: &mut Context<Self>) {
         for (table, place) in self.design.tables.iter().zip(&self.places) {
-            self.remembered.insert(table.key().to_lowercase(), *place);
+            self.remembered.insert(card_key(table), *place);
         }
         let same = |a: &Table, b: &Table| a.name.eq_ignore_ascii_case(&b.name) && a.qualifier == b.qualifier;
         let found: Vec<Option<(String, String)>> = design
@@ -315,14 +345,14 @@ impl QueryBuilder {
                 self.found.get(old).cloned().flatten()
             })
             .collect();
-        let keys = |design: &Design| design.tables.iter().map(|t| t.key().to_lowercase()).collect::<Vec<_>>();
+        let keys = |design: &Design| design.tables.iter().map(card_key).collect::<Vec<_>>();
         let unchanged = keys(&self.design) == keys(&design);
         self.design = design;
         self.found = found;
         self.sticky.clear();
         self.resolve(cx);
         let kept: Vec<Option<Place>> =
-            self.design.tables.iter().map(|t| self.remembered.get(&t.key().to_lowercase()).copied()).collect();
+            self.design.tables.iter().map(|t| self.remembered.get(&card_key(t)).copied()).collect();
         self.auto = kept.iter().all(Option::is_none) || (self.auto && unchanged);
         if self.auto {
             self.places = arrange(&self.design, &self.heights(cx));
@@ -410,8 +440,15 @@ impl QueryBuilder {
     }
 
     // Only tables not found yet ask for columns: each ask wakes the cache's observers, this one included.
+    // Asking connects, so it waits for the schemas to list again after a disconnect.
     fn resolve(&mut self, cx: &mut Context<Self>) {
         let id = self.connection.id.clone();
+        let listed = schema::get(cx, &id).is_some_and(|entry| entry.schemas().is_some());
+        if self.listed && !listed {
+            self.found.clear();
+            self.asked.clear();
+        }
+        self.listed = listed;
         let mut unknown = vec![];
         self.found.resize(self.design.tables.len(), None);
         for ix in 0..self.design.tables.len() {
@@ -425,7 +462,8 @@ impl QueryBuilder {
             let entry = schema::get(cx, &id);
             if entry.is_some_and(|entry| entry.columns(&key.0, &key.1).is_some()) {
                 self.asked.remove(&key);
-            } else if !entry.is_some_and(|entry| entry.columns_loading(&key.0, &key.1))
+            } else if listed
+                && !entry.is_some_and(|entry| entry.columns_loading(&key.0, &key.1))
                 && self.asked.insert(key.clone())
             {
                 drop(schema::columns(&id, &key.0, &key.1, cx));
@@ -438,6 +476,13 @@ impl QueryBuilder {
         let Some(key) = self.found.get(ix).cloned().flatten() else { return false };
         let loading = schema::get(cx, &self.connection.id).is_some_and(|entry| entry.columns_loading(&key.0, &key.1));
         self.asked.contains(&key) && !loading
+    }
+
+    // Found, with columns still to come.
+    fn columns_pending(&self, ix: usize, cx: &App) -> bool {
+        self.found.get(ix).is_some_and(Option::is_some)
+            && self.columns(ix, cx).is_none()
+            && !self.columns_failed(ix, cx)
     }
 
     fn schema_changed(&mut self, cx: &mut Context<Self>) {
@@ -510,7 +555,7 @@ impl QueryBuilder {
 
     // Every column of an expanded card; else its keys and what the query uses.
     fn rows(&self, ix: usize, columns: &[ColumnInfo]) -> Option<Rows> {
-        let key = self.design.tables.get(ix)?.key().to_lowercase();
+        let key = card_key(self.design.tables.get(ix)?);
         let wanted: Vec<usize> = (0..columns.len())
             .filter(|&c| {
                 let column = &columns[c];
@@ -531,7 +576,7 @@ impl QueryBuilder {
     fn remember_rows(&mut self, cards: &Cards) {
         for (ix, card) in cards.iter().enumerate() {
             let Some((columns, rows)) = card else { continue };
-            let key = self.design.tables[ix].key().to_lowercase();
+            let key = card_key(&self.design.tables[ix]);
             if !self.expanded.contains(&key) {
                 self.sticky.extend(rows.shown.iter().map(|&c| (key.clone(), columns[c].name.to_lowercase())));
             }
@@ -540,7 +585,7 @@ impl QueryBuilder {
 
     fn toggle_rows(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(table) = self.design.tables.get(ix) else { return };
-        let key = table.key().to_lowercase();
+        let key = card_key(table);
         if !self.expanded.remove(&key) {
             self.expanded.insert(key);
         } else {
@@ -562,9 +607,9 @@ impl QueryBuilder {
         let mut key = String::new();
         self.edit(cx, |design| {
             let ix = design.add_table(qualifier, name);
-            key = design.tables[ix].key().to_string();
+            key = card_key(&design.tables[ix]);
         });
-        self.expanded.insert(key.to_lowercase());
+        self.expanded.insert(key.clone());
         if let Some(last) = self.places.last_mut() {
             *last = place;
         }
@@ -580,18 +625,24 @@ impl QueryBuilder {
     fn join_new_tables(&mut self, cx: &mut Context<Self>) {
         let mut links = vec![];
         for key in std::mem::take(&mut self.unjoined) {
-            let Some(new) = self.design.tables.iter().position(|t| t.key() == key) else { continue };
+            let Some(new) = self.design.tables.iter().position(|t| card_key(t) == key) else { continue };
             let Some(columns) = self.columns(new, cx) else {
                 self.unjoined.push(key);
                 continue;
             };
+            if (0..self.design.tables.len()).any(|other| other != new && self.columns_pending(other, cx)) {
+                self.unjoined.push(key);
+                continue;
+            }
             for other in (0..self.design.tables.len()).filter(|&other| other != new) {
                 let Some(theirs) = self.columns(other, cx) else { continue };
-                let (name, other_name) = (&self.design.tables[new].name, &self.design.tables[other].name);
-                let out = first_key(key_pairs(&columns, other_name, &theirs));
+                let (Some(Some(here)), Some(Some(there))) = (self.found.get(new), self.found.get(other)) else {
+                    continue;
+                };
+                let out = first_key(key_pairs(&columns, here, there, &theirs));
                 let pairs: Vec<(ColumnRef, ColumnRef)> = match out.is_empty() {
                     false => out.into_iter().map(|(a, b)| (ColumnRef::new(new, a), ColumnRef::new(other, b))).collect(),
-                    true => first_key(key_pairs(&theirs, name, &columns))
+                    true => first_key(key_pairs(&theirs, there, here, &columns))
                         .into_iter()
                         .map(|(a, b)| (ColumnRef::new(other, a), ColumnRef::new(new, b)))
                         .collect(),
@@ -614,9 +665,10 @@ impl QueryBuilder {
         }
         if ix < self.places.len() {
             let place = self.places.remove(ix);
-            self.remembered.insert(self.design.tables[ix].key().to_lowercase(), place);
+            self.remembered.insert(card_key(&self.design.tables[ix]), place);
         }
         self.hovered = None;
+        self.pressed = None;
         if ix < self.found.len() {
             self.found.remove(ix);
         }
@@ -842,34 +894,43 @@ impl QueryBuilder {
         let Some(info) = columns.iter().find(|c| c.name.eq_ignore_ascii_case(&column.column)) else {
             return Mark::None;
         };
-        let other = self.design.tables.get(other).map_or("", |table| table.name.as_str());
-        match (info.is_primary, info.is_foreign && info.foreign_table.eq_ignore_ascii_case(other)) {
+        let found = |ix: usize| self.found.get(ix).and_then(Option::as_ref);
+        let points = match (found(column.table), found(other)) {
+            (Some((own, _)), Some((schema, table))) => info.references(own, schema, table),
+            _ => false,
+        };
+        match (info.is_primary, points) {
             (true, _) => Mark::One,
             (false, true) => Mark::Many,
             (false, false) => Mark::None,
         }
     }
 
-    fn card(&self, ix: usize, cards: &Cards, cx: &mut Context<Self>) -> AnyElement {
+    // What a card without columns says, and whether it's still loading.
+    fn note(&self, ix: usize, cx: &App) -> (&'static str, bool) {
+        let entry = schema::get(cx, &self.connection.id);
+        let unlisted = entry.filter(|entry| entry.schemas().is_none() && !entry.loading());
+        if self.columns_failed(ix, cx) {
+            ("queryBuilder.columnsFailed", false)
+        } else if let Some(entry) = unlisted {
+            (if entry.error().is_some() { "queryBuilder.schemaFailed" } else { "queryBuilder.disconnected" }, false)
+        } else if self.found.get(ix).is_some_and(Option::is_some) || entry.is_none_or(|entry| entry.loading()) {
+            ("queryBuilder.loading", true)
+        } else {
+            ("queryBuilder.unknownTable", false)
+        }
+    }
+
+    fn card(&self, ix: usize, cards: &Cards, labels: &Labels, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let table = &self.design.tables[ix];
         let place = self.places.get(ix).copied().unwrap_or_default();
-        let dialect = self.connection.driver.dialect();
-        let failed = self.columns_failed(ix, cx);
-        let loading = !failed
-            && (self.found.get(ix).is_some_and(Option::is_some)
-                || schema::get(cx, &self.connection.id)
-                    .is_none_or(|entry| entry.loading() || entry.schemas().is_none()));
-        let note = match (loading, failed) {
-            (true, _) => "queryBuilder.loading",
-            (false, true) => "queryBuilder.columnsFailed",
-            (false, false) => "queryBuilder.unknownTable",
-        };
+        let (note, loading) = self.note(ix, cx);
         let card = cards.get(ix).and_then(Option::as_ref);
         let rows: Vec<AnyElement> = match card {
             Some((columns, listed)) => {
                 let mut rows: Vec<AnyElement> =
-                    listed.shown.iter().map(|&c| self.column_row(ix, c, &columns[c], dialect, cx)).collect();
+                    listed.shown.iter().map(|&c| self.column_row(ix, c, &columns[c], &labels[c], cx)).collect();
                 if listed.toggle {
                     rows.push(self.more_row(ix, columns.len() - listed.shown.len(), cx));
                 }
@@ -905,6 +966,7 @@ impl QueryBuilder {
             .child(div().flex_1())
             .child(
                 er_diagram::header_button(("qb-remove", ix), Icon::new(Lucide::X))
+                    .when_some(self.card_focus.get(ix), |button, focus| button.track_focus(focus))
                     .debug_selector(move || format!("qb-remove-{ix}"))
                     .tooltip(t(cx, "queryBuilder.removeTable"))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -937,13 +999,11 @@ impl QueryBuilder {
             .border_color(if target { theme.primary.opacity(0.5) } else { theme.border })
             .bg(theme::opaque(theme.background))
             .text_size(TEXT_SM)
+            .capture_any_mouse_down(cx.listener(move |this, _: &MouseDownEvent, _, _| this.pressed = Some(ix)))
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                match (*hovered, this.hovered == Some(ix)) {
-                    (true, _) => this.hovered = Some(ix),
-                    (false, true) => this.hovered = None,
-                    (false, false) => return,
+                if er_diagram::track_hover(&mut this.hovered, ix, *hovered) {
+                    cx.notify();
                 }
-                cx.notify();
             }))
             .child(header)
             .child(er_diagram::box_body(rows))
@@ -997,7 +1057,7 @@ impl QueryBuilder {
         ix: usize,
         row: usize,
         column: &ColumnInfo,
-        dialect: Option<SqlDialect>,
+        (name, data_type): &(SharedString, SharedString),
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let target = ColumnRef::new(ix, &column.name);
@@ -1034,7 +1094,7 @@ impl QueryBuilder {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .child(column.name.clone())
+                    .child(name.clone())
                     .test_support(),
             )
             .children(badge)
@@ -1048,7 +1108,7 @@ impl QueryBuilder {
                     .truncate()
                     .text_size(TEXT_XS)
                     .text_color(theme.muted_foreground)
-                    .child(display_type(dialect, &column.data_type)),
+                    .child(data_type.clone()),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 let target = toggled.clone();
@@ -1151,6 +1211,45 @@ impl QueryBuilder {
         )
     }
 
+    // Cards near the view, and those that must hear the pointer, keep a drag or menu, or hold focus.
+    fn built(&mut self, near: Rect, cards: &Cards, window: &Window, cx: &mut Context<Self>) -> Vec<usize> {
+        let count = self.design.tables.len();
+        while self.card_focus.len() < count {
+            self.card_focus.push(cx.focus_handle());
+        }
+        let heights = card_heights(cards);
+        let kept = [
+            self.hovered,
+            self.pressed,
+            self.moving.as_ref().map(|moving| moving.ix),
+            self.linking.as_ref().map(|(from, _)| from.table),
+            self.card_focus[..count].iter().position(|focus| focus.is_focused(window)),
+        ];
+        (0..count)
+            .filter(|&ix| {
+                let place = self.places.get(ix).copied().unwrap_or_default();
+                let height = heights.get(ix).copied().unwrap_or_default();
+                let room = Rect { left: place.x, top: place.y, right: place.x + CARD_W, bottom: place.y + height };
+                near.meets(&room) || kept.contains(&Some(ix))
+            })
+            .collect()
+    }
+
+    // Kept while the column list is the same one, and dropped once no card lists it.
+    fn labels_of(&mut self, ix: usize, cards: &Cards) -> Labels {
+        let Some((columns, _)) = cards.get(ix).and_then(Option::as_ref) else { return Rc::from([]) };
+        let at = Arc::as_ptr(columns) as usize;
+        if let Some((_, labels)) = self.labels.get(&at) {
+            return labels.clone();
+        }
+        self.labels.retain(|_, (kept, _)| cards.iter().flatten().any(|(columns, _)| Arc::ptr_eq(columns, kept)));
+        let dialect = self.connection.driver.dialect();
+        let labels: Labels =
+            columns.iter().map(|c| (c.name.clone().into(), display_type(dialect, &c.data_type).into())).collect();
+        self.labels.insert(at, (columns.clone(), labels.clone()));
+        labels
+    }
+
     fn canvas_area(&mut self, cards: &Cards, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
         let rem = window.rem_size();
@@ -1203,12 +1302,21 @@ impl QueryBuilder {
         let at_hovered = |line: &&JoinLine| self.hovered.is_some_and(|card| line.ends.0 == card || line.ends.1 == card);
         let lit: Vec<Link> = curves.iter().filter(at_hovered).map(|line| line.link).collect();
         let lines: Vec<Link> = curves.into_iter().map(|line| line.link).collect();
-        let boxes: Vec<AnyElement> = (0..self.design.tables.len()).map(|ix| self.card(ix, cards, cx)).collect();
+        let built = self.viewport.visible(rem, er_diagram::CULL_SPARE).unwrap_or(Rect::ALL);
+        let boxes: Vec<AnyElement> = self
+            .built(built, cards, window, cx)
+            .into_iter()
+            .map(|ix| {
+                let labels = self.labels_of(ix, cards);
+                self.card(ix, cards, &labels, cx)
+            })
+            .collect();
         let content = div()
             .relative()
             .flex_none()
             .w(rems(width))
             .h(rems(height))
+            .child(zoom::culled(built))
             .child(
                 canvas(
                     |_, _, _| {},
@@ -1222,7 +1330,10 @@ impl QueryBuilder {
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, _| {
-                        lit.iter().for_each(|line| link::paint(line, accent, true, bounds, window))
+                        let shown = Rect::shown(bounds, window);
+                        for line in lit.iter().filter(|line| shown.meets(&line.rect())) {
+                            link::paint(line, accent, true, bounds, window);
+                        }
                     },
                 )
                 .absolute()
@@ -1241,22 +1352,11 @@ impl QueryBuilder {
                 cx.notify();
             }))
             .child(zoom::stage(zoom::zoomed(self.viewport.zoom, content)));
-        let (scroll, zoomed, dot) = (self.viewport.scroll.clone(), self.viewport.zoom, theme.border);
-        let dots = canvas(
-            |_, _, _| {},
-            move |bounds, _, window, _| er_diagram::paint_dots(bounds, scroll.offset(), zoomed, dot, window),
-        )
-        .absolute()
-        .inset_0();
         let empty = self.design.tables.is_empty() && self.problem.is_none();
-        div()
-            .relative()
+        zoom::canvas(&self.viewport, Self::viewport, theme.border, area, cx)
             .flex_1()
             .min_w_0()
             .h_full()
-            .child(dots)
-            .child(area)
-            .child(zoom::wheel_zoom(Self::viewport, cx))
             .when(empty, |el| {
                 el.child(
                     div()
@@ -1278,8 +1378,7 @@ pub(crate) fn problem_text(problem: &ImportError, sql: &str, cx: &App) -> Shared
         ImportError::NotQuery => t(cx, "queryBuilder.notQuery"),
         ImportError::Unsupported(what) => t_with(cx, "queryBuilder.unsupported", &[("what", what)]),
         ImportError::Syntax(at) => {
-            let line = sql.get(*at..).and_then(|rest| rest.lines().next()).unwrap_or_default();
-            let near: String = line.trim_end().chars().take(24).collect();
+            let near = algebra_graph::near(sql, *at);
             match near.is_empty() {
                 true => t(cx, "queryBuilder.syntaxEnd"),
                 false => t_with(cx, "queryBuilder.syntax", &[("near", &near)]),
@@ -1315,7 +1414,8 @@ fn paint_curves(
 ) {
     let rem = window.rem_size();
     let at = |(x, y): (f32, f32)| point(bounds.left() + rem * x, bounds.top() + rem * y);
-    for line in lines {
+    let shown = Rect::shown(bounds, window);
+    for line in lines.iter().filter(|line| shown.meets(&line.rect())) {
         link::paint(line, color, false, bounds, window);
     }
     if let Some((from, to)) = pending {
@@ -1328,11 +1428,17 @@ fn paint_curves(
     }
 }
 
-// Each foreign key of `from`'s columns that points at `to`: its name, the column and the one it references.
-fn key_pairs(from: &[ColumnInfo], to: &str, theirs: &[ColumnInfo]) -> Vec<(String, String, String)> {
+// Each foreign key of the columns of `from` (schema, table) that points at `to`: its name, the column and the one it
+// references.
+fn key_pairs(
+    from: &[ColumnInfo],
+    (own, _): &(String, String),
+    (schema, to): &(String, String),
+    theirs: &[ColumnInfo],
+) -> Vec<(String, String, String)> {
     let primary = theirs.iter().find(|c| c.is_primary).map(|c| c.name.clone());
     from.iter()
-        .filter(|c| c.is_foreign && c.foreign_table.eq_ignore_ascii_case(to))
+        .filter(|c| c.references(own, schema, to))
         .filter_map(|c| {
             let target = match c.foreign_column.is_empty() {
                 true => primary.clone()?,

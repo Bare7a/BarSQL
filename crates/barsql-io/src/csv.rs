@@ -21,11 +21,31 @@ pub(crate) struct Source<R> {
     eof: bool,
     consumed: u64,
     replaced: u64,
+    #[cfg(test)]
+    decoded: u64,
 }
 
 impl<R: Read> Source<R> {
     pub(crate) fn new(inner: R) -> Self {
-        Self { inner, buf: Vec::with_capacity(BUFFER_SIZE), pos: 0, eof: false, consumed: 0, replaced: 0 }
+        Self {
+            inner,
+            buf: Vec::with_capacity(BUFFER_SIZE),
+            pos: 0,
+            eof: false,
+            consumed: 0,
+            replaced: 0,
+            #[cfg(test)]
+            decoded: 0,
+        }
+    }
+
+    // Takes buffered ASCII up to a `stop` byte, short of the last three bytes so refills happen where read_char's would.
+    pub(crate) fn take_ascii_run(&mut self, stop: impl Fn(u8) -> bool) -> &str {
+        let end = if self.eof { self.buf.len() } else { self.buf.len().saturating_sub(3) }.max(self.pos);
+        let start = self.pos;
+        let len = self.buf[start..end].iter().position(|&b| !b.is_ascii() || stop(b)).unwrap_or(end - start);
+        self.pos += len;
+        std::str::from_utf8(&self.buf[start..start + len]).unwrap_or_default()
     }
 
     // Counts bytes read from `inner`, including ones still buffered.
@@ -71,6 +91,10 @@ impl<R: Read> Source<R> {
     }
 
     pub(crate) fn read_char(&mut self) -> io::Result<Option<char>> {
+        #[cfg(test)]
+        {
+            self.decoded += 1;
+        }
         let head = self.peek(4)?;
         let Some(&first) = head.first() else {
             return Ok(None);
@@ -126,11 +150,29 @@ pub struct CsvReader<R> {
     pushback: Vec<char>,
     fields: Vec<CsvField>,
     sb: String,
+    // The first record's field count.
+    width: Option<usize>,
+    // Blank lines still to hand out before the record held in `fields`.
+    blanks: usize,
+    held: bool,
 }
+
+// A one-column export writes NULL as an empty line.
+const BLANK_RECORD: &[CsvField] = &[CsvField { value: String::new(), quoted: false }];
 
 impl<R: Read> CsvReader<R> {
     pub(crate) fn from_source(src: Source<R>, comma: char, trim: bool) -> Self {
-        Self { src, comma, trim, pushback: Vec::new(), fields: Vec::new(), sb: String::new() }
+        Self {
+            src,
+            comma,
+            trim,
+            pushback: Vec::new(),
+            fields: Vec::new(),
+            sb: String::new(),
+            width: None,
+            blanks: 0,
+            held: false,
+        }
     }
 
     pub fn comma(&self) -> char {
@@ -146,15 +188,29 @@ impl<R: Read> CsvReader<R> {
         self.src.replaced()
     }
 
-    // Skips blank lines.
+    // Skips blank lines, except between the records of a one-column file, where they're empty fields.
     pub fn read(&mut self) -> io::Result<Option<&[CsvField]>> {
+        if self.blanks > 0 {
+            self.blanks -= 1;
+            return Ok(Some(BLANK_RECORD));
+        }
+        if std::mem::take(&mut self.held) {
+            return Ok(Some(&self.fields));
+        }
+        let mut blanks = 0;
         loop {
             match self.read_record()? {
                 None => return Ok(None),
-                Some(true) => continue,
-                Some(false) => return Ok(Some(&self.fields)),
+                Some(true) => blanks += 1,
+                Some(false) => break,
             }
         }
+        if self.width == Some(1) && blanks > 0 {
+            (self.blanks, self.held) = (blanks - 1, true);
+            return Ok(Some(BLANK_RECORD));
+        }
+        self.width.get_or_insert(self.fields.len());
+        Ok(Some(&self.fields))
     }
 
     // Some(blank) for a record, None at the end.
@@ -210,6 +266,9 @@ impl<R: Read> CsvReader<R> {
 
     fn read_quoted(&mut self) -> io::Result<bool> {
         loop {
+            if self.pushback.is_empty() {
+                self.sb.push_str(self.src.take_ascii_run(|b| b == b'"' || b == b'\r'));
+            }
             // An unterminated quote ends the field rather than failing.
             let Some(c) = self.read_char()? else { return Ok(true) };
             if c != '"' {
@@ -244,6 +303,14 @@ impl<R: Read> CsvReader<R> {
     fn read_bare(&mut self, first_field: bool) -> io::Result<(bool, bool)> {
         let mut empty = true;
         loop {
+            if self.pushback.is_empty() {
+                let comma = self.comma;
+                let run = self.src.take_ascii_run(|b| b == b'\n' || b == b'\r' || char::from(b) == comma);
+                if !run.is_empty() {
+                    self.sb.push_str(run);
+                    empty = false;
+                }
+            }
             let Some(c) = self.read_char()? else { return Ok((true, false)) };
             if c == self.comma {
                 return Ok((false, false));
@@ -299,6 +366,25 @@ mod tests {
             got,
             [("a", false), ("", false), ("", true), ("  \"x\" ", false), ("y", true)].map(|(v, q)| (v.to_string(), q))
         );
+    }
+
+    #[test]
+    fn blank_lines_inside_a_one_column_file_are_empty_records() {
+        let values = |input: &[u8]| -> Vec<Vec<String>> { read_all(input).iter().map(|r| csv_values(r)).collect() };
+        assert_eq!(values(b"\nv\n1\n\n2\r\n\r\n\n3\n\n"), [["v"], ["1"], [""], ["2"], [""], [""], ["3"]]);
+        assert_eq!(values(b"a,b\n\n1,2\n\n"), [["a", "b"], ["1", "2"]], "wider files still skip them");
+    }
+
+    #[test]
+    fn ascii_runs_are_read_without_decoding_each_char() {
+        let long = "x".repeat(150_000);
+        let input = format!("{long},\"{long}\"\"q\r\ny\",é{long}\r\nend\r");
+        let mut reader = CsvReader::from_source(Source::new(input.as_bytes()), ',', false);
+        let values: Vec<String> = csv_values(reader.read().unwrap().unwrap());
+        assert_eq!(values, [long.clone(), format!("{long}\"q\ny"), format!("é{long}")]);
+        assert_eq!(csv_values(reader.read().unwrap().unwrap()), ["end"]);
+        assert!(reader.read().unwrap().is_none());
+        assert!(reader.src.decoded < 100, "{} chars decoded one at a time", reader.src.decoded);
     }
 
     #[test]

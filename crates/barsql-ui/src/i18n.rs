@@ -394,6 +394,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn every_key_is_referenced_in_the_sources() {
+        // Keys built at run time, and `editor.sql.*`, which barsql-sql's SqlLabels reads by its last segment.
+        const BUILT: [&str; 20] = [
+            "algebra.ops.",
+            "editor.sql.",
+            "import.type.",
+            "queryBuilder.join.",
+            "results.planMetric.",
+            "results.planNote.",
+            "schemaChange.",
+            "shortcuts.categories.",
+            "shortcuts.items.",
+            "sidebar.badge.",
+            "sidebar.empty.",
+            "sidebar.group.",
+            "status.stat.",
+            "structure.action.",
+            "structure.addRow.",
+            "structure.problem.",
+            "systemViews.",
+            "theme.problems.",
+            "update.lastFailure.",
+            "update.stage.",
+        ];
+        fn sources(dir: &std::path::Path, out: &mut String) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    sources(&path, out);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    out.push_str(&std::fs::read_to_string(&path).unwrap());
+                }
+            }
+        }
+        let mut text = String::new();
+        sources(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".."), &mut text);
+        let words: std::collections::HashSet<&str> =
+            text.split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_').collect();
+        let mut unused: Vec<String> = LANGUAGES
+            .iter()
+            .flat_map(|(lang, _)| I18n::new(lang).strings.into_keys())
+            .map(|key| key.strip_suffix("_one").or_else(|| key.strip_suffix("_other")).unwrap_or(&key).to_string())
+            .filter(|key| !BUILT.iter().any(|prefix| key.starts_with(prefix)) && !words.contains(key.as_str()))
+            .collect();
+        unused.sort_unstable();
+        unused.dedup();
+        assert!(unused.is_empty(), "never read, remove them from every locale file: {unused:?}");
+    }
+
     // A warning's hint line would read as one more notice.
     #[test]
     fn the_hint_label_differs_from_the_notice_level() {

@@ -90,6 +90,17 @@ fn skipped_gaps_are_only_whitespace() {
 }
 
 #[test]
+fn non_ascii_letters_stay_inside_identifiers() {
+    fn texts(sql: &str) -> Vec<(TokenKind, &str)> {
+        tokenize(sql, None).into_iter().map(|t| (t.kind, t.text)).collect()
+    }
+    use TokenKind::*;
+    assert_eq!(texts("FROM año"), [(Ident, "FROM"), (Ident, "año")]);
+    assert_eq!(texts("заказы.id\u{a0}表"), [(Ident, "заказы"), (Punct, "."), (Ident, "id"), (Ident, "表")]);
+    assert_eq!(texts("café_1,x"), [(Ident, "café_1"), (Punct, ","), (Ident, "x")]);
+}
+
+#[test]
 fn quote_ident_follows_the_driver() {
     assert_eq!(quote_ident(&DriverType::Postgres, "users"), "\"users\"");
     assert_eq!(quote_ident(&DriverType::Sqlite, "users"), "\"users\"");

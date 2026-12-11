@@ -194,7 +194,7 @@ impl ImportDialog {
                     .debug_selector(|| "import-existing-table".into())
                     .disabled(running)
                     .select_menu(window, cx, move |mut menu: PopupMenu, _, _| {
-                        for table in tables.clone() {
+                        for table in tables.iter().cloned() {
                             let this = this.clone();
                             let checked = table == current;
                             menu = menu.item(PopupMenuItem::new(table.clone()).checked(checked).on_click(

@@ -55,18 +55,21 @@ pub fn single_statement(driver: &DriverType, sql: &str) -> Result<String, String
     }
 }
 
-static PG_EXPLAIN_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?is)^explain[\t\n\f\r ]*(?:\(.*?\)[\t\n\f\r ]*)?(?:analyze[\t\n\f\r ]+)?(?:verbose[\t\n\f\r ]+)?")
-        .unwrap()
-});
-static MYSQL_EXPLAIN_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+// Legacy Postgres options come in this order only: EXPLAIN [ANALYZE] [VERBOSE].
+static PG_EXPLAIN_HEAD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?is)^(?:explain|analyze)[\t\n\f\r ]+(?:analyze[\t\n\f\r ]+)?(?:format[\t\n\f\r ]*=[\t\n\f\r ]*[0-9A-Za-z_]+[\t\n\f\r ]+)?",
+        r"(?is)^explain[\t\n\f\r ]*(?:\(([^)]*)\)[\t\n\f\r ]*)?((?:analyze[\t\n\f\r ]+)?(?:verbose[\t\n\f\r ]+)?)",
     )
     .unwrap()
 });
-static SQLITE_EXPLAIN_PREFIX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?is)^explain[\t\n\f\r ]+(?:query[\t\n\f\r ]+plan[\t\n\f\r ]+)?").unwrap());
+static MYSQL_EXPLAIN_HEAD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?is)^(explain|analyze)[\t\n\f\r ]+(analyze[\t\n\f\r ]+)?(?:format[\t\n\f\r ]*=[\t\n\f\r ]*([0-9A-Za-z_]+)[\t\n\f\r ]+)?",
+    )
+    .unwrap()
+});
+static SQLITE_EXPLAIN_HEAD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)^explain[\t\n\f\r ]+(query[\t\n\f\r ]+plan[\t\n\f\r ]+)?").unwrap());
 // EXPLAIN [kind] [setting = value, ...]. The kinds other than PLAN show something other than a plan.
 static CLICKHOUSE_EXPLAIN_HEAD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -78,9 +81,9 @@ static CLICKHOUSE_EXPLAIN_HEAD: LazyLock<Regex> = LazyLock::new(|| {
 // Explaining an EXPLAIN plans the inner statement instead of nesting a second EXPLAIN.
 fn strip_explain_prefix<'a>(driver: &DriverType, stmt: &'a str) -> &'a str {
     let re = match driver.dialect() {
-        Some(SqlDialect::Postgres) => &*PG_EXPLAIN_PREFIX,
-        Some(SqlDialect::MySql) => &*MYSQL_EXPLAIN_PREFIX,
-        Some(SqlDialect::Sqlite) => &*SQLITE_EXPLAIN_PREFIX,
+        Some(SqlDialect::Postgres) => &*PG_EXPLAIN_HEAD,
+        Some(SqlDialect::MySql) => &*MYSQL_EXPLAIN_HEAD,
+        Some(SqlDialect::Sqlite) => &*SQLITE_EXPLAIN_HEAD,
         Some(SqlDialect::ClickHouse) => &*CLICKHOUSE_EXPLAIN_HEAD,
         Some(SqlDialect::TSql) | None => return stmt,
     };
@@ -119,24 +122,14 @@ struct ExplainIntent {
     inner: String,
     // SQLite's bare EXPLAIN dumps bytecode, not a plan.
     query_plan: bool,
+    // Postgres's options as typed, which a re-run as JSON keeps.
+    options: Vec<String>,
 }
 
-static PG_EXPLAIN_HEAD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?is)^explain[\t\n\f\r ]*(?:\(([^)]*)\)[\t\n\f\r ]*)?((?:(?:analyze|verbose)[\t\n\f\r ]+)*)").unwrap()
-});
 static PG_ANALYZE_OPTION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)(?-u:\b)analyze(?-u:\b)(?:[\t\n\f\r ]+([0-9A-Za-z_]+))?").unwrap());
 static PG_FORMAT_OPTION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)(?-u:\b)format[\t\n\f\r ]+([0-9A-Za-z_]+)").unwrap());
-static MYSQL_EXPLAIN_HEAD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?is)^(explain|analyze)[\t\n\f\r ]+(analyze[\t\n\f\r ]+)?(?:format[\t\n\f\r ]*=[\t\n\f\r ]*([0-9A-Za-z_]+)[\t\n\f\r ]+)?",
-    )
-    .unwrap()
-});
-static SQLITE_EXPLAIN_HEAD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?is)^explain[\t\n\f\r ]+(query[\t\n\f\r ]+plan[\t\n\f\r ]+)?").unwrap());
-
 fn is_falsey(word: &str) -> bool {
     matches!(word.to_lowercase().as_str(), "false" | "off" | "0")
 }
@@ -154,11 +147,16 @@ fn parse_explain_intent(driver: &DriverType, stmt: &str) -> Option<ExplainIntent
                 if let Some(format) = PG_FORMAT_OPTION.captures(options) {
                     intent.format = format[1].to_lowercase();
                 }
+                intent.options =
+                    options.split(',').map(|o| o.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+                intent.options.retain(|o| !o.is_empty());
             }
             // Legacy syntax without parentheses, e.g. EXPLAIN ANALYZE VERBOSE <stmt>.
-            if caps.get(2).is_some_and(|m| m.as_str().to_lowercase().contains("analyze")) {
+            let legacy = caps.get(2).map_or("", |m| m.as_str());
+            if legacy.to_lowercase().contains("analyze") {
                 intent.analyze = true;
             }
+            intent.options.extend(legacy.split_whitespace().map(to_upper));
             Some(intent)
         }
         Some(SqlDialect::MySql) => {
@@ -167,7 +165,7 @@ fn parse_explain_intent(driver: &DriverType, stmt: &str) -> Option<ExplainIntent
                 analyze: caps[1].eq_ignore_ascii_case("analyze") || caps.get(2).is_some(),
                 format: caps.get(3).map_or(String::new(), |m| m.as_str().to_lowercase()),
                 inner: stmt[caps.get(0)?.end()..].trim().to_string(),
-                query_plan: false,
+                ..Default::default()
             })
         }
         Some(SqlDialect::Sqlite) => {
@@ -206,9 +204,18 @@ pub fn detect_plan_request(driver: &DriverType, stmt: &str) -> Option<PlanReques
     match dialect {
         Some(SqlDialect::Postgres) => match intent.format.as_str() {
             "json" => Some(PlanRequest { sql: stmt.to_string(), analyze: intent.analyze }),
-            "" => build_explain_sql(driver, ServerVersion::default(), &intent.inner, intent.analyze)
-                .ok()
-                .map(|sql| PlanRequest { sql, analyze: intent.analyze }),
+            "" => {
+                let inner = intent.inner.strip_suffix(';').unwrap_or(&intent.inner).trim();
+                let mut options = intent.options.clone();
+                let named = |name: &str| {
+                    options.iter().any(|o| o.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case(name)))
+                };
+                if intent.analyze && !named("buffers") {
+                    options.push("BUFFERS".into());
+                }
+                options.push("FORMAT JSON".into());
+                Some(PlanRequest { sql: format!("EXPLAIN ({}) {inner}", options.join(", ")), analyze: intent.analyze })
+            }
             _ => None,
         },
         Some(SqlDialect::MySql) => match intent.format.as_str() {

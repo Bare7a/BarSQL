@@ -259,6 +259,11 @@ fn items_find_their_aliases() {
     let none = |sql: &str, dialect| assert!(aliases(sql, dialect).iter().all(Option::is_none), "{sql}");
     none("SELECT INTERVAL '1' DAY, ts AT TIME ZONE 'UTC', a IS DISTINCT FROM b, BINARY c FROM t", Postgres);
     none("SELECT now() - INTERVAL 1 DAY, DATE '2024-01-01', 'a' 'b' FROM t", MySql);
+    none("SELECT now() - INTERVAL ttl SECOND, d + INTERVAL (a + 1) DAY_HOUR FROM t", MySql);
+    assert_eq!(
+        aliases("SELECT now() - INTERVAL ttl SECOND s, date_add(d, INTERVAL 1 DAY) day FROM t", MySql),
+        [Some("s".into()), Some("day".into())]
+    );
     assert_eq!(
         aliases("SELECT x::double precision AS d, y::character varying z, name 'Label' FROM t", MySql),
         [Some("d".into()), Some("z".into()), Some("Label".into())]
@@ -414,4 +419,12 @@ fn nesting_stops_at_an_error_before_the_stack_does() {
     assert!(matches!(parse_query(&deep, Postgres), Err(ParseError::Syntax { expected: "a smaller query", .. })));
     let unions = vec!["SELECT 1"; 1002].join(" UNION ");
     assert!(matches!(parse_query(&unions, Postgres), Err(ParseError::Syntax { expected: "a smaller query", .. })));
+    for link in [" JOIN ", ", "] {
+        let chain = |n: usize| format!("SELECT * FROM {}", vec!["t"; n].join(link));
+        assert!(parse_query(&chain(1000), Postgres).is_ok(), "{link}");
+        let long = parse_query(&chain(1002), Postgres);
+        assert!(matches!(long, Err(ParseError::Syntax { expected: "a smaller query", .. })), "{link}");
+    }
+    let mixed = format!("{} UNION SELECT * FROM {}", vec!["SELECT 1"; 600].join(" UNION "), vec!["t"; 600].join(", "));
+    assert!(matches!(parse_query(&mixed, Postgres), Err(ParseError::Syntax { expected: "a smaller query", .. })));
 }

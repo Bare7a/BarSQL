@@ -8,20 +8,23 @@ mod tests;
 mod tsv;
 mod types;
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use barsql_core::{ConnectionConfig, DriverType, QueryError, Value};
 use barsql_sql::lang::tokens::{TokenKind, tokenize};
 use barsql_sql::{quote_ident, strip_leading_comments, to_upper};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use url::form_urlencoded;
 
-use crate::event::{ScriptEvent, Sink, StatementResult, emit_notes};
-use crate::http::{HttpClient, Origin, Request, Response};
-use crate::script::{self, Buffered, StatementRun, StatementRunner, summary_for_exec, summary_for_rows};
+use crate::event::{Sink, Streaming};
+use crate::http::{HttpClient, HttpError, Origin, Request, Response};
+use crate::script::{self, Buffered, StatementRun, StatementRunner};
 use crate::ssh::{SshOptions, TunnelSlot};
 use crate::tls::{TlsMode, http_client_config};
-use crate::{Cancel, ChunkBuilder, ColumnMeta};
+use crate::{Cancel, ColumnMeta};
 
 const CH: DriverType = DriverType::ClickHouse;
 const MAX_LINE: usize = 256 * 1024 * 1024;
@@ -61,7 +64,7 @@ impl ChOptions {
         let or = |value: &str, default: &str| if value.is_empty() { default.to_string() } else { value.to_string() };
         Ok(Self {
             host: cfg.host.clone(),
-            port: crate::postgres::port_or(cfg.port, default_port)?,
+            port: crate::engine::port_or(cfg.port, default_port)?,
             tls,
             user: or(&cfg.username, "default"),
             password: cfg.password.clone(),
@@ -88,6 +91,8 @@ struct Call<'a> {
     session: Option<(&'a str, bool)>,
     // `{name:Type}` placeholders.
     params: &'a [(&'a str, &'a str)],
+    // The app's own reads and the session's USE, but never the user's statements.
+    replayable: bool,
 }
 
 impl ChEngine {
@@ -168,17 +173,19 @@ impl ChEngine {
             }
         }
         for (name, value) in call.params {
-            query.append_pair(&format!("param_{name}"), value);
+            query.append_pair(&format!("param_{name}"), &tsv::escape(value));
         }
         format!("/?{}", query.finish())
     }
 
     async fn send(&self, call: &Call<'_>) -> Result<Response, QueryError> {
         let target = self.target(call);
-        let req = Request::post(&target, call.sql.as_bytes())
+        let mut req = Request::post(&target, call.sql.as_bytes())
             .header("User-Agent", concat!("BarSQL/", env!("CARGO_PKG_VERSION")))
-            .header("X-ClickHouse-User", self.options.user.clone())
-            .header("X-ClickHouse-Key", self.options.password.clone());
+            .replayable(call.replayable);
+        for (name, value) in credentials(&self.options.user, &self.options.password) {
+            req = req.header(name, value);
+        }
         let mut res = self.client.send(&req).await?;
         if res.status != 200 {
             let code = res.header("X-ClickHouse-Exception-Code").map(str::to_string);
@@ -191,17 +198,18 @@ impl ChEngine {
     // Every row of one statement, without a session. For the catalog and other reads of the app's own.
     async fn rows(&self, sql: &str, params: &[(&str, &str)]) -> Result<Vec<Vec<Option<String>>>, QueryError> {
         let query_id = uuid::Uuid::new_v4().to_string();
-        let mut res = self.send(&Call { sql, query_id: &query_id, session: None, params }).await?;
+        let mut res = self.send(&Call { sql, query_id: &query_id, session: None, params, replayable: true }).await?;
+        let mut body = Body::new(&mut res);
         // Names, then types.
         for _ in 0..2 {
-            if res.next_line(MAX_LINE).await?.is_none() {
+            if body.next().await?.is_none() {
                 return Ok(Vec::new());
             }
         }
         let mut rows = Vec::new();
-        while let Some(line) = res.next_line(MAX_LINE).await? {
-            if tsv::opens_exception(&line) {
-                return Err(exception(&mut res, sql).await);
+        while let Some(line) = body.next().await? {
+            if body.opens_exception(&line).await? {
+                return Err(exception(&mut body, sql).await);
             }
             rows.push(tsv::text_fields(&line));
         }
@@ -210,13 +218,14 @@ impl ChEngine {
 
     // /ping answers without running a query, so it adds nothing to the server's query log.
     pub async fn round_trip(&self) -> Result<Duration, QueryError> {
-        Ok(self.client.time(&Request::get("/ping"), MAX_ERROR).await?)
+        Ok(self.client.time(&Request::get("/ping").replayable(true), MAX_ERROR).await?)
     }
 
     // A statement of the app's own that returns nothing, like KILL QUERY.
     async fn execute(&self, sql: &str) -> Result<(), QueryError> {
         let query_id = uuid::Uuid::new_v4().to_string();
-        let mut res = self.send(&Call { sql, query_id: &query_id, session: None, params: &[] }).await?;
+        let call = Call { sql, query_id: &query_id, session: None, params: &[], replayable: true };
+        let mut res = self.send(&call).await?;
         res.read_to_end(MAX_ERROR).await?;
         Ok(())
     }
@@ -231,10 +240,103 @@ impl ChEngine {
     }
 }
 
+// Basic keeps a password's edge spaces but can't carry a colon in the user name. The server refuses both at once.
+fn credentials(user: &str, password: &str) -> Vec<(&'static str, String)> {
+    if user.contains(':') {
+        return vec![("X-ClickHouse-User", user.to_string()), ("X-ClickHouse-Key", password.to_string())];
+    }
+    vec![("Authorization", format!("Basic {}", STANDARD.encode(format!("{user}:{password}"))))]
+}
+
+// A response's lines, with room to look ahead.
+struct Body<'r> {
+    res: &'r mut Response,
+    ahead: VecDeque<Vec<u8>>,
+}
+
+impl<'r> Body<'r> {
+    fn new(res: &'r mut Response) -> Self {
+        Self { res, ahead: VecDeque::new() }
+    }
+
+    async fn next(&mut self) -> Result<Option<Vec<u8>>, HttpError> {
+        match self.ahead.pop_front() {
+            Some(line) => Ok(Some(line)),
+            None => self.res.next_line(MAX_LINE).await,
+        }
+    }
+
+    async fn opens_exception(&mut self, line: &[u8]) -> Result<bool, HttpError> {
+        if !tsv::opens_exception(line) {
+            return Ok(false);
+        }
+        let Some(next) = self.next().await? else { return Ok(false) };
+        let opens = next == tsv::EXCEPTION_MARKER;
+        self.ahead.push_front(next);
+        Ok(opens)
+    }
+
+    fn give_back(&mut self, lines: Vec<Vec<u8>>) {
+        for line in lines.into_iter().rev() {
+            self.ahead.push_front(line);
+        }
+    }
+
+    // Servers before exception tags ended the body with the error. In one column it must look like one and end it.
+    async fn old_exception(&mut self, line: &[u8], width: usize, sql: &str) -> Option<QueryError> {
+        if !line.starts_with(b"Code: ") {
+            return None;
+        }
+        let mut message = String::from_utf8_lossy(line).into_owned();
+        let mut read = Vec::new();
+        let mut failure = None;
+        if width == 1 {
+            let mut size = line.len();
+            loop {
+                match self.next().await {
+                    Ok(Some(more)) => {
+                        size += more.len() + 1;
+                        read.push(more);
+                        if size > MAX_ERROR {
+                            self.give_back(read);
+                            return None;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+            }
+            for more in &read {
+                message.push('\n');
+                message.push_str(&String::from_utf8_lossy(more));
+            }
+            let text = message.trim_end();
+            if !(text.contains("DB::Exception") && text.contains(" (version ") && text.ends_with(')')) {
+                if let Some(error) = failure {
+                    return Some(error.into());
+                }
+                self.give_back(read);
+                return None;
+            }
+        } else if tsv::fields(line).len() != width {
+            while let Ok(Some(more)) = self.next().await {
+                message.push('\n');
+                message.push_str(&String::from_utf8_lossy(&more));
+            }
+        } else {
+            return None;
+        }
+        Some(ch_error(None, &message, sql))
+    }
+}
+
 // Reads the rest of the body for the message an exception block carries.
-async fn exception(res: &mut Response, sql: &str) -> QueryError {
+async fn exception(body: &mut Body<'_>, sql: &str) -> QueryError {
     let mut lines = Vec::new();
-    while let Ok(Some(line)) = res.next_line(MAX_LINE).await {
+    while let Ok(Some(line)) = body.next().await {
         lines.push(line);
     }
     let message = tsv::exception_message(lines.iter().map(Vec::as_slice));
@@ -355,71 +457,6 @@ pub struct ChSession {
     notes: Vec<String>,
 }
 
-// One statement's result as it streams in.
-struct Streaming<'s> {
-    index: usize,
-    stmt: &'s str,
-    batch_rows: usize,
-    sink: &'s Sink,
-    started: Instant,
-    columns: Option<Arc<[ColumnMeta]>>,
-    kinds: Vec<types::Kind>,
-    builder: ChunkBuilder,
-    rows: usize,
-}
-
-impl Streaming<'_> {
-    async fn begin(&mut self, columns: Vec<ColumnMeta>) {
-        self.kinds = columns.iter().map(|c| types::kind(&c.type_name)).collect();
-        self.builder = ChunkBuilder::new(columns.len(), self.batch_rows.min(1024));
-        let columns: Arc<[ColumnMeta]> = columns.into();
-        let _ = self
-            .sink
-            .send(ScriptEvent::Meta { result_index: self.index, columns: columns.clone(), statement: self.stmt.into() })
-            .await;
-        self.columns = Some(columns);
-    }
-
-    async fn row(&mut self, fields: &[Option<Vec<u8>>]) {
-        for (i, kind) in self.kinds.iter().enumerate() {
-            types::push(*kind, fields.get(i).and_then(|f| f.as_deref()), &mut self.builder);
-        }
-        self.builder.end_row();
-        self.rows += 1;
-        if self.builder.rows() >= self.batch_rows {
-            self.flush().await;
-        }
-    }
-
-    async fn flush(&mut self) {
-        if self.builder.is_empty() {
-            return;
-        }
-        let width = self.kinds.len();
-        let full = std::mem::replace(&mut self.builder, ChunkBuilder::new(width, self.batch_rows.min(1024)));
-        let _ = self.sink.send(ScriptEvent::Rows { result_index: self.index, chunk: Arc::new(full.finish()) }).await;
-    }
-
-    async fn end(&mut self, written: u64, notes: Vec<String>, error: Option<QueryError>) -> StatementRun {
-        self.flush().await;
-        let summary = match &self.columns {
-            Some(columns) => Some(summary_for_rows(columns, self.rows, self.started)),
-            None if error.is_none() => Some(summary_for_exec(written, self.started)),
-            None => None,
-        };
-        emit_notes(self.sink, self.index, notes).await;
-        let result = StatementResult {
-            result_index: self.index,
-            statement: self.stmt.into(),
-            summary,
-            error: error.clone(),
-            ..Default::default()
-        };
-        let _ = self.sink.send(ScriptEvent::Result(Box::new(result))).await;
-        StatementRun { sets: 1, error }
-    }
-}
-
 impl ChSession {
     pub fn is_broken(&self) -> bool {
         false
@@ -471,9 +508,10 @@ impl ChSession {
     // Sends in the tab's session, opening a new one when the server dropped it or another statement holds it.
     async fn send(&mut self, sql: &str, query_id: &str) -> Result<Response, QueryError> {
         let waiting = Instant::now();
+        let mut renewed = false;
         loop {
             if self.stateless {
-                return self.engine.send(&Call { sql, query_id, session: None, params: &[] }).await;
+                return self.engine.send(&Call { sql, query_id, session: None, params: &[], replayable: false }).await;
             }
             let id = self.session.get_or_insert_with(|| uuid::Uuid::new_v4().to_string()).clone();
             // A request's database lasts for that request only, so a new session starts with USE. After that the
@@ -481,14 +519,22 @@ impl ChSession {
             if !self.started {
                 let database = format!("USE {}", quote_ident(&CH, &self.engine.options.database));
                 let start_id = uuid::Uuid::new_v4().to_string();
-                let start = Call { sql: &database, query_id: &start_id, session: Some((&id, false)), params: &[] };
+                let start = Call {
+                    sql: &database,
+                    query_id: &start_id,
+                    session: Some((&id, false)),
+                    params: &[],
+                    replayable: true,
+                };
                 self.engine.send(&start).await?.read_to_end(MAX_ERROR).await?;
                 self.started = true;
             }
-            let call = Call { sql, query_id, session: Some((&id, true)), params: &[] };
+            let call = Call { sql, query_id, session: Some((&id, true)), params: &[], replayable: false };
             match self.engine.send(&call).await {
                 Ok(res) => return Ok(res),
-                Err(error) if error.code == SESSION_NOT_FOUND && self.started => {
+                // Once only: replicas behind a balancer that isn't sticky never find the session.
+                Err(error) if error.code == SESSION_NOT_FOUND && !renewed => {
+                    renewed = true;
                     self.drop_session("The server had ended this tab's session, so the statement ran in a new one.");
                 }
                 Err(error) if error.code == SESSION_IS_LOCKED && waiting.elapsed() < LOCKED_WAIT => {
@@ -513,70 +559,74 @@ impl ChSession {
         }
     }
 
-    async fn execute(&mut self, out: &mut Streaming<'_>, query_id: &str) -> StatementRun {
+    async fn execute(&mut self, out: &mut Streaming<'_, types::Kind>, query_id: &str) -> StatementRun {
+        let kind = |c: &ColumnMeta| types::kind(&c.type_name);
         let mut res = match self.send(out.stmt, query_id).await {
             Ok(res) => res,
             Err(error) => return out.end(0, std::mem::take(&mut self.notes), Some(error)).await,
         };
         let notes = std::mem::take(&mut self.notes);
         let written = written_rows(&res);
-        let failed = |error: crate::http::HttpError| Some(QueryError::from(error));
-        if let Some(format) = output_format(out.stmt) {
-            out.begin(vec![ColumnMeta { name: format, type_name: "String".into(), ..Default::default() }]).await;
-            loop {
-                match res.next_line(MAX_LINE).await {
-                    Ok(Some(line)) if tsv::opens_exception(&line) => {
-                        let error = exception(&mut res, out.stmt).await;
-                        return out.end(written, notes, Some(error)).await;
-                    }
-                    Ok(Some(line)) => out.row(&[Some(line)]).await,
-                    Ok(None) => return out.end(written, notes, None).await,
-                    Err(error) => return out.end(written, notes, failed(error)).await,
-                }
-            }
-        }
-        let names = match res.next_line(MAX_LINE).await {
-            Ok(Some(names)) => names,
-            // A statement without rows answers with an empty body.
-            Ok(None) => return out.end(written, notes, None).await,
-            Err(error) => return out.end(written, notes, failed(error)).await,
-        };
-        let types = match res.next_line(MAX_LINE).await {
-            Ok(types) => types.unwrap_or_default(),
-            Err(error) => return out.end(written, notes, failed(error)).await,
-        };
-        let columns: Vec<ColumnMeta> = tsv::text_fields(&names)
-            .into_iter()
-            .zip(tsv::text_fields(&types).into_iter().chain(std::iter::repeat(None)))
-            .map(|(name, type_name)| ColumnMeta {
-                name: name.unwrap_or_default(),
-                type_name: type_name.unwrap_or_default(),
-                ..Default::default()
-            })
-            .collect();
-        let width = columns.len();
-        out.begin(columns).await;
-        loop {
-            match res.next_line(MAX_LINE).await {
-                Ok(Some(line)) if tsv::opens_exception(&line) => {
-                    let error = exception(&mut res, out.stmt).await;
-                    return out.end(written, notes, Some(error)).await;
-                }
-                // Servers before exception tags wrote the error in as a line of its own.
-                Ok(Some(line)) if line.starts_with(b"Code: ") && tsv::fields(&line).len() != width => {
-                    let mut message = String::from_utf8_lossy(&line).into_owned();
-                    while let Ok(Some(more)) = res.next_line(MAX_LINE).await {
-                        message.push('\n');
-                        message.push_str(&String::from_utf8_lossy(&more));
-                    }
-                    return out.end(written, notes, Some(ch_error(None, &message, out.stmt))).await;
-                }
-                Ok(Some(line)) => out.row(&tsv::fields(&line)).await,
+        let failed = |error: HttpError| Some(QueryError::from(error));
+        let mut body = Body::new(&mut res);
+        let raw = output_format(out.stmt);
+        if let Some(format) = &raw {
+            out.begin(
+                vec![ColumnMeta { name: format.clone(), type_name: "String".into(), ..Default::default() }],
+                kind,
+            )
+            .await;
+        } else {
+            let names = match body.next().await {
+                Ok(Some(names)) => names,
+                // A statement without rows answers with an empty body.
                 Ok(None) => return out.end(written, notes, None).await,
                 Err(error) => return out.end(written, notes, failed(error)).await,
+            };
+            let types = match body.next().await {
+                Ok(types) => types.unwrap_or_default(),
+                Err(error) => return out.end(written, notes, failed(error)).await,
+            };
+            let columns: Vec<ColumnMeta> = tsv::text_fields(&names)
+                .into_iter()
+                .zip(tsv::text_fields(&types).into_iter().chain(std::iter::repeat(None)))
+                .map(|(name, type_name)| ColumnMeta {
+                    name: name.unwrap_or_default(),
+                    type_name: type_name.unwrap_or_default(),
+                    ..Default::default()
+                })
+                .collect();
+            out.begin(columns, kind).await;
+        }
+        let width = out.width();
+        loop {
+            let line = match body.next().await {
+                Ok(Some(line)) => line,
+                Ok(None) => return out.end(written, notes, None).await,
+                Err(error) => return out.end(written, notes, failed(error)).await,
+            };
+            match body.opens_exception(&line).await {
+                Ok(true) => {
+                    let error = exception(&mut body, out.stmt).await;
+                    return out.end(written, notes, Some(error)).await;
+                }
+                Ok(false) => {}
+                Err(error) => return out.end(written, notes, failed(error)).await,
+            }
+            if let Some(error) = body.old_exception(&line, width, out.stmt).await {
+                return out.end(written, notes, Some(error)).await;
+            }
+            if raw.is_some() {
+                row(out, &[Some(line)]).await;
+            } else {
+                row(out, &tsv::fields(&line)).await;
             }
         }
     }
+}
+
+async fn row(out: &mut Streaming<'_, types::Kind>, fields: &[Option<Vec<u8>>]) {
+    out.row(|i, kind, builder| types::push(*kind, fields.get(i).and_then(|f| f.as_deref()), builder)).await;
 }
 
 impl StatementRunner for ChSession {
@@ -593,17 +643,7 @@ impl StatementRunner for ChSession {
         sink: &Sink,
         cancel: &Cancel,
     ) -> StatementRun {
-        let mut out = Streaming {
-            index: first_index,
-            stmt,
-            batch_rows,
-            sink,
-            started: Instant::now(),
-            columns: None,
-            kinds: Vec::new(),
-            builder: ChunkBuilder::new(0, 1),
-            rows: 0,
-        };
+        let mut out = Streaming::new(first_index, stmt, batch_rows, sink);
         if cancel.is_cancelled() {
             return out.end(0, Vec::new(), Some(QueryError::cancelled())).await;
         }

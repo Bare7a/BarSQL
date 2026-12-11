@@ -17,7 +17,7 @@ pub use export::{
     DEFAULT_TABLE, EXPORT_FORMATS, ExportChunk, ExportFormat, Exporter, export_to_string, is_space, restringify_json,
     sql_literal,
 };
-pub use format::{format_query, format_sql};
+pub use format::format_query;
 pub use json_import::{JsonCell, JsonError, JsonReader, JsonShape, count_json_rows, json_cell, preview_json};
-pub use row_json::{RowField, StagedCells, flag, match_ranges, row_fields, row_json, shown_cell, typed};
+pub use row_json::{RowField, RowValues, StagedCells, flag, match_ranges, row_fields, row_json, shown_cell, typed};
 pub use write::{WriteOutcome, write_chunks};

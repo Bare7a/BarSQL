@@ -17,7 +17,16 @@ pub(crate) struct Timestamp {
 
 impl Timestamp {
     fn civil(self) -> Option<DateTime> {
-        DateTime::new(self.year as i16, self.month, self.day, self.hour, self.minute, self.second, self.nanos).ok()
+        DateTime::new(
+            i16::try_from(self.year).ok()?,
+            self.month,
+            self.day,
+            self.hour,
+            self.minute,
+            self.second,
+            self.nanos,
+        )
+        .ok()
     }
 
     pub(crate) fn in_zone(self, zone: &TimeZone) -> Option<(Timestamp, i32)> {
@@ -129,4 +138,18 @@ pub(crate) fn parse_offset(raw: &str) -> Option<i32> {
     let seconds: i32 = parts.next().map_or(Some(0), |s| s.parse().ok())?;
     let total = hours * 3600 + minutes * 60 + seconds;
     Some(if sign == "-" { -total } else { total })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn years_past_i16_do_not_wrap_into_another_year() {
+        let ts = parse_timestamp("67536-01-01 00:00:00+00").unwrap();
+        assert_eq!(ts.in_zone(&TimeZone::UTC), None);
+        assert_eq!(ts.offset_in(&TimeZone::UTC), 0);
+        let (local, _) = parse_timestamp("2024-05-06 07:08:09+00").unwrap().in_zone(&TimeZone::UTC).unwrap();
+        assert_eq!(local.year, 2024);
+    }
 }

@@ -197,6 +197,56 @@ async fn a_cancel_keeps_the_rows_already_fetched() {
     assert_eq!(counted, Some(sent as i64));
 }
 
+// DISCARD ALL drops the driver's cached type lookup; a type it hasn't seen yet then needs that lookup again.
+#[tokio::test]
+async fn discard_all_keeps_later_statements_running() {
+    let _serial = common::serial().await;
+    let engine = connect(TimeZone::UTC).await;
+    let mut session = engine.session().await.unwrap();
+    let types = [
+        "DROP TYPE IF EXISTS discard_seen, discard_unseen",
+        "CREATE TYPE discard_seen AS ENUM ('a')",
+        "CREATE TYPE discard_unseen AS ENUM ('b')",
+    ];
+    run_all(&mut session, &types.map(String::from)).await;
+    session.buffered("SELECT 'a'::discard_seen", &Cancel::new()).await.unwrap();
+    run_all(&mut session, &["DISCARD ALL".into()]).await;
+
+    let after = session.buffered("SELECT 'b'::discard_unseen", &Cancel::new()).await.unwrap();
+    assert_eq!(after.text(0, 0), Some("b"));
+    assert!(session.is_broken(), "the session is replaced before its next run");
+    let mut fresh = engine.session().await.unwrap();
+    let typed = fresh.buffered("SELECT 'b'::discard_unseen AS v", &Cancel::new()).await.unwrap();
+    assert_eq!(typed.columns[0].type_name, "discard_unseen");
+    run_all(&mut fresh, &["DROP TYPE discard_seen, discard_unseen".into()]).await;
+}
+
+// An import's batches share one prepared INSERT, prepared again once the server has dropped it.
+#[tokio::test]
+async fn repeated_inserts_reuse_their_prepared_statement() {
+    let _serial = common::serial().await;
+    let engine = connect(TimeZone::UTC).await;
+    let mut session = engine.session().await.unwrap();
+    run_all(&mut session, &["CREATE TEMP TABLE reuse_probe (id int, note text)".into()]).await;
+    let insert = "INSERT INTO reuse_probe VALUES ($1, $2)";
+    let kept =
+        "SELECT count(*) FROM pg_prepared_statements WHERE statement = 'INSERT INTO reuse_probe VALUES ($1, $2)'";
+    let row = |id: i64| [barsql_core::Value::Int(id), barsql_core::Value::from("x")];
+    for id in 0..3 {
+        assert_eq!(session.execute_params(insert, &row(id)).await.unwrap(), 1);
+    }
+    let counted = session.buffered(kept, &Cancel::new()).await.unwrap();
+    assert_eq!(counted.text(0, 0), Some("1"), "one statement for every batch");
+
+    session.buffered("DEALLOCATE ALL", &Cancel::new()).await.unwrap();
+    assert_eq!(session.execute_params(insert, &row(3)).await.unwrap(), 1);
+    let rows = session.buffered("SELECT count(*) FROM reuse_probe", &Cancel::new()).await.unwrap();
+    assert_eq!(rows.text(0, 0), Some("4"));
+    let counted = session.buffered(kept, &Cancel::new()).await.unwrap();
+    assert_eq!(counted.text(0, 0), Some("1"));
+    assert!(!session.is_broken());
+}
+
 #[tokio::test]
 async fn cancel_keeps_the_session_and_the_tab_transaction() {
     let _serial = common::serial().await;

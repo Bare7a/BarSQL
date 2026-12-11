@@ -1,9 +1,8 @@
-use std::sync::LazyLock;
-
 use barsql_core::{DriverType, SqlDialect};
-use regex::Regex;
 
 use super::statements::parse_statements;
+use crate::lex::LexRules;
+use crate::lex::prim::{char_at, comment_at, is_space};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxnControl {
@@ -12,21 +11,14 @@ pub enum TxnControl {
     Rollback,
 }
 
-static BLOCK_COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)/\*.*?\*/").expect("regex"));
-static LINE_COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"--[^\n]*").expect("regex"));
-static TRAILING_SEMI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r";\s*$").expect("regex"));
-static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").expect("regex"));
-
 // Some only when `sql` is a single transaction-control statement, ignoring comments, whitespace and one
 // trailing semicolon. Anything else runs normally, including `ROLLBACK TO SAVEPOINT ...` since it stays
 // inside the transaction.
 pub fn detect_transaction_control(sql: &str, driver: Option<&DriverType>) -> Option<TxnControl> {
     let statements = parse_statements(sql, driver);
     let [statement] = statements.as_slice() else { return None };
-    let code = BLOCK_COMMENT.replace_all(statement.text, " ");
-    let code = LINE_COMMENT.replace_all(&code, " ");
-    let code = TRAILING_SEMI.replace(&code, "");
-    let code = SPACES.replace_all(code.trim(), " ").to_uppercase();
+    let code = words(statement.text, &LexRules { exec_comments: false, ..LexRules::for_driver(driver) });
+    let code = code.strip_suffix(" ;").or_else(|| code.strip_suffix(';')).unwrap_or(&code).to_uppercase();
     match driver.and_then(DriverType::dialect) {
         // A bare BEGIN opens a block in T-SQL.
         Some(SqlDialect::TSql) => match code.as_str() {
@@ -43,4 +35,25 @@ pub fn detect_transaction_control(sql: &str, driver: Option<&DriverType>) -> Opt
             _ => None,
         },
     }
+}
+
+// The code with each run of whitespace and comments made one space, trimmed.
+fn words(text: &str, rules: &LexRules) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while let Some(c) = char_at(text, i) {
+        // An unclosed /* stays code, so the statement isn't taken for a bare COMMIT.
+        let comment = comment_at(text, i, rules).filter(|&(_, closed)| closed || c != '/');
+        if is_space(c) || comment.is_some() {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            i = comment.map_or(i + c.len_utf8(), |(end, _)| end);
+        } else {
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    out.truncate(out.trim_end().len());
+    out
 }

@@ -1,6 +1,7 @@
 // The databases of a connection that lists them all, above its tree. A click shows one in the tree, a double-click
 // opens a query tab on it.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
@@ -100,7 +101,17 @@ enum Listed {
     Failed(SharedString),
 }
 
+// What the list shows, worked out once per change rather than on every frame.
+struct Listing {
+    shown: Rc<[DatabaseInfo]>,
+    count: Option<usize>,
+    filtered: bool,
+}
+
 pub struct DatabasePane {
+    listing: RefCell<Option<Rc<Listing>>>,
+    #[cfg(test)]
+    listings_built: std::cell::Cell<usize>,
     connection: Option<ConnectionConfig>,
     shown: String,
     listed: Listed,
@@ -127,6 +138,7 @@ impl DatabasePane {
             cx.subscribe(&filter, |this, filter, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.needle = filter.read(cx).value().to_string();
+                    this.relist();
                     cx.notify();
                 }
             }),
@@ -141,6 +153,9 @@ impl DatabasePane {
             }),
         ];
         Self {
+            listing: RefCell::default(),
+            #[cfg(test)]
+            listings_built: Default::default(),
             connection: None,
             shown: String::new(),
             listed: Listed::Waiting,
@@ -167,7 +182,10 @@ impl DatabasePane {
         self.schema_matcher.set(connection.as_ref().and_then(ConnectionConfig::database_filter));
         self.connection = connection;
         self.shown = shown;
+        self.relist();
         if !same {
+            // Sizes still loading for the previous server don't land on this one.
+            self.next_load += 1;
             self.listed = Listed::Waiting;
             self.sizes.clear();
             self.list_if_connected(cx);
@@ -178,6 +196,11 @@ impl DatabasePane {
     }
 
     // Brings the database the tree shows into view as the list loads, opens, or follows another tab.
+    // Every change to the list, the filter, pins, the system toggle or the connection calls this.
+    fn relist(&self) {
+        self.listing.take();
+    }
+
     fn reveal_shown(&self) {
         self.reveal(&self.shown);
     }
@@ -218,8 +241,9 @@ impl DatabasePane {
         self.next_load += 1;
         let load = self.next_load;
         self.listed = Listed::Loading(load);
+        self.relist();
         let bar = state::bar(cx);
-        let id = base.id.clone();
+        let id = base.id;
         let listing = state::spawn(cx, async move { bar.database_list(&id).await });
         cx.spawn(async move |this, cx| {
             let listed = listing.await;
@@ -238,6 +262,7 @@ impl DatabasePane {
                     Some(Err(error)) => Listed::Failed(error.message.into()),
                     None => Listed::Waiting,
                 };
+                this.relist();
                 this.reveal_shown();
                 cx.notify();
             });
@@ -252,14 +277,16 @@ impl DatabasePane {
         let sizing = state::spawn(cx, async move { bar.database_sizes(&base.id).await });
         cx.spawn(async move |this, cx| {
             let Some(Ok(sizes)) = sizing.await else { return };
-            let _ = this.update(cx, |this, cx| {
-                if this.next_load == load {
-                    this.sizes = sizes;
-                    cx.notify();
-                }
-            });
+            let _ = this.update(cx, |this, cx| this.sizes_loaded(load, sizes, cx));
         })
         .detach();
+    }
+
+    fn sizes_loaded(&mut self, load: u64, sizes: HashMap<String, u64>, cx: &mut Context<Self>) {
+        if self.next_load == load {
+            self.sizes = sizes;
+            cx.notify();
+        }
     }
 
     fn pinned(&self) -> &[String] {
@@ -276,6 +303,7 @@ impl DatabasePane {
             None => pins.push(name.to_string()),
         }
         self.pins.retain(|_, pins| !pins.is_empty());
+        self.relist();
         set_setting_json(cx, PINS_KEY, &self.pins);
         cx.notify();
     }
@@ -291,6 +319,7 @@ impl DatabasePane {
 
     fn set_show_system(&mut self, show: bool, cx: &mut Context<Self>) {
         self.show_system = show;
+        self.relist();
         set_setting_bool(cx, SYSTEM_KEY, show);
         cx.notify();
     }
@@ -317,7 +346,34 @@ impl DatabasePane {
         listed || db.name == own || db.name == self.shown
     }
 
-    fn visible(&self) -> Vec<DatabaseInfo> {
+    fn listing(&self) -> Rc<Listing> {
+        if let Some(listing) = &*self.listing.borrow() {
+            return listing.clone();
+        }
+        #[cfg(test)]
+        self.listings_built.set(self.listings_built.get() + 1);
+        let own = self.connection.as_ref().map(ConnectionConfig::default_database).unwrap_or_default();
+        let listing = Rc::new(Listing {
+            shown: self.build_visible().into(),
+            count: match &self.listed {
+                Listed::Ready(all) => Some(all.iter().filter(|db| self.kept(db, &own)).count()),
+                _ => None,
+            },
+            filtered: self.build_filtered(),
+        });
+        *self.listing.borrow_mut() = Some(listing.clone());
+        listing
+    }
+
+    fn visible(&self) -> Rc<[DatabaseInfo]> {
+        self.listing().shown.clone()
+    }
+
+    fn filtered(&self) -> bool {
+        self.listing().filtered
+    }
+
+    fn build_visible(&self) -> Vec<DatabaseInfo> {
         let (Listed::Ready(all), Some(base)) = (&self.listed, &self.connection) else { return Vec::new() };
         let own = base.default_database();
         let needle = self.needle.trim().to_lowercase();
@@ -332,13 +388,14 @@ impl DatabasePane {
         shown
     }
 
-    fn filtered(&self) -> bool {
+    fn build_filtered(&self) -> bool {
         let Listed::Ready(all) = &self.listed else { return false };
         all.iter().filter(|db| !db.system && self.schema_matcher.keeps(&db.name)).count() > FILTER_AFTER
     }
 
     fn step(&mut self, step: isize, cx: &mut Context<Self>) {
-        let rows: Vec<(String, usize)> = self.visible().into_iter().enumerate().map(|(ix, db)| (db.name, ix)).collect();
+        let rows: Vec<(String, usize)> =
+            self.visible().iter().enumerate().map(|(ix, db)| (db.name.clone(), ix)).collect();
         self.nav.step(&rows, step);
         cx.notify();
     }
@@ -413,6 +470,7 @@ impl DatabasePane {
             }
             if *pins != before {
                 self.pins.retain(|_, pins| !pins.is_empty());
+                self.relist();
                 set_setting_json(cx, PINS_KEY, &self.pins);
             }
         }
@@ -540,10 +598,10 @@ impl DatabasePane {
             }
         };
         let name = db.name.clone();
-        let (select, double, pick, point) = (name.clone(), name.clone(), name.clone(), name.clone());
+        let (double, pick, point) = (name.clone(), name.clone(), name.clone());
         h_flex()
             .id(SharedString::from(format!("database-{ix}")))
-            .debug_selector(move || format!("database:{select}"))
+            .debug_selector(|| format!("database:{}", db.name))
             .h(rems(ROW_REM))
             .w_full()
             .px(ROW_PADDING)
@@ -642,25 +700,22 @@ impl DatabasePane {
     #[cfg(test)]
     pub(crate) fn show_list(&mut self, listed: Vec<DatabaseInfo>, cx: &mut Context<Self>) {
         self.listed = Listed::Ready(listed);
+        self.relist();
         self.reveal_shown();
         cx.notify();
     }
 
     #[cfg(test)]
     pub(crate) fn listed(&self) -> Vec<String> {
-        self.visible().into_iter().map(|db| db.name).collect()
+        self.visible().iter().map(|db| db.name.clone()).collect()
     }
 }
 
 impl Render for DatabasePane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let shown: Rc<[DatabaseInfo]> = self.visible().into();
-        let own = self.connection.as_ref().map(ConnectionConfig::default_database).unwrap_or_default();
-        let count = match &self.listed {
-            Listed::Ready(all) => Some(all.iter().filter(|db| self.kept(db, &own)).count()),
-            _ => None,
-        };
-        let filter = (!self.collapsed && self.filtered()).then(|| {
+        let listing = self.listing();
+        let (shown, count) = (listing.shown.clone(), listing.count);
+        let filter = (!self.collapsed && listing.filtered).then(|| {
             let field = div()
                 .debug_selector(|| "database-filter".into())
                 .child(form::search_input(&self.filter, window, cx).cleanable(true));
@@ -718,7 +773,10 @@ mod tests {
         assert_eq!(names(cx), ["sales", "forum", "hr", "payroll"], "a pinned database leads");
         pane.update(cx, |pane, cx| pane.set_show_system(true, cx));
         assert_eq!(names(cx), ["sales", "forum", "hr", "payroll", "postgres"]);
-        pane.update(cx, |pane, _| pane.needle = "r".into());
+        pane.update(cx, |pane, _| {
+            pane.needle = "r".into();
+            pane.relist();
+        });
         assert_eq!(names(cx), ["forum", "hr", "payroll", "postgres"]);
         pane.update(cx, |pane, cx| {
             pane.toggle_pin("sales", cx);
@@ -755,6 +813,54 @@ mod tests {
             pane.show_list(listed(), cx);
         });
         assert_eq!(names(cx), ["app", "logs", "log_old", "sales"], "Postgres databases aren't its schemas");
+    }
+
+    #[gpui_kit::test]
+    fn frames_reuse_the_list_until_it_changes(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let window = cx.add_window(DatabasePane::new);
+        let pane = window.root(cx).unwrap();
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        let server = ConnectionConfig {
+            id: "server".into(),
+            driver: DriverType::Postgres,
+            database: "forum".into(),
+            show_all_databases: true,
+            ..Default::default()
+        };
+        pane.update(cx, |pane, cx| {
+            pane.set_connection(Some(server), "forum".into(), cx);
+            pane.show_list(vec![db("forum", true, false), db("hr", true, false)], cx);
+        });
+        let built = |cx: &mut VisualTestContext| pane.read_with(cx, |pane, _| pane.listings_built.get());
+        cx.run_until_parked();
+        let before = built(cx);
+        for _ in 0..3 {
+            pane.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        assert_eq!(built(cx), before, "redraws don't filter the list again");
+        pane.update(cx, |pane, cx| pane.toggle_pin("hr", cx));
+        cx.run_until_parked();
+        assert_eq!(built(cx), before + 1);
+        assert_eq!(pane.read_with(cx, |pane, _| pane.listed()), ["hr", "forum"]);
+        pane.update(cx, |pane, cx| pane.toggle_pin("hr", cx));
+    }
+
+    #[gpui_kit::test]
+    fn sizes_from_the_previous_server_stay_off_the_next_one(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let window = cx.add_window(DatabasePane::new);
+        let pane = window.root(cx).unwrap();
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        let server = |id: &str| ConnectionConfig { id: id.into(), driver: DriverType::Postgres, ..Default::default() };
+        pane.update(cx, |pane, cx| pane.set_connection(Some(server("a")), "a".into(), cx));
+        let load = pane.read_with(cx, |pane, _| pane.next_load);
+        pane.update(cx, |pane, cx| {
+            pane.set_connection(Some(server("b")), "b".into(), cx);
+            pane.sizes_loaded(load, [("hr".to_string(), 8192)].into(), cx);
+        });
+        assert!(pane.read_with(cx, |pane, _| pane.sizes.is_empty()));
     }
 
     #[gpui_kit::test]

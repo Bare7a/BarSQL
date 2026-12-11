@@ -512,10 +512,34 @@ fn the_first_foreign_key_between_two_tables_is_the_join() {
     let posts =
         [column("id", "", "", ""), column("author", "fk1", "users", "id"), column("editor", "fk2", "users", "id")];
     let users = [ColumnInfo { name: "id".into(), is_primary: true, ..Default::default() }];
-    let pairs = super::first_key(super::key_pairs(&posts, "USERS", &users));
+    let named = |schema: &str, table: &str| (schema.to_string(), table.to_string());
+    let (here, there) = (named("main", "posts"), named("main", "USERS"));
+    let pairs = super::first_key(super::key_pairs(&posts, &here, &there, &users));
     assert_eq!(pairs, [("author".to_string(), "id".to_string())], "editor is another join");
     let implicit = [column("owner", "0", "users", "")];
-    assert_eq!(super::first_key(super::key_pairs(&implicit, "users", &users)), [("owner".into(), "id".into())]);
+    let pairs = super::first_key(super::key_pairs(&implicit, &here, &named("main", "users"), &users));
+    assert_eq!(pairs, [("owner".into(), "id".into())]);
+}
+
+// A key into another schema's users doesn't join the local users table, and does join that schema's.
+#[test]
+fn a_key_into_another_schema_joins_only_that_schemas_table() {
+    use barsql_core::ColumnInfo;
+    let posts = [ColumnInfo {
+        name: "author".into(),
+        is_foreign: true,
+        foreign_schema: "auth".into(),
+        foreign_table: "users".into(),
+        foreign_column: "id".into(),
+        foreign_key: "fk1".into(),
+        ..Default::default()
+    }];
+    let users = [ColumnInfo { name: "id".into(), is_primary: true, ..Default::default() }];
+    let named = |schema: &str, table: &str| (schema.to_string(), table.to_string());
+    let here = named("public", "posts");
+    assert!(super::key_pairs(&posts, &here, &named("public", "users"), &users).is_empty());
+    let pairs = super::first_key(super::key_pairs(&posts, &here, &named("auth", "users"), &users));
+    assert_eq!(pairs, [("author".to_string(), "id".to_string())]);
 }
 
 #[gpui_kit::test]
@@ -718,14 +742,36 @@ fn a_filter_being_filled_in_outlasts_columns_loading(cx: &mut TestAppContext) {
     assert_eq!(filters[0], blank, "where it was");
 }
 
+// A disconnect forgets the schema; asking for columns then would connect again.
 #[gpui_kit::test]
-fn cards_ask_for_their_columns_again_once_the_schema_is_forgotten(cx: &mut TestAppContext) {
+fn cards_wait_out_a_disconnect_and_ask_again_after_a_reload(cx: &mut TestAppContext) {
     let env = Env::new(cx);
     let (_, builder, cx) = open(&env, cx, "SELECT name FROM things");
     columns_of(&builder, 1, cx);
     cx.update(|_, cx| schema::forget(&env.connection.id, cx));
+    draw(cx);
+    let asked = cx.update(|_, cx| {
+        schema::get(cx, &env.connection.id)
+            .is_some_and(|e| e.columns_loading("main", "things") || e.columns("main", "things").is_some())
+    });
+    assert!(!asked, "a disconnect asks nothing");
+    assert_eq!(cx.update(|_, cx| builder.read(cx).note(0, cx)), ("queryBuilder.disconnected", false));
+    let driver = env.connection.driver.clone();
+    cx.update(|_, cx| schema::reload(&env.connection.id, driver, cx));
     columns_of(&builder, 1, cx);
     assert!(cx.debug_bounds("qb-column-0-1").is_some(), "the card lists them again");
+}
+
+// A connection whose schema failed says so, without a spinner that redraws every frame.
+#[gpui_kit::test]
+fn cards_say_when_the_schema_failed_to_load(cx: &mut TestAppContext) {
+    let _env = Env::new(cx);
+    let missing = barsql_core::ConnectionConfig { id: "missing".into(), ..Default::default() };
+    let (builder, cx) = cx.add_window_view(|_, cx| QueryBuilder::new(missing, vec![], cx));
+    builder.update(cx, |builder, cx| builder.load("SELECT name FROM things", cx));
+    settle(cx, |cx| cx.update(|_, cx| schema::get(cx, "missing").is_some_and(|e| e.error().is_some())));
+    draw(cx);
+    assert_eq!(cx.update(|_, cx| builder.read(cx).note(0, cx)), ("queryBuilder.schemaFailed", false));
 }
 
 // Typing after a row's × can't land in the row that takes its place.
@@ -760,12 +806,177 @@ fn a_transaction_begun_in_a_builder_tab_ends_there(cx: &mut TestAppContext) {
     let (tab, _, cx) = open(&env, cx, "BEGIN");
     let run = cx.debug_bounds("run").expect("Run is drawn");
     cx.simulate_click(run.center(), Modifiers::default());
-    settle(cx, |cx| cx.update(|_, cx| tab.read(cx).idle(cx)));
+    // A lone BEGIN or ROLLBACK isn't a run, so the tab is idle before the server answers.
+    settle(cx, |cx| cx.update(|_, cx| tab.read(cx).in_transaction()));
     draw(cx);
     assert!(cx.debug_bounds("commit-txn").is_some(), "Commit and Rollback are in the toolbar");
     let rollback = cx.debug_bounds("rollback-txn").expect("Rollback is drawn");
     cx.simulate_click(rollback.center(), Modifiers::default());
-    settle(cx, |cx| cx.update(|_, cx| tab.read(cx).idle(cx)));
+    settle(cx, |cx| cx.update(|_, cx| !tab.read(cx).in_transaction()));
     draw(cx);
     assert!(cx.debug_bounds("rollback-txn").is_none());
+}
+
+// Cards far from the view aren't built, unless pressed; their column labels are made once.
+#[gpui_kit::test]
+fn only_the_cards_near_the_view_are_built(cx: &mut TestAppContext) {
+    use crate::er_diagram::zoom;
+    let env = Env::new(cx);
+    let names: Vec<String> = (0..16).map(|ix| format!("t{ix}")).collect();
+    for name in &names {
+        seed(&env, &format!("CREATE TABLE {name} (id INTEGER PRIMARY KEY, label TEXT)"));
+    }
+    let (_, builder, cx) = open(&env, cx, &format!("SELECT * FROM {}", names.join(" CROSS JOIN ")));
+    columns_of(&builder, names.len(), cx);
+    cx.update(|window, cx| {
+        builder.update(cx, |builder, cx| {
+            builder.viewport.zoom_to(zoom::MAX, None, window.rem_size());
+            builder.viewport.scroll.set_offset(point(px(0.), px(0.)));
+            cx.notify();
+        })
+    });
+    draw(cx);
+    let card = |ix: usize| -> &'static str { format!("qb-card-{ix}").leak() };
+    let (area, rem) = (cx.debug_bounds("qb-canvas").unwrap(), cx.update(|window, _| window.rem_size()));
+    let in_view: Vec<bool> = cx.update(|_, cx| {
+        let builder = builder.read(cx);
+        let heights = builder.heights(cx);
+        let corner = |x: f32, y: f32| builder.viewport.in_window((x, y), rem);
+        let places = builder.places.iter().zip(heights);
+        places
+            .map(|(at, h)| gpui_kit::Bounds::from_corners(corner(at.x, at.y), corner(at.x + super::CARD_W, at.y + h)))
+            .map(|b| b.intersects(&area))
+            .collect()
+    });
+    let built: Vec<bool> = (0..names.len()).map(|ix| cx.debug_bounds(card(ix)).is_some()).collect();
+    for (ix, (&shown, &built)) in in_view.iter().zip(&built).enumerate() {
+        assert!(!shown || built, "card {ix} is in view but not built");
+    }
+    let count = built.iter().filter(|&&b| b).count();
+    assert!(count > 0 && count * 2 < names.len(), "{count} of {} cards built", names.len());
+    let far = (0..names.len()).rev().find(|&ix| !built[ix]).unwrap();
+    let shown = built.iter().position(|&b| b).unwrap();
+    let labels_of = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let builder = builder.read(cx);
+            let columns = builder.columns(shown, cx).unwrap();
+            builder.labels[&(std::sync::Arc::as_ptr(&columns) as usize)].1.clone()
+        })
+    };
+    let first = labels_of(cx);
+    cx.update(|_, cx| {
+        builder.update(cx, |builder, cx| {
+            builder.pressed = Some(far);
+            cx.notify();
+        })
+    });
+    draw(cx);
+    assert!(cx.debug_bounds(card(far)).is_some(), "a pressed card stays built");
+    assert!(Rc::ptr_eq(&first, &labels_of(cx)), "a card's labels are made once");
+    cx.update(|window, cx| {
+        builder.update(cx, |builder, cx| {
+            builder.pressed = None;
+            let place = builder.places[far];
+            builder.viewport.centre_on((place.x, place.y), window.rem_size());
+            cx.notify();
+        })
+    });
+    draw(cx);
+    let shown = cx.debug_bounds(card(far)).expect("a card scrolled to is built");
+    assert!(shown.intersects(&area), "the far card comes into view");
+}
+
+// An empty builder reads expressions with its connection's rules, not PostgreSQL's.
+#[gpui_kit::test]
+fn an_empty_builder_takes_its_connections_dialect(cx: &mut TestAppContext) {
+    use barsql_core::{DriverType, SqlDialect};
+    let env = Env::new(cx);
+    let (_, builder, cx) = open(&env, cx, "");
+    assert_eq!(cx.update(|_, cx| builder.read(cx).design.dialect), SqlDialect::Sqlite);
+    let mysql = barsql_core::ConnectionConfig { driver: DriverType::MySql, ..env.connection.clone() };
+    let dialect = cx.update(|_, cx| {
+        builder.update(cx, |builder, cx| {
+            builder.set_connection(mysql, cx);
+            builder.load("", cx);
+            builder.design.dialect
+        })
+    });
+    assert_eq!(dialect, SqlDialect::MySql, "a blank read keeps it too");
+}
+
+// Two unaliased tables of one name from two schemas keep a place and a fold each.
+#[gpui_kit::test]
+fn namesakes_from_two_schemas_are_two_cards(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (_, builder, cx) = open(&env, cx, "SELECT * FROM main.things CROSS JOIN temp.things");
+    cx.update(|_, cx| {
+        builder.update(cx, |builder, cx| {
+            assert_eq!(builder.design.tables.len(), 2);
+            builder.places = vec![Place::new(1., 1.), Place::new(30., 1.)];
+            builder.auto = false;
+            builder.toggle_rows(0, cx);
+        })
+    });
+    let places = cx.update(|_, cx| builder.read(cx).places());
+    assert_eq!(places.len(), 2, "{places:?}");
+    let columns = [barsql_core::ColumnInfo { name: "a".into(), ..Default::default() }];
+    let folded =
+        cx.update(|_, cx| (0..2).map(|ix| builder.read(cx).rows(ix, &columns).unwrap().shown).collect::<Vec<_>>());
+    assert_eq!(folded, [vec![0], vec![]], "unfolding one leaves the other folded");
+}
+
+// A table added while another's columns are still loading joins it once they come.
+#[gpui_kit::test]
+fn a_table_added_while_another_loads_joins_it_once_loaded(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    seed(&env, "CREATE TABLE owners (id INTEGER PRIMARY KEY, name TEXT)");
+    seed(&env, "CREATE TABLE pets (id INTEGER PRIMARY KEY, owner_id INTEGER REFERENCES owners(id), name TEXT)");
+    let (tab, builder, cx) = open(&env, cx, "SELECT * FROM owners");
+    columns_of(&builder, 1, cx);
+    let id = env.connection.id.clone();
+    drop(cx.update(|_, cx| schema::columns(&id, "main", "pets", cx)));
+    settle(cx, |cx| cx.update(|_, cx| schema::get(cx, &id).is_some_and(|e| e.columns("main", "pets").is_some())));
+    cx.update(|_, cx| {
+        schema::reload_columns(&id, "main", "owners", cx);
+        builder.update(cx, |builder, cx| builder.add_table("main", "pets", None, cx));
+    });
+    columns_of(&builder, 2, cx);
+    settle(cx, |cx| text(&tab, cx).contains("JOIN"));
+    assert_eq!(text(&tab, cx), "SELECT *\nFROM owners\nINNER JOIN pets ON pets.owner_id = owners.id");
+}
+
+#[test]
+fn typing_keeps_the_line_breaks_a_field_cannot_show() {
+    use super::panel::keep_breaks;
+    assert_eq!(keep_breaks("'a\nb'", "'ab'"), "'a\nb'");
+    assert_eq!(keep_breaks("'a\nb'", "'ab'x"), "'a\nb'x");
+    assert_eq!(keep_breaks("'a\r\nb'", "'aXb'"), "'a\r\nXb'");
+    assert_eq!(keep_breaks("x\t= 1", "y= 1"), "y\t= 1");
+    assert_eq!(keep_breaks("a\nb\nc", "ac"), "a\n\nc");
+    assert_eq!(keep_breaks("\nab", "Xab"), "\nXab");
+    assert_eq!(keep_breaks("ab", "abc"), "abc");
+    assert_eq!(keep_breaks("a\n", ""), "");
+}
+
+// A filter value holding a line break keeps it as it's drawn and typed in.
+#[gpui_kit::test]
+fn a_value_with_a_line_break_keeps_it(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (tab, builder, cx) = open(&env, cx, "SELECT name FROM things WHERE name = 'a\nb'");
+    columns_of(&builder, 1, cx);
+    draw(cx);
+    draw(cx);
+    assert_eq!(text(&tab, cx), "SELECT name FROM things WHERE name = 'a\nb'", "drawing writes nothing");
+    let field = super::panel::Field::Value(super::panel::Clause::Where, 0);
+    let state = cx.update(|_, cx| builder.read(cx).field(field)).expect("the value field is drawn");
+    assert_eq!(cx.update(|_, cx| state.read(cx).value().to_string()), "'ab'");
+    cx.update(|window, cx| state.update(cx, |state, cx| state.focus(window, cx)));
+    cx.simulate_keystrokes("end");
+    cx.simulate_input("x");
+    draw(cx);
+    let value = cx.update(|_, cx| match &builder.read(cx).design.filters[0] {
+        Condition::Compare { value, .. } => value.clone(),
+        other => panic!("{other:?}"),
+    });
+    assert_eq!(value, "'a\nb'x");
 }

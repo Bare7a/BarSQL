@@ -16,7 +16,7 @@ use gpui_kit::*;
 use crate::i18n::{I18n, t, t_count, t_with};
 use crate::sql_language::SqlLanguage;
 use crate::tokens::{RADIUS, TEXT_2XS};
-use crate::{completion, form, schema, theme};
+use crate::{completion, form, occurrences, schema, theme};
 
 // GPUI Kit's hover popover only draws Markdown and can't be restyled, so the SQL editor draws its own card. The
 // provider hands each request to the card and tells GPUI Kit there's nothing to show.
@@ -205,7 +205,7 @@ impl HoverCard {
     // the pointer there would.
     pub fn preview(&mut self, name: &str, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).value().to_string();
-        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let word = occurrences::is_word;
         let whole =
             |&(ix, _): &(usize, &str)| !text[..ix].ends_with(word) && !text[ix + name.len()..].starts_with(word);
         if let Some((offset, _)) = text.match_indices(name).find(whole) {

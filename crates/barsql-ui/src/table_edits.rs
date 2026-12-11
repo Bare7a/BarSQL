@@ -76,7 +76,8 @@ fn cell_json(cell: Cell<'_>) -> Json {
     match cell {
         Cell::Null => Json::Null,
         Cell::Bool(b) => Json::Bool(b),
-        Cell::Number(text) => serde_json::from_str(text).unwrap_or_else(|_| Json::String(text.to_string())),
+        // Any other number goes as its text, since a double could match a neighbouring key.
+        Cell::Number(text) => text.parse::<i64>().map_or_else(|_| Json::String(text.to_string()), Json::from),
         Cell::Text(text) => Json::String(text.to_string()),
     }
 }
@@ -588,6 +589,17 @@ mod tests {
         assert_eq!(keys.made.borrow().by_row.len(), 1, "only the row that asked");
         assert_eq!(keys.row_of("{\"id\":9}"), None, "after one scan of every row");
         assert_eq!(keys.row_of("{\"id\":9}"), None);
+    }
+
+    // An unsigned 64-bit or a long decimal key goes as its digits, not as the nearest double.
+    #[test]
+    fn keys_past_an_i64_keep_their_digits() {
+        let set = set(&[("18446744073709551615", "a"), ("12345678901234567.89", "b"), ("-5", "c")]);
+        let keys = Keys::new(&set, &["id".into()]);
+        let id = |row: usize| key_row(&keys.key(row).expect("a key")).remove("id").expect("the id");
+        assert_eq!(id(0), Value::Text("18446744073709551615".into()));
+        assert_eq!(id(1), Value::Text("12345678901234567.89".into()));
+        assert_eq!(id(2), Value::Int(-5));
     }
 
     // The count kept per step matches one taken over everything staged, and each change says which rows it touched.

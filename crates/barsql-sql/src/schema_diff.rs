@@ -38,6 +38,13 @@ fn same_column(a: &ColumnInfo, b: &ColumnInfo) -> bool {
         && a.is_nullable == b.is_nullable
         && a.is_primary == b.is_primary
         && a.default_val.trim() == b.default_val.trim()
+        && a.is_identity == b.is_identity
+        && a.is_computed == b.is_computed
+}
+
+// The column list has no identity style or generation expression to write these with.
+fn by_hand(column: &ColumnInfo) -> bool {
+    column.is_identity || column.is_computed
 }
 
 // What the target lacks or has beyond the source, by table and column name, ignoring case. Tables sort by name, and
@@ -88,7 +95,7 @@ fn ddl_column(column: &ColumnInfo) -> DdlColumn {
         name: column.name.clone(),
         data_type: column.data_type.clone(),
         not_null: !column.is_nullable,
-        default: column.default_val.clone(),
+        default: if column.is_computed { String::new() } else { column.default_val.clone() },
         ..Default::default()
     }
 }
@@ -101,7 +108,12 @@ fn describe(column: &ColumnInfo) -> String {
     if column.is_primary {
         text.push_str(" primary key");
     }
-    if !column.default_val.is_empty() {
+    if column.is_identity {
+        text.push_str(" identity");
+    }
+    if column.is_computed {
+        text.push_str(" generated");
+    } else if !column.default_val.is_empty() {
         text.push_str(&format!(" default {}", column.default_val));
     }
     text
@@ -121,8 +133,11 @@ pub fn sync_script(driver: &DriverType, schema: &str, diffs: &[TableDiff]) -> St
                     true => Vec::new(),
                     false => vec![format!("PRIMARY KEY ({})", quote_ident_list(driver, &keys))],
                 };
+                let notes =
+                    columns.iter().filter(|c| by_hand(c)).map(|c| format!("-- {name}.{}: {}\n", c.name, describe(c)));
+                let notes: String = notes.collect();
                 let columns: Vec<DdlColumn> = columns.iter().map(ddl_column).collect();
-                out.push(compose_create_table(driver, schema, name, &columns, &constraints));
+                out.push(notes + &compose_create_table(driver, schema, name, &columns, &constraints));
             }
             TableDiff::Extra { name } => {
                 out.push(format!("-- Only in the target: DROP TABLE {};", table_ref(driver, schema, name)));
@@ -131,6 +146,9 @@ pub fn sync_script(driver: &DriverType, schema: &str, diffs: &[TableDiff]) -> St
                 let table = table_ref(driver, schema, name);
                 for column in columns {
                     out.push(match column {
+                        ColumnDiff::Missing(c) if by_hand(c) => {
+                            format!("-- {name}.{}: missing, {}", c.name, describe(c))
+                        }
                         ColumnDiff::Missing(c) => {
                             format!("ALTER TABLE {table} {add} {};", render_column(driver, &ddl_column(c)))
                         }
@@ -184,6 +202,13 @@ mod tests {
     }
 
     #[test]
+    fn a_key_over_columns_in_another_order_is_the_same() {
+        let source: Tables = vec![("accounts".into(), vec![key("id"), key("tenant_id"), column("code", "text")])];
+        let target: Tables = vec![("accounts".into(), vec![column("code", "text"), key("tenant_id"), key("id")])];
+        assert_eq!(diff(&source, &target), []);
+    }
+
+    #[test]
     fn the_script_creates_adds_and_drops_and_leaves_the_rest_as_comments() {
         let source: Tables = vec![
             ("users".into(), vec![key("id"), column("name", "text")]),
@@ -203,6 +228,34 @@ CREATE TABLE "public"."orders" (
 ALTER TABLE "public"."users" ADD COLUMN "name" text;
 
 ALTER TABLE "public"."users" DROP COLUMN "old";"#;
+        assert_eq!(script, expected);
+    }
+
+    #[test]
+    fn identity_and_generated_columns_differ_and_are_left_to_do_by_hand() {
+        let id = ColumnInfo { is_identity: true, ..key("id") };
+        let total = ColumnInfo { is_computed: true, default_val: "(qty * 2)".into(), ..column("total", "integer") };
+        let source: Tables = vec![
+            ("orders".into(), vec![id.clone(), column("qty", "integer"), total.clone()]),
+            ("items".into(), vec![id.clone(), column("qty", "integer"), total.clone()]),
+        ];
+        let target: Tables = vec![("orders".into(), vec![key("id"), column("qty", "integer")])];
+        let diffs = diff(&source, &target);
+        let TableDiff::Changed { columns, .. } = &diffs[1] else { panic!("orders changed") };
+        assert_eq!(columns, &[ColumnDiff::Changed { source: id, target: key("id") }, ColumnDiff::Missing(total)]);
+        let script = sync_script(&DriverType::Postgres, "public", &diffs);
+        let expected = r#"-- items.id: integer not null primary key identity
+-- items.total: integer generated
+CREATE TABLE "public"."items" (
+    "id" integer NOT NULL,
+    "qty" integer,
+    "total" integer,
+    PRIMARY KEY ("id")
+);
+
+-- orders.id: integer not null primary key → integer not null primary key identity
+
+-- orders.total: missing, integer generated"#;
         assert_eq!(script, expected);
     }
 }

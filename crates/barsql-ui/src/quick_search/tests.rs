@@ -4,6 +4,7 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::{Root, WindowExt};
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size};
 
+use super::launcher::Launcher as _;
 use super::{Candidates, Kind, SchemaTables, TabEntry, Target, rank};
 use crate::actions::QuickSearch;
 use crate::test_support::{Env, assert_dialog_holds_its_row, dialog_row, settle};
@@ -188,6 +189,53 @@ fn tables_match_their_own_name_only() {
     assert_eq!(labels("wareh", &candidates), by_connection, "tabs and saved queries still match their connection");
 }
 
+#[test]
+fn names_typed_exactly_match_in_any_script() {
+    let candidates = Candidates {
+        connections: vec![connection("pg", "Forum", "")],
+        tables: vec![tables("pg", "public", &["ΟΔΟΣ", "İller"])],
+        ..Default::default()
+    };
+    assert_eq!(labels("ΟΔΟΣ", &candidates), [(Kind::Table, "ΟΔΟΣ".into())], "a final sigma");
+    assert_eq!(labels("İller", &candidates), [(Kind::Table, "İller".into())], "a dotted capital I");
+}
+
+#[test]
+fn each_table_group_looks_its_connection_up_once() {
+    let names: Vec<String> = (0..500).map(|n| format!("orders_{n}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let candidates = Candidates {
+        connections: vec![connection("pg", "Forum", "")],
+        tables: vec![tables("pg", "public", &names), tables("pg", "archive", &names)],
+        ..Default::default()
+    };
+    super::LOOKUPS.with(|count| count.set(0));
+    let items = rank("orders", &candidates);
+    assert_eq!(items.len(), 1000);
+    assert!(
+        items.iter().all(|item| item.color.as_deref() == Some("#22c55e") && item.detail.as_deref() == Some("Forum"))
+    );
+    assert_eq!(super::LOOKUPS.with(std::cell::Cell::get), 2);
+}
+
+#[test]
+fn a_keystroke_prepares_its_query_once() {
+    let names: Vec<String> = (0..1000).map(|n| format!("orders_{n}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let candidates = Candidates {
+        tabs: vec![tab("a", "Orders report", "pg")],
+        connections: vec![connection("pg", "Orders", "")],
+        tables: vec![tables("pg", "public", &names)],
+        saved: vec![saved("s", "Orders by day", "pg")],
+        ..Default::default()
+    };
+    crate::fuzzy::PREPARED.with(|count| count.set(0));
+    super::BUILT.with(|count| count.set(0));
+    assert_eq!(super::hits("ord", &candidates).len(), 1003);
+    assert_eq!(crate::fuzzy::PREPARED.with(std::cell::Cell::get), 1);
+    assert_eq!(super::BUILT.with(std::cell::Cell::get), 0, "no row is built for ranking");
+}
+
 fn open(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
     let mut workspace = None;
     let window = cx.add_window(|window, cx| {
@@ -225,7 +273,7 @@ fn search(cx: &mut VisualTestContext, query: &str) {
 fn typing_a_table_name_and_enter_opens_its_table_view(cx: &mut TestAppContext) {
     let env = Env::new(cx);
     session(&env);
-    let id = env.connection.id.clone();
+    let id = env.connection.id;
     let (workspace, cx) = open(cx);
     cx.update(|_, cx| schema::ensure_loaded(&id, DriverType::Sqlite, cx));
     settle(cx, |cx| cx.update(|_, cx| schema::get(cx, &id).is_some_and(|entry| entry.tables("main").is_some())));
@@ -264,7 +312,7 @@ fn typing_a_table_name_and_enter_opens_its_table_view(cx: &mut TestAppContext) {
 fn a_tables_open_structure_leaves_its_data_on_offer(cx: &mut TestAppContext) {
     let env = Env::new(cx);
     session(&env);
-    let (id, connection) = (env.connection.id.clone(), env.connection.clone());
+    let (id, connection) = (env.connection.id.clone(), env.connection);
     let (workspace, cx) = open(cx);
     cx.update(|_, cx| schema::ensure_loaded(&id, DriverType::Sqlite, cx));
     settle(cx, |cx| cx.update(|_, cx| schema::get(cx, &id).is_some_and(|entry| entry.tables("main").is_some())));
@@ -399,6 +447,58 @@ fn a_long_list_builds_only_the_rows_on_screen(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert_eq!(cx.update(|_, cx| workspace.read(cx).active_title(cx)), picked);
+}
+
+#[gpui_kit::test]
+fn a_query_builds_only_the_rows_drawn_and_the_one_opened(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    session(&env);
+    save_queries(&env, 60);
+    let (workspace, cx) = open(cx);
+    cx.update(|_, cx| saved_queries::refresh(cx));
+    cx.simulate_resize(size(px(1200.), px(500.)));
+    let dialog = workspace.update_in(cx, |ws, window, cx| ws.open_quick_search(window, cx)).unwrap();
+    cx.run_until_parked();
+    let built = || super::BUILT.with(std::cell::Cell::get);
+    cx.update(|window, cx| super::type_query(&dialog, "query", window, cx));
+    cx.run_until_parked();
+    super::BUILT.with(|count| count.set(0));
+    redraw(cx);
+    let drawn = (0..60).filter(|ix| cx.debug_bounds(format!("quick-search-row-{ix}").leak()).is_some()).count();
+    assert_eq!(cx.update(|_, cx| dialog.read(cx).items.len()), 60);
+    assert!(drawn < 60 && built() == drawn, "{} built for {drawn} rows drawn", built());
+
+    super::BUILT.with(|count| count.set(0));
+    cx.update(|window, cx| dialog.update(cx, |this, cx| this.confirm(window, cx)));
+    assert_eq!(built(), 1, "the target of the one opened");
+}
+
+// Typing on after moving down starts over on the best match, scrolled into view.
+#[gpui_kit::test]
+fn a_changed_query_highlights_its_best_match(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    session(&env);
+    save_queries(&env, 60);
+    let (workspace, cx) = open(cx);
+    cx.update(|_, cx| saved_queries::refresh(cx));
+    cx.simulate_resize(size(px(1200.), px(500.)));
+    let dialog = workspace.update_in(cx, |ws, window, cx| ws.open_quick_search(window, cx)).unwrap();
+    cx.run_until_parked();
+    cx.simulate_input("query");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(&["down"; 20].join(" "));
+    redraw(cx);
+    assert!(cx.debug_bounds("quick-search-row-0").is_none(), "scrolled past the first match");
+
+    cx.simulate_input(" 04");
+    cx.run_until_parked();
+    redraw(cx);
+    assert!(cx.debug_bounds("quick-search-row-0").is_some(), "back at the top");
+    let (best, count) = cx.update(|_, cx| (dialog.read(cx).items[0].label.clone(), dialog.read(cx).items.len()));
+    assert!(count > 1, "{count} matches");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(cx.update(|_, cx| workspace.read(cx).active_title(cx)), best);
 }
 
 // Many matches fill 80% of the window, whatever its height. Fewer leave the list no taller than its rows.

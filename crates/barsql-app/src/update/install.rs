@@ -11,6 +11,8 @@ use super::Release;
 const MAX_ENTRIES: usize = 50_000;
 const MAX_TOTAL_SIZE: u64 = 2 << 30;
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+// A dead connection fails the download after this long without data, which also bounds how long a cancel waits.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 // Each download gets its own barsql-update-<pid>-<nanos> folder in the temp directory.
 pub(crate) const STAGING_PREFIX: &str = "barsql-update-";
 
@@ -69,11 +71,23 @@ pub(super) fn staging_dir_in(parent: &Path, mut nanos: u128) -> io::Result<PathB
     fs::create_dir_all(parent)?;
     loop {
         let dir = parent.join(format!("{STAGING_PREFIX}{}-{nanos}", std::process::id()));
-        match fs::create_dir(&dir) {
+        match create_private_dir(&dir) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => nanos += 1,
             result => return result.map(|()| dir),
         }
     }
+}
+
+// The admin step installs what is in the folder then, so only its owner may change it.
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(dir)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir(dir)
 }
 
 // Downloads to a fresh staging folder, checks the SHA256SUMS digest, then unpacks. An asset without a
@@ -81,10 +95,19 @@ pub(super) fn staging_dir_in(parent: &Path, mut nanos: u128) -> io::Result<PathB
 pub fn download_and_stage(
     release: &Release,
     stop: &AtomicBool,
+    on_event: impl FnMut(InstallEvent),
+) -> Result<Staged, InstallError> {
+    download_and_stage_within(release, stop, READ_TIMEOUT, on_event)
+}
+
+pub(super) fn download_and_stage_within(
+    release: &Release,
+    stop: &AtomicBool,
+    read_timeout: Duration,
     mut on_event: impl FnMut(InstallEvent),
 ) -> Result<Staged, InstallError> {
     let dir = staging_dir().map_err(|e| InstallError::new(Stage::Download, e))?;
-    let result = stage_into(&dir, release, stop, &mut on_event);
+    let result = stage_into(&dir, release, stop, read_timeout, &mut on_event);
     if result.is_err() {
         let _ = fs::remove_dir_all(&dir);
     }
@@ -95,11 +118,13 @@ fn stage_into(
     dir: &Path,
     release: &Release,
     stop: &AtomicBool,
+    read_timeout: Duration,
     on_event: &mut impl FnMut(InstallEvent),
 ) -> Result<Staged, InstallError> {
     let download = |e: String| InstallError::new(Stage::Download, e);
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_per_read(Some(read_timeout))
         .user_agent(format!("BarSQL/{}", crate::VERSION))
         .build()
         .into();

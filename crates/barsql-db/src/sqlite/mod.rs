@@ -12,6 +12,7 @@ use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{Connection, InterruptHandle, OpenFlags, ToSql, params_from_iter};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
+use crate::cancel::mark_cancelled;
 use crate::event::{ScriptEvent, Sink, StatementResult, emit};
 use crate::lite::{LiteRef, LiteRows, LiteSource, LiteValue, values};
 use crate::script::{self, Buffered, StatementRun, StatementRunner, summary_for_exec, summary_for_rows};
@@ -27,9 +28,10 @@ pub struct SqliteConnectOptions {
 }
 
 impl SqliteConnectOptions {
-    // Any `?` query is dropped, so a stored path cannot smuggle in open flags or pragmas.
+    // A file: URI's query is dropped, so a stored path cannot smuggle in open flags or pragmas.
     pub fn from_config(cfg: &ConnectionConfig) -> Self {
-        let path = cfg.file_path.split('?').next().unwrap_or_default();
+        let uri = cfg.file_path.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
+        let path = if uri { cfg.file_path.split('?').next().unwrap_or_default() } else { &cfg.file_path };
         let extensions = cfg.active_extensions().map(PathBuf::from).collect();
         Self { path: PathBuf::from(path), read_only: cfg.read_only, extensions }
     }
@@ -50,19 +52,20 @@ impl SqliteEngine {
     pub async fn connect(options: SqliteConnectOptions) -> Result<Arc<Self>, QueryError> {
         let opened = options.clone();
         let (conn, added) = tokio::task::spawn_blocking(move || -> Result<_, QueryError> {
-            let conn = Connection::open_with_flags(
-                &opened.path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )
-            .map_err(|err| lite_error(&err))?;
+            let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            if !opened.read_only {
+                flags |= OpenFlags::SQLITE_OPEN_CREATE;
+            }
+            let conn = Connection::open_with_flags(&opened.path, flags).map_err(|err| lite_error(&err))?;
             conn.execute_batch("PRAGMA foreign_keys = ON").map_err(|err| lite_error(&err))?;
             if opened.read_only {
                 conn.execute_batch("PRAGMA query_only = true").map_err(|err| lite_error(&err))?;
             }
+            // Reads the header, so a file that isn't a database fails here.
+            conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())).map_err(|err| lite_error(&err))?;
             // After query_only, so an extension setting itself up can't write to a read-only file.
             // A later failure must still tear down the ones that loaded.
             let added = extensions::load(&conn, &opened.extensions).inspect_err(|_| extensions::finalize(&conn))?;
-            conn.query_row("SELECT 1", [], |_| Ok(())).map_err(|err| lite_error(&err))?;
             Ok((conn, added))
         })
         .await
@@ -134,7 +137,7 @@ impl SqliteSession {
         }
     }
 
-    fn release(&mut self) {
+    pub(crate) fn release(&mut self) {
         if !self.in_transaction {
             self.guard = None;
         }
@@ -321,16 +324,15 @@ fn stream_statement(
             Err(err) => fail(lite_error(&err), None),
         };
     }
-    let columns: Arc<[ColumnMeta]> = prepared
-        .columns()
-        .enumerate()
-        .map(|(i, c)| ColumnMeta {
-            name: c.name().to_string(),
-            type_name: c.decl_type().unwrap_or("").to_uppercase(),
-            origin: origin(&prepared, i),
+    let heads = column_heads(&conn, stmt).unwrap_or_default();
+    let columns: Arc<[ColumnMeta]> = (0..width)
+        .map(|i| {
+            let (name, decl_type) = heads.get(i).cloned().unwrap_or_default();
+            ColumnMeta { name, type_name: decl_type.to_uppercase(), origin: origin(&prepared, i) }
         })
         .collect();
-    emit(ScriptEvent::Meta { result_index: index, columns: columns.clone(), statement: stmt.into() });
+    let statement = stmt.into();
+    emit(ScriptEvent::Meta { result_index: index, statement_start: index, columns: columns.clone(), statement });
     let time_columns: Vec<bool> = columns.iter().map(|c| values::is_time_type(&c.type_name)).collect();
     let mut rows = prepared.raw_query();
     let mut builder = ChunkBuilder::new(width, batch_rows.min(1024));
@@ -393,13 +395,6 @@ impl Drop for ProgressGuard<'_> {
     fn drop(&mut self) {
         let _ = self.0.progress_handler(0, None::<fn() -> bool>);
     }
-}
-
-fn mark_cancelled(mut error: QueryError, cancel: &Cancel) -> QueryError {
-    if cancel.is_cancelled() {
-        error.cancelled = true;
-    }
-    error
 }
 
 pub(crate) fn lite_value(value: &Value) -> rusqlite::types::Value {
@@ -505,6 +500,31 @@ fn error_string(primary: i32) -> &'static str {
         25 => "column index out of range",
         26 => "file is not a database",
         _ => "unknown error",
+    }
+}
+
+// Names and declared types, read lossily: rusqlite's columns() panics on bytes that aren't UTF-8.
+fn column_heads(conn: &Connection, sql: &str) -> Option<Vec<(String, String)>> {
+    use rusqlite::ffi;
+    let lossy = |text: *const std::ffi::c_char| match text.is_null() {
+        true => String::new(),
+        // SAFETY: SQLite returns a NUL-terminated string that lives until the statement is finalized.
+        false => unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy().into_owned(),
+    };
+    let len = std::ffi::c_int::try_from(sql.len()).ok()?;
+    let mut stmt = std::ptr::null_mut();
+    // SAFETY: the handle lives as long as conn, and the statement is finalized before returning.
+    unsafe {
+        let prepared =
+            ffi::sqlite3_prepare_v2(conn.handle(), sql.as_ptr().cast(), len, &mut stmt, std::ptr::null_mut());
+        if prepared != ffi::SQLITE_OK || stmt.is_null() {
+            return None;
+        }
+        let heads = (0..ffi::sqlite3_column_count(stmt))
+            .map(|i| (lossy(ffi::sqlite3_column_name(stmt, i)), lossy(ffi::sqlite3_column_decltype(stmt, i))))
+            .collect();
+        ffi::sqlite3_finalize(stmt);
+        Some(heads)
     }
 }
 

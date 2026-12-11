@@ -22,20 +22,29 @@ fn resolve() -> PathBuf {
     let cfg_dir = dirs::config_dir();
 
     let dev_mode = exe_dir.as_deref().is_some_and(is_cargo_target_dir);
-    let portable = exe_dir
-        .as_deref()
-        .filter(|_| !dev_mode)
-        .map(|exe| portable_data_dir(env::consts::OS, exe))
-        // Admins can write to /Applications, but every account shares it, so a data folder is only reused there.
-        .filter(|cand| cand.exists() || !cand.parent().is_some_and(root_owned))
-        .filter(|cand| is_writable_dir(cand));
+    let portable = exe_dir.as_deref().filter(|_| !dev_mode).and_then(|exe| portable_candidate(env::consts::OS, exe));
     resolve_data_dir(dev_mode, wd.as_deref(), portable.as_deref(), cfg_dir.as_deref(), exe_dir.as_deref())
+}
+
+// Admins can write to /Applications and installed copies, but every account shares them, so a data folder is only reused there.
+fn portable_candidate(os: &str, exe_dir: &Path) -> Option<PathBuf> {
+    let cand = portable_data_dir(os, exe_dir);
+    let shared = cand.parent().is_some_and(root_owned) || exe_dir.join("uninstall.exe").is_file();
+    ((cand.exists() || !shared) && is_writable_dir(&cand)).then_some(cand)
 }
 
 pub fn ensure_data_dir() -> io::Result<PathBuf> {
     let dir = data_dir();
-    fs::create_dir_all(&dir)?;
+    create_private_dir(&dir)?;
     Ok(dir)
+}
+
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
 }
 
 fn resolve_data_dir(
@@ -204,6 +213,32 @@ mod tests {
         assert!(!is_cargo_target_dir(Path::new("/src/barsql/target/debug/build/out")));
         assert!(!is_cargo_target_dir(Path::new(r"C:\Program Files\BarSQL")));
         assert!(!is_cargo_target_dir(Path::new("/Applications/BarSQL.app/Contents/MacOS")));
+    }
+
+    #[test]
+    fn installed_copies_reuse_but_never_create_a_data_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path();
+        let data = exe.join(DATA_FOLDER_NAME);
+        assert_eq!(portable_candidate("windows", exe), Some(data.clone()), "unpacked zip");
+        fs::write(exe.join("uninstall.exe"), b"").unwrap();
+        assert_eq!(portable_candidate("windows", exe), None, "installed copy");
+        fs::create_dir(&data).unwrap();
+        assert_eq!(portable_candidate("windows", exe), Some(data), "existing folder keeps being used");
+    }
+
+    #[test]
+    fn the_data_folder_is_private() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("a").join(DATA_FOLDER_NAME);
+        create_private_dir(&dir).unwrap();
+        create_private_dir(&dir).unwrap();
+        assert!(dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        }
     }
 
     #[test]

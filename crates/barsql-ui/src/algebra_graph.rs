@@ -5,7 +5,8 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
-use barsql_core::{ConnectionConfig, SqlDialect};
+use barsql_core::{ConnectionConfig, SqlDialect, TableInfo};
+use barsql_sql::algebra::Operator;
 use barsql_sql::{AlgebraError, AlgebraNode, Column, Item, TableRef, algebra, columns, display_type};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::{Align, Placement, Positioner};
@@ -20,7 +21,7 @@ use crate::er_diagram::layout::{BODY_PAD, BOX_GAP as GAP_X, HEADER_H, LINK_GAP a
 use crate::er_diagram::link::{self, Link, Mark};
 use crate::er_diagram::search::Search;
 use crate::er_diagram::zoom::{self, Viewport};
-use crate::er_diagram::{FADED, TextWidths, alias_label, paint_dots, save_svg};
+use crate::er_diagram::{CULL_SPARE, FADED, TextWidths, alias_label, save_svg};
 use crate::form;
 use crate::fuzzy::substring_rank;
 use crate::i18n::{I18n, compact, t, t_count, t_with};
@@ -76,33 +77,27 @@ struct Flat {
 }
 
 fn shallow(node: &AlgebraNode) -> AlgebraNode {
-    let AlgebraNode { symbol, detail, items, span, table, rows, alias, .. } = node;
-    let (detail, items, span, table) = (detail.clone(), items.clone(), span.clone(), table.clone());
-    AlgebraNode { symbol, detail, children: vec![], items, span, table, rows: *rows, alias: alias.clone() }
-}
-
-// A join's kind, if it says one, and its condition.
-fn join_parts(detail: &str) -> (Option<&str>, &str) {
-    const KINDS: [&str; 10] =
-        ["CROSS APPLY", "OUTER APPLY", "LEFT ARRAY", "ARRAY", "LEFT", "RIGHT", "FULL", "CROSS", "SEMI", "ANTI"];
-    let kind =
-        KINDS.into_iter().find(|kind| detail.strip_prefix(kind).is_some_and(|r| r.is_empty() || r.starts_with(' ')));
-    let rest = kind.map_or(detail, |kind| detail[kind.len()..].trim_start());
-    (kind, rest.strip_prefix("ON ").unwrap_or(rest))
+    let AlgebraNode { op, symbol, detail, items, span, table, rows, alias, .. } = node;
+    let (op, detail, items, span, table) = (op.clone(), detail.clone(), items.clone(), span.clone(), table.clone());
+    AlgebraNode { op, symbol, detail, children: vec![], items, span, table, rows: *rows, alias: alias.clone() }
 }
 
 fn body_of(node: &AlgebraNode) -> Body {
     let lines = |text: &str| if text.is_empty() { Body::None } else { Body::Lines(vec![text.to_string()]) };
-    match node.symbol {
-        "" => Body::None,
-        "π" | "γ" | "τ" if !node.items.is_empty() => Body::Pills(pill_rows(&node.items)),
-        "ρ" if !node.items.is_empty() => {
+    match &node.op {
+        Operator::Table => Body::None,
+        Operator::Project | Operator::Group | Operator::Sort if !node.items.is_empty() => {
+            Body::Pills(pill_rows(&node.items))
+        }
+        Operator::Rename if !node.items.is_empty() => {
             let columns = node.items.iter().map(|item| item.label.as_str()).collect::<Vec<_>>().join(", ");
             Body::Pills(vec![vec![format!("{}({columns})", node.detail)]])
         }
-        "ρ" | "limit" if !node.detail.is_empty() => Body::Pills(vec![vec![node.detail.clone()]]),
-        "σ" if node.items.len() > 1 => Body::Conditions(node.items.iter().map(|item| item.expr.clone()).collect()),
-        "⋈" => lines(join_parts(&node.detail).1),
+        Operator::Rename | Operator::Limit if !node.detail.is_empty() => Body::Pills(vec![vec![node.detail.clone()]]),
+        Operator::Select if node.items.len() > 1 => {
+            Body::Conditions(node.items.iter().map(|item| item.expr.clone()).collect())
+        }
+        Operator::Join { condition, .. } => lines(condition),
         _ => lines(&node.detail),
     }
 }
@@ -309,11 +304,23 @@ impl Layout {
     }
 }
 
-// `lit` draws just the lines at that operator, lit.
-fn paint_edges(layout: &Layout, lit: Option<usize>, color: Hsla, bounds: Bounds<Pixels>, window: &mut Window) {
-    for &(parent, child) in &layout.edges {
-        if lit.is_none_or(|ix| ix == parent || ix == child) {
-            link::paint(&layout.edge_path(parent, child), color, lit.is_some(), bounds, window);
+// Each edge's ends, line and the room it takes.
+type Links = Rc<Vec<((usize, usize), Link, zoom::Rect)>>;
+
+fn links(layout: &Layout) -> Links {
+    let link = |&(parent, child): &(usize, usize)| {
+        let link = layout.edge_path(parent, child);
+        ((parent, child), link, link.rect())
+    };
+    Rc::new(layout.edges.iter().map(link).collect())
+}
+
+// `lit` draws just the lines at that operator, lit. Lines out of sight aren't built.
+fn paint_edges(links: &Links, lit: Option<usize>, color: Hsla, bounds: Bounds<Pixels>, window: &mut Window) {
+    let shown = zoom::Rect::shown(bounds, window);
+    for &((parent, child), ref link, room) in links.iter() {
+        if lit.is_none_or(|ix| ix == parent || ix == child) && shown.meets(&room) {
+            link::paint(link, color, lit.is_some(), bounds, window);
         }
     }
 }
@@ -408,10 +415,21 @@ fn qualifier(table: &TableRef) -> Option<&str> {
 }
 
 // The schema and name, as loaded, of the table `table` stands for.
-fn find_table(cx: &App, connection_id: &str, table: &TableRef) -> Option<(String, String)> {
+fn find_table(cx: &App, connection: &ConnectionConfig, table: &TableRef) -> Option<(String, String)> {
     let (name, schema) = (table.parts.last()?, qualifier(table));
-    let loaded = schema::get(cx, connection_id)?;
-    loaded.loaded_tables().into_iter().find_map(|(listed, tables)| {
+    let loaded = schema::get(cx, &connection.id)?.loaded_tables();
+    pick_table(loaded, schema, name, &connection.default_browse_schema())
+}
+
+// In its own schema, else the default one first, as the query builder finds it.
+fn pick_table(
+    mut loaded: Vec<(&str, &[TableInfo])>,
+    schema: Option<&str>,
+    name: &str,
+    default: &str,
+) -> Option<(String, String)> {
+    loaded.sort_by_key(|(listed, _)| !listed.eq_ignore_ascii_case(default));
+    loaded.into_iter().find_map(|(listed, tables)| {
         if schema.is_some_and(|wanted| !wanted.eq_ignore_ascii_case(listed)) {
             return None;
         }
@@ -420,9 +438,9 @@ fn find_table(cx: &App, connection_id: &str, table: &TableRef) -> Option<(String
     })
 }
 
-fn table_columns(cx: &App, connection_id: &str, table: &TableRef) -> Option<Vec<(String, String)>> {
-    let (schema, table) = find_table(cx, connection_id, table)?;
-    let columns = schema::get(cx, connection_id)?.columns(&schema, &table)?;
+fn table_columns(cx: &App, connection: &ConnectionConfig, table: &TableRef) -> Option<Vec<(String, String)>> {
+    let (schema, table) = find_table(cx, connection, table)?;
+    let columns = schema::get(cx, &connection.id)?.columns(&schema, &table)?;
     Some(columns.iter().map(|c| (c.name.clone(), c.data_type.clone())).collect())
 }
 
@@ -443,7 +461,7 @@ struct Preview {
 
 impl Preview {
     fn new(node: &AlgebraNode, connection: &ConnectionConfig, tone: Hsla, title: SharedString, cx: &App) -> Self {
-        let lookup = |table: &TableRef| table_columns(cx, &connection.id, table);
+        let lookup = |table: &TableRef| table_columns(cx, connection, table);
         let columns = columns(node, &lookup);
         let tables: HashSet<String> =
             columns.iter().filter(|c| !c.table.is_empty()).map(|c| c.table.to_lowercase()).collect();
@@ -552,6 +570,7 @@ pub struct AlgebraGraph {
     connection: ConnectionConfig,
     focus: FocusHandle,
     layout: Rc<Layout>,
+    links: Links,
     selected: Option<usize>,
     viewport: Viewport,
     search: Search,
@@ -576,8 +595,14 @@ impl AlgebraGraph {
     ) -> Self {
         let layout = arrange(root);
         let hint = search_hint(&layout, cx);
-        let (search, searching) =
-            Search::new(hint, |this: &mut Self| &mut this.search, Self::rank, Self::show, window, cx);
+        let (search, searching) = Search::new(
+            hint,
+            |this: &mut Self| &mut this.search,
+            |this: &Self, query: &str, cx: &App| Some(this.rank(query, cx)),
+            Self::show,
+            window,
+            cx,
+        );
         let subscriptions = vec![
             searching,
             cx.observe_global_in::<I18n>(window, |this, window, cx| {
@@ -601,6 +626,7 @@ impl AlgebraGraph {
             connection,
             focus: cx.focus_handle(),
             viewport: Viewport::new(layout.width, layout.height),
+            links: links(&layout),
             layout: Rc::new(layout),
             selected: None,
             search,
@@ -626,7 +652,7 @@ impl AlgebraGraph {
                 self.tables[ix] = None;
             }
             if self.tables[ix].is_none() {
-                self.tables[ix] = find_table(cx, &id, table);
+                self.tables[ix] = find_table(cx, &self.connection, table);
                 match &self.tables[ix] {
                     // The schema cache keeps the load going.
                     Some((schema, name)) => drop(schema::columns(&id, schema, name, cx)),
@@ -827,14 +853,14 @@ impl AlgebraGraph {
         svg::render(&self.layout, &titles, &rows, &look)
     }
 
-    fn export(&self, cx: &App) {
-        save_svg(self.svg(cx), &t(cx, "algebra.title"), cx);
+    fn export(&self, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        save_svg(&t(cx, "algebra.title"), move |cx| Some(this.upgrade()?.read(cx).svg(cx)), cx);
     }
 
     // Like an ER table: a header with the operator, and under it what it works on: pills where it lists things, else
     // the condition or expression as code.
-    fn node(&self, ix: usize, tone: Hsla, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
+    fn node(&self, ix: usize, tone: Hsla, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let flat = &self.layout.flat[ix];
         let node = &flat.node;
         let (x, y, height) = self.layout.boxes[ix];
@@ -852,7 +878,7 @@ impl AlgebraGraph {
         };
         let faded = !self.search.matches.is_empty() && !hit && !picked;
         // The kind of join sits in the header, and the body keeps the condition.
-        let tag = if node.symbol == "⋈" { join_parts(&node.detail).0.map(str::to_string) } else { None };
+        let tag = node.op.join_tag();
         let has_body = !matches!(flat.body, Body::None);
         let header = h_flex()
             .debug_selector(move || format!("ra-header-{ix}"))
@@ -872,7 +898,7 @@ impl AlgebraGraph {
                     .min_w_0()
                     .truncate()
                     .font_semibold()
-                    .child(title.clone()),
+                    .child(title),
             )
             .children(
                 node.alias.clone().map(|alias| alias_label(alias, cx).debug_selector(move || format!("ra-alias-{ix}"))),
@@ -893,7 +919,7 @@ impl AlgebraGraph {
                     .text_color(theme.muted_foreground)
                     .child(tag)
             }));
-        let body = body_element(&flat.body, ix, &theme);
+        let body = body_element(&flat.body, ix, theme);
         v_flex()
             .id(("ra-node", ix))
             .debug_selector(move || format!("ra-node-{ix}"))
@@ -933,18 +959,26 @@ impl Render for AlgebraGraph {
         // A picked operator's lines light up in its colour, over the rest faded.
         let picked = self.selected.map(|ix| (ix, tone(layout.flat[ix].node.symbol, base)));
         let edge = link::color(&theme, if picked.is_some() { 0.15 } else { 0.6 });
+        // Only nodes near the view are built, and the rested-on and picked ones so they hear the pointer leave.
+        let built = self.viewport.visible(window.rem_size(), CULL_SPARE).unwrap_or(zoom::Rect::ALL);
+        let kept = |ix: usize| self.selected == Some(ix) || self.hover.as_ref().is_some_and(|(at, _)| *at == ix);
         let nodes: Vec<AnyElement> = (0..layout.flat.len())
+            .filter(|&ix| {
+                let (x, y, height) = layout.boxes[ix];
+                built.meets(&zoom::Rect { left: x, top: y, right: x + NODE_W, bottom: y + height }) || kept(ix)
+            })
             .map(|ix| {
                 let tone = tone(layout.flat[ix].node.symbol, base);
-                self.node(ix, tone, cx)
+                self.node(ix, tone, &theme, cx)
             })
             .collect();
-        let (all, lit) = (layout.clone(), layout.clone());
+        let (all, lit) = (self.links.clone(), self.links.clone());
         let content = div()
             .relative()
             .flex_none()
             .w(rems(layout.width))
             .h(rems(layout.height))
+            .child(zoom::culled(built))
             .child(
                 canvas(|_, _, _| {}, move |bounds, _, window, _| paint_edges(&all, None, edge, bounds, window))
                     .absolute()
@@ -963,19 +997,11 @@ impl Render for AlgebraGraph {
                 }
             }))
             .child(zoom::stage(zoom::zoomed(self.viewport.zoom, content)));
-        let (scroll, zoomed, dot) = (self.viewport.scroll.clone(), self.viewport.zoom, theme.border);
-        let dots =
-            canvas(|_, _, _| {}, move |bounds, _, window, _| paint_dots(bounds, scroll.offset(), zoomed, dot, window))
-                .absolute()
-                .inset_0();
+        let canvas = zoom::canvas(&self.viewport, Self::viewport, theme.border, area, cx);
         v_flex().size_full().track_focus(&self.focus).bg(theme.background).child(self.toolbar(window, cx)).child(
-            div()
-                .relative()
+            canvas
                 .flex_1()
                 .min_h_0()
-                .child(dots)
-                .child(area)
-                .child(zoom::wheel_zoom(Self::viewport, cx))
                 .children(self.preview_card(window, cx))
                 .hover_scrollbar(&self.viewport.scroll, ScrollbarAxis::Both),
         )
@@ -991,8 +1017,7 @@ pub(crate) fn report(error: AlgebraError, sql: &str, cx: &mut App) {
     let message = match error {
         AlgebraError::NotQuery => t(cx, "algebra.notQuery"),
         AlgebraError::Syntax(at) => {
-            let line = sql.get(at..).and_then(|rest| rest.lines().next()).unwrap_or_default();
-            let near: String = line.trim_end().chars().take(24).collect();
+            let near = near(sql, at);
             match near.is_empty() {
                 true => t(cx, "algebra.syntaxEnd"),
                 false => t_with(cx, "algebra.syntax", &[("near", &near)]),
@@ -1002,14 +1027,20 @@ pub(crate) fn report(error: AlgebraError, sql: &str, cx: &mut App) {
     toast::error(message, cx);
 }
 
+// What a syntax error points at: up to 24 characters of its line, empty at the end.
+pub(crate) fn near(sql: &str, at: usize) -> String {
+    let line = sql.get(at..).and_then(|rest| rest.lines().next()).unwrap_or_default();
+    line.trim_end().chars().take(24).collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use barsql_core::SqlDialect;
+    use barsql_core::{SqlDialect, TableInfo};
     use barsql_sql::{Item, Source, algebra};
 
     use gpui_kit::{Modifiers, TestAppContext, VisualTestContext, point, px, size};
 
-    use super::{AlgebraGraph, PREVIEW_DELAY, arrange, find, join_parts, op, pill_rows};
+    use super::{AlgebraGraph, Body, PREVIEW_DELAY, arrange, find, op, pick_table, pill_rows};
     use crate::schema;
     use crate::test_support::{Env, in_root, settle};
 
@@ -1080,11 +1111,35 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_name_stands_for_the_default_schemas_table_first() {
+        let info =
+            |schema: &str, name: &str| TableInfo { schema: schema.into(), name: name.into(), kind: "table".into() };
+        let (audit, public) = ([info("audit", "Users")], [info("public", "users")]);
+        let loaded = || vec![("audit", &audit[..]), ("public", &public[..])];
+        let found = pick_table(loaded(), None, "USERS", "public");
+        assert_eq!(found, Some(("public".into(), "users".into())), "not the first loaded schema's");
+        assert_eq!(pick_table(loaded(), Some("Audit"), "users", "public"), Some(("audit".into(), "Users".into())));
+        assert_eq!(pick_table(loaded(), None, "users", "main"), Some(("audit".into(), "Users".into())));
+    }
+
+    #[test]
     fn a_join_header_takes_kinds_of_more_than_one_word() {
-        assert_eq!(join_parts("CROSS APPLY"), (Some("CROSS APPLY"), ""));
-        assert_eq!(join_parts("LEFT ON a.id = b.id"), (Some("LEFT"), "a.id = b.id"));
-        assert_eq!(join_parts("ON a = b"), (None, "a = b"));
-        assert_eq!(join_parts("LEFTOVER"), (None, "LEFTOVER"));
+        let join = |sql: &str, dialect| {
+            let layout = arrange(algebra(sql, dialect).unwrap());
+            let flat = layout.flat.into_iter().find(|f| f.node.symbol == "⋈").unwrap();
+            let body = match flat.body {
+                Body::Lines(lines) => lines.concat(),
+                _ => String::new(),
+            };
+            (flat.node.op.join_tag(), body)
+        };
+        let apply = join("SELECT * FROM a CROSS APPLY f(a.x)", SqlDialect::TSql);
+        assert_eq!(apply, (Some("CROSS APPLY"), String::new()));
+        let left = join("SELECT * FROM a LEFT JOIN b ON a.id = b.id", SqlDialect::Postgres);
+        assert_eq!(left, (Some("LEFT"), "a.id = b.id".into()));
+        assert_eq!(join("SELECT * FROM a JOIN b ON a = b", SqlDialect::Postgres), (None, "a = b".into()));
+        let leftover = join("SELECT * FROM a JOIN b USING (leftover)", SqlDialect::Postgres);
+        assert_eq!(leftover, (None, "USING (leftover)".into()));
     }
 
     #[test]
@@ -1114,10 +1169,34 @@ mod tests {
         assert_eq!(layout.subtree(0), &*layout.root);
     }
 
+    // A wide graph zoomed in builds the nodes near the view, not the rest.
+    #[gpui_kit::test]
+    fn only_the_nodes_near_the_view_are_built(cx: &mut TestAppContext) {
+        let tables: Vec<String> = (0..24).map(|i| format!("SELECT * FROM t{i}")).collect();
+        let sql: &'static str = tables.join(" UNION ALL ").leak();
+        let env = Env::new(cx);
+        let (root, connection) = (algebra(sql, SqlDialect::Sqlite).unwrap(), env.connection);
+        let (graph, cx) = in_root(cx, |window, cx| AlgebraGraph::new(connection, root, window, cx));
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        draw(cx);
+        cx.update(|window, cx| {
+            graph.update(cx, |graph, cx| {
+                graph.viewport.zoom_to(super::zoom::MAX, None, window.rem_size());
+                graph.show(0, window, cx);
+                cx.notify();
+            })
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("ra-node-0").is_some(), "the root, in view, is built");
+        let count = (0..200).filter(|ix| cx.debug_bounds(format!("ra-node-{ix}").leak()).is_some()).count();
+        let total = arrange(algebra(sql, SqlDialect::Sqlite).unwrap()).flat.len();
+        assert!(count > 0 && count * 3 < total, "{count} of {total} nodes built");
+    }
+
     #[gpui_kit::test]
     fn a_rested_on_operator_lists_its_columns_beside_it(cx: &mut TestAppContext) {
         let (env, cx) = open("SELECT * FROM things WHERE id > 1", cx);
-        let id = env.connection.id.clone();
+        let id = env.connection.id;
         settle(cx, |cx| cx.update(|_, cx| schema::get(cx, &id).and_then(|s| s.columns("main", "things")).is_some()));
         draw(cx);
         let node = cx.debug_bounds("ra-node-0").expect("the projection is drawn");

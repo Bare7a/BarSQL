@@ -206,6 +206,24 @@ fn names_are_folded_and_quoted_as_each_engine_reads_them() {
 }
 
 #[test]
+fn a_cross_join_with_a_condition_keeps_it() {
+    for driver in [MySql, Sqlite] {
+        let design = read("SELECT * FROM users u CROSS JOIN orders o ON o.user_id = u.id", &driver);
+        assert!(render(&design, &driver).ends_with("INNER JOIN orders o ON o.user_id = u.id"), "{driver}");
+        let design = read("SELECT * FROM users u CROSS JOIN orders o USING (id)", &driver);
+        assert!(render(&design, &driver).ends_with("INNER JOIN orders o USING (id)"), "{driver}");
+    }
+}
+
+#[test]
+fn reserved_words_of_the_engine_stay_quoted() {
+    let design = read("SELECT `rank`, `groups` FROM `window`", &MySql);
+    assert_eq!(render(&design, &MySql), "SELECT `rank`, `groups`\nFROM `window`");
+    let design = read("SELECT \"to\" FROM \"for\"", &Postgres);
+    assert_eq!(render(&design, &Postgres), "SELECT \"to\"\nFROM \"for\"");
+}
+
+#[test]
 fn tops_stars_and_distinct_come_through() {
     let design = read("SELECT DISTINCT TOP (5) o.*, u.name FROM orders o, users u", &SqlServer);
     assert!(design.distinct);
@@ -400,6 +418,18 @@ fn grouping_follows_every_aggregate_the_query_has() {
     assert!(with_tables(&["orders"]).group_by.is_empty() && !with_tables(&["orders"]).aggregated());
 }
 
+// MySQL's `#` starts a comment, Postgres's is an operator.
+#[test]
+fn sql_as_written_is_read_in_the_designs_dialect() {
+    let commented = || Item::Value { value: Operand::Expr("status # count(id)".into()), alias: None };
+    let mut design = read("SELECT status FROM orders", &MySql);
+    design.add_item(commented());
+    assert!(!design.aggregated() && design.group_by.is_empty());
+    let mut design = read("SELECT status FROM orders", &Postgres);
+    design.add_item(commented());
+    assert!(design.aggregated() && design.group_by == [Operand::Column(col(0, "status"))]);
+}
+
 #[test]
 fn positions_in_order_by_and_group_by_follow_their_items() {
     let mut design = read("SELECT id, name FROM users ORDER BY 2 DESC", &Postgres);
@@ -408,6 +438,62 @@ fn positions_in_order_by_and_group_by_follow_their_items() {
     assert!(render(&design, &Postgres).ends_with("ORDER BY name DESC"));
     let design = read("SELECT status, COUNT(*) FROM orders GROUP BY 1", &Postgres);
     assert_eq!(design.group_by, [Operand::Column(col(0, "status"))]);
+}
+
+#[test]
+fn a_position_after_a_star_stays_a_position() {
+    for sql in [
+        "SELECT u.*, o.total FROM users u JOIN orders o ON o.user_id = u.id ORDER BY 2",
+        "SELECT *, id FROM users ORDER BY 2",
+    ] {
+        let design = read(sql, &Postgres);
+        assert_eq!(design.order_by[0].by, Operand::Expr("2".into()), "{sql}");
+        assert!(render(&design, &Postgres).ends_with("ORDER BY 2"), "{sql}");
+    }
+    let design = read("SELECT id, u.* FROM users u ORDER BY 1", &Postgres);
+    assert_eq!(design.order_by[0].by, Operand::Column(col(0, "id")));
+}
+
+#[test]
+fn a_comma_before_an_outer_join_is_refused_except_in_sqlite() {
+    let sql = "SELECT * FROM users u, orders o RIGHT JOIN payments p ON p.order_id = o.id";
+    for driver in [Postgres, MySql, SqlServer] {
+        assert_eq!(import(sql, &driver, &columns), Err(ImportError::Unsupported("FROM …, … RIGHT JOIN".into())));
+    }
+    let full = sql.replace("RIGHT", "FULL");
+    assert_eq!(import(&full, &Postgres, &columns), Err(ImportError::Unsupported("FROM …, … FULL JOIN".into())));
+    assert!(
+        render(&read(sql, &Sqlite), &Sqlite)
+            .ends_with("CROSS JOIN orders o\nRIGHT JOIN payments p ON p.order_id = o.id")
+    );
+    let design = read("SELECT * FROM users u RIGHT JOIN orders o ON o.user_id = u.id, payments p", &Postgres);
+    assert_eq!(design.tables.len(), 3);
+    let left = read("SELECT * FROM users u, orders o LEFT JOIN payments p ON p.order_id = o.id", &Postgres);
+    assert_eq!(left.tables.len(), 3);
+}
+
+#[test]
+fn a_mysql_double_bar_in_a_join_keeps_the_condition_whole() {
+    let sql = "SELECT * FROM users u JOIN orders o ON o.user_id = u.id AND o.total > 1 || o.status = 'x'";
+    let design = read(sql, &MySql);
+    let join = design.tables[1].join.as_ref().expect("joined");
+    assert!(join.on.is_empty());
+    assert_eq!(join.extra, ["o.user_id = u.id AND o.total > 1 || o.status = 'x'"]);
+    assert!(
+        render(&design, &MySql).ends_with("INNER JOIN orders o ON o.user_id = u.id AND o.total > 1 || o.status = 'x'")
+    );
+}
+
+#[test]
+fn an_in_without_brackets_stays_as_written() {
+    for (sql, driver) in [
+        ("SELECT * FROM users WHERE id IN ids", ClickHouse),
+        ("SELECT * FROM users WHERE id NOT IN [1, 2]", ClickHouse),
+    ] {
+        let design = read(sql, &driver);
+        assert!(matches!(design.filters[0], Condition::Raw(_)), "{sql}");
+        assert_eq!(render(&design, &driver), sql.replace(" FROM", "\nFROM").replace(" WHERE", "\nWHERE"));
+    }
 }
 
 // A sort by an item's alias follows the alias, and its value once the alias goes.

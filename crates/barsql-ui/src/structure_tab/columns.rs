@@ -8,7 +8,6 @@ use super::StructureTab;
 use super::sheet::{Shape, Value, flag};
 use crate::grid::Choices;
 use crate::i18n::{t, t_with};
-use crate::schema;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Field {
@@ -69,11 +68,11 @@ fn identity_choices(style: IdentityStyle) -> &'static [Identity] {
 }
 
 // The engine's usual types first, then the ones the loaded tables use.
-fn suggestions(tab: &StructureTab, cx: &App) -> Vec<String> {
+fn suggestions(tab: &StructureTab) -> Vec<String> {
     let mut out: Vec<String> = type_suggestions(&tab.connection.driver).iter().map(|t| t.to_string()).collect();
-    let used = schema::column_types(cx, &tab.connection.id);
+    let used = tab.from_cache.types.iter().cloned();
     let here = tab.draft.columns.iter().map(|row| row.column.data_type.clone());
-    for data_type in used.into_iter().chain(here).filter(|t| !t.trim().is_empty()) {
+    for data_type in used.chain(here).filter(|t| !t.trim().is_empty()) {
         if !out.iter().any(|known| known.eq_ignore_ascii_case(&data_type)) {
             out.push(data_type);
         }
@@ -127,7 +126,7 @@ pub(super) fn shape(tab: &StructureTab, cx: &App) -> Shape {
     }
     let at = |wanted: Field| fields.iter().position(|&field| field == wanted);
     if let Some(ix) = at(Field::Type) {
-        shape.choices.insert(ix, Choices { values: suggestions(tab, cx).into(), nullable: false, open: true });
+        shape.choices.insert(ix, Choices { values: suggestions(tab).into(), nullable: false, open: true });
     }
     if let Some(ix) = at(Field::Identity) {
         let labels =

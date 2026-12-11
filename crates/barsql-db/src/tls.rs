@@ -75,6 +75,16 @@ fn provider() -> Arc<CryptoProvider> {
 }
 
 fn webpki_verifier() -> Option<Arc<WebPkiServerVerifier>> {
+    static VERIFIER: OnceLock<Option<Arc<WebPkiServerVerifier>>> = OnceLock::new();
+    VERIFIER.get_or_init(load_webpki_verifier).clone()
+}
+
+#[cfg(test)]
+static ROOT_LOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn load_webpki_verifier() -> Option<Arc<WebPkiServerVerifier>> {
+    #[cfg(test)]
+    ROOT_LOADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut roots = RootCertStore::empty();
     for cert in rustls_native_certs::load_native_certs().certs {
         let _ = roots.add(cert);
@@ -185,5 +195,13 @@ mod tests {
         assert_eq!(TlsMode::mysql("disable"), TlsMode::Disable);
         assert!(TlsMode::Disable.client_config().is_none());
         assert!(TlsMode::Require.client_config().is_some());
+    }
+
+    #[test]
+    fn the_os_root_store_is_loaded_once() {
+        for mode in [TlsMode::VerifyFull, TlsMode::VerifyCa, TlsMode::VerifyFull] {
+            assert_eq!(mode.client_config().is_some(), webpki_verifier().is_some());
+        }
+        assert_eq!(ROOT_LOADS.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

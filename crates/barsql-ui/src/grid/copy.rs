@@ -21,24 +21,20 @@ pub struct CopyTarget {
 }
 
 pub fn resolve(selection: &Selection, view: &View) -> CopyTarget {
-    let columns = if selection.columns.is_empty() {
+    let columns = if selection.has_columns() {
+        view.columns.iter().copied().filter(|&c| selection.has_column(c)).collect()
+    } else {
         view.columns.to_vec()
-    } else {
-        view.columns.iter().copied().filter(|c| selection.columns.contains(c)).collect()
     };
-    let rows = if selection.rows.is_empty() {
-        (0..view.order.len()).filter_map(|display| view.order.global_at(display)).collect()
-    } else {
-        let mut rows: Vec<usize> = selection.rows.iter().copied().collect();
-        rows.sort_by_key(|&row| view.order.display_of(row));
-        rows
-    };
+    let rows = selection
+        .rows_in_order(view)
+        .unwrap_or_else(|| (0..view.order.len()).filter_map(|display| view.order.global_at(display)).collect());
     CopyTarget { columns, rows }
 }
 
 // A focused data cell with nothing selected copies just its raw value.
 pub fn single_cell(selection: &Selection, view: &View) -> Option<(usize, usize)> {
-    if !selection.rows.is_empty() || !selection.columns.is_empty() || selection.focus_col < 0 {
+    if !selection.is_empty() || selection.focus_col < 0 {
         return None;
     }
     let row = selection.focus_row?;
@@ -99,7 +95,10 @@ pub fn chunks(
             let Some(row) = rows.next() else {
                 return exporter.take()?.finish();
             };
-            let cells: Vec<_> = target.columns.iter().map(|&c| shown(&set, staged.as_ref(), row, c, dialect)).collect();
+            let cell = |c: usize| {
+                copy_cell(shown(&set, staged.as_ref(), row, c, dialect), &set.columns[c].type_name, Some(format))
+            };
+            let cells: Vec<_> = target.columns.iter().map(|&c| cell(c)).collect();
             if let Some(chunk) = exporter.as_mut()?.push(&cells) {
                 return Some(chunk);
             }
@@ -248,15 +247,17 @@ mod tests {
         let order = RowOrder::sorted(vec![2, 0, 1]);
         let columns = [0, 1, 2];
         let view = View { order: &order, columns: &columns };
-        let select = |rows: &[usize], columns: &[usize]| {
-            let mut selection = Selection::default();
-            selection.rows = rows.iter().copied().collect();
-            selection.columns = columns.iter().copied().collect();
-            selection
-        };
-        assert_eq!(resolve(&select(&[0, 2], &[]), &view), CopyTarget { columns: vec![0, 1, 2], rows: vec![2, 0] });
-        assert_eq!(resolve(&select(&[1], &[2, 1]), &view), CopyTarget { columns: vec![1, 2], rows: vec![1] });
-        let target = resolve(&select(&[], &[1]), &view);
+        let mut rows = Selection::default();
+        rows.click_gutter(0, true, false, &view);
+        rows.click_gutter(2, true, false, &view);
+        assert_eq!(resolve(&rows, &view), CopyTarget { columns: vec![0, 1, 2], rows: vec![2, 0] });
+        let mut cells = Selection::default();
+        cells.press_cell(2, 1, false, &view);
+        cells.drag_to(2, 2, &view);
+        assert_eq!(resolve(&cells, &view), CopyTarget { columns: vec![1, 2], rows: vec![1] });
+        let mut column = Selection::default();
+        column.click_header(1, true, false, &view);
+        let target = resolve(&column, &view);
         assert_eq!(export(&set(), None, ExportFormat::Text, None, None, &target), "cy\nann\nbob");
     }
 
@@ -301,6 +302,12 @@ mod tests {
         assert!(copy(ExportFormat::Json, None).contains("\"active\": true"), "{}", copy(ExportFormat::Json, None));
         let sql = copy(ExportFormat::Sql, Some(SqlDialect::Sqlite));
         assert!(sql.contains("(TRUE, FALSE)") && sql.contains("(FALSE, TRUE)"), "{sql}");
+        for format in barsql_io::EXPORT_FORMATS {
+            let dialect = Some(SqlDialect::Sqlite);
+            let saved: String =
+                chunks(set.clone(), None, format, Some("t".into()), dialect, target.clone()).map(|c| c.text).collect();
+            assert_eq!(saved, copy(format, dialect), "a file gets what the clipboard gets: {format:?}");
+        }
         assert_eq!(cell_text(&set, None, 0, 0, None), "TRUE", "a lone cell");
         assert_eq!(
             values(&set, None, &target, None)[0],
@@ -320,8 +327,8 @@ mod tests {
         assert_eq!(cell_text(&set(), None, 1, 2, None), "", "NULL copies as nothing");
         selection.focus(1, -1);
         assert_eq!(single_cell(&selection, &view), None, "the gutter is not a cell");
+        selection.click_gutter(0, true, false, &view);
         selection.focus(0, 0);
-        selection.rows.insert(0);
         assert_eq!(single_cell(&selection, &view), None);
     }
 

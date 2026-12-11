@@ -3,7 +3,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use barsql_core::QueryError;
+use barsql_core::{ColumnInfo, QueryError, TableDataRequest};
 use barsql_db::{Cancel, Engine, Session, join_error};
 use futures_util::future::join_all;
 use tokio::sync::OwnedMutexGuard;
@@ -18,6 +18,15 @@ pub(crate) struct Tabs {
     // The connection each tab's session is on, so closing a connection needn't wait on other connections' runs.
     connections: Mutex<HashMap<String, String>>,
     in_transaction: Mutex<HashSet<String>>,
+    // A table tab's columns as its first page read them, for its later pages.
+    table_columns: Mutex<HashMap<String, TableColumns>>,
+}
+
+struct TableColumns {
+    connection_id: String,
+    schema: String,
+    table: String,
+    columns: Vec<ColumnInfo>,
 }
 
 // An idle tab gives its connection back. Its next run opens a fresh session.
@@ -33,11 +42,23 @@ pub(crate) struct TabSlot {
     last_used: Option<Instant>,
     // Set when the tab closes, for work that took the slot before then.
     closed: bool,
+    // Set by a run that may leave SET, USE, temp tables or the like on the session.
+    pub(crate) keeps_state: bool,
+    #[cfg(test)]
+    pub(crate) broken: bool,
 }
 
 pub(crate) type TabGuard = OwnedMutexGuard<TabSlot>;
 
 impl TabSlot {
+    fn is_broken(&self) -> bool {
+        #[cfg(test)]
+        if self.broken {
+            return true;
+        }
+        self.session.as_ref().is_some_and(Session::is_broken)
+    }
+
     // The session as the tab's last run left it, if it's still open on `connection_id`.
     pub(crate) fn live_session(&mut self, connection_id: &str) -> Option<&mut Session> {
         let same = !self.closed && self.connection_id == connection_id;
@@ -56,6 +77,7 @@ impl Tabs {
     }
 
     fn remove(&self, tab_id: &str) -> Option<Slot> {
+        lock(&self.table_columns).remove(tab_id);
         lock(&self.connections).remove(tab_id);
         lock(&self.slots).remove(tab_id)
     }
@@ -105,6 +127,34 @@ impl Tabs {
     pub(crate) fn any_in_transaction(&self) -> bool {
         !lock(&self.in_transaction).is_empty()
     }
+
+    pub(crate) fn table_columns(
+        &self,
+        tab_id: &str,
+        connection_id: &str,
+        req: &TableDataRequest,
+    ) -> Option<Vec<ColumnInfo>> {
+        let kept = lock(&self.table_columns);
+        let kept = kept.get(tab_id)?;
+        let same = kept.connection_id == connection_id && kept.schema == req.schema && kept.table == req.table;
+        same.then(|| kept.columns.clone())
+    }
+
+    pub(crate) fn keep_table_columns(
+        &self,
+        tab_id: &str,
+        connection_id: &str,
+        req: &TableDataRequest,
+        columns: Vec<ColumnInfo>,
+    ) {
+        let kept = TableColumns {
+            connection_id: connection_id.to_string(),
+            schema: req.schema.clone(),
+            table: req.table.clone(),
+            columns,
+        };
+        lock(&self.table_columns).insert(tab_id.to_string(), kept);
+    }
 }
 
 impl BarApp {
@@ -122,15 +172,25 @@ impl BarApp {
         if slot.closed || cancel.is_cancelled() {
             return Err(QueryError::cancelled());
         }
-        let stale = slot.session.as_ref().is_some_and(|s| slot.connection_id != connection_id || s.is_broken());
+        let stale = slot.session.is_some() && (slot.connection_id != connection_id || slot.is_broken());
         if stale {
             let other_connection = slot.connection_id != connection_id;
             if other_connection && slot.session.as_ref().is_some_and(Session::in_transaction) {
                 return Err(QueryError::message("a transaction is open on this tab's other connection"));
             }
+            // A broken session may no longer say it was in one, so the tab's mark decides.
+            let lost_transaction = self.inner.tabs.in_transaction(tab_id);
             slot.session = None;
             self.inner.tabs.unbind(tab_id);
             self.inner.tabs.mark(tab_id, false);
+            if lost_transaction {
+                self.emit(AppEvent::TransactionsEnded { tab_ids: vec![tab_id.to_string()] });
+                if !other_connection {
+                    return Err(QueryError::message(
+                        "the connection was lost and its open transaction with it; nothing ran",
+                    ));
+                }
+            }
         }
         if slot.session.is_none() {
             // A lease can wait for a pooled connection, so a cancel ends the wait.
@@ -138,8 +198,8 @@ impl BarApp {
             if !self.inner.tabs.bind(tab_id, connection_id, cancel) {
                 return Err(QueryError::cancelled());
             }
-            slot.session = Some(session);
-            slot.connection_id = connection_id.to_string();
+            // A new session keeps nothing from the old one.
+            *slot = TabSlot { connection_id: connection_id.to_string(), session: Some(session), ..TabSlot::default() };
         }
         slot.last_used = Some(Instant::now());
         Ok(slot)
@@ -163,14 +223,15 @@ impl BarApp {
         self.inner.tabs.mark(tab_id, slot.session.as_ref().is_some_and(Session::in_transaction));
     }
 
-    // Skips busy tabs and tabs with an open transaction. The idle sweep calls this with TAB_IDLE_TIMEOUT.
+    // Skips busy tabs and tabs with an open transaction or session state. The idle sweep calls this with
+    // TAB_IDLE_TIMEOUT.
     pub fn release_idle_tabs(&self, idle: Duration) {
         let slots: Vec<(String, Slot)> =
             lock(&self.inner.tabs.slots).iter().map(|(tab, slot)| (tab.clone(), slot.clone())).collect();
         for (tab_id, slot) in slots {
             let Ok(mut slot) = slot.try_lock_owned() else { continue };
             let idle_enough = slot.last_used.is_none_or(|at| at.elapsed() >= idle);
-            if idle_enough && slot.session.as_ref().is_some_and(|s| !s.in_transaction()) {
+            if idle_enough && !slot.keeps_state && slot.session.as_ref().is_some_and(|s| !s.in_transaction()) {
                 slot.session = None;
                 self.inner.tabs.unbind(&tab_id);
             }
@@ -211,6 +272,7 @@ impl BarApp {
             rolled_back = true;
         }
         slot.session = None;
+        slot.keeps_state = false;
         self.inner.tabs.unbind(tab_id);
         self.inner.tabs.mark(tab_id, false);
         rolled_back
@@ -243,6 +305,69 @@ mod tests {
 
     use crate::BarApp;
     use crate::connections::tests::setup;
+    use crate::events::{AppEvent, RunEvent};
+
+    async fn run(app: &BarApp, id: &str, tab: &str, sql: &str) -> Vec<RunEvent> {
+        let handle = app.execute_query_stream(id, tab, sql).await.unwrap();
+        let mut events = Vec::new();
+        while let Ok(event) = handle.events.recv().await {
+            events.push(event);
+        }
+        events
+    }
+
+    fn failed(events: &[RunEvent]) -> bool {
+        events.iter().any(|event| match event {
+            RunEvent::Result(result) => result.error.is_some(),
+            RunEvent::Done { error, .. } => error.is_some(),
+            _ => false,
+        })
+    }
+
+    async fn has_session(app: &BarApp, tab: &str) -> bool {
+        app.inner.tabs.existing(tab).unwrap().lock().await.session.is_some()
+    }
+
+    async fn break_session(app: &BarApp, tab: &str) {
+        app.inner.tabs.existing(tab).unwrap().lock().await.broken = true;
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_ends_the_tabs_transaction_and_runs_nothing() {
+        let (app, id, _dir) = setup().await;
+        assert!(!failed(&run(&app, &id, "tab", "CREATE TABLE t (a INTEGER)").await));
+        app.begin_transaction(&id, "tab").await.unwrap();
+        assert!(!failed(&run(&app, &id, "tab", "INSERT INTO t VALUES (1)").await));
+        let notices = app.events();
+        break_session(&app, "tab").await;
+        let events = run(&app, &id, "tab", "INSERT INTO t VALUES (2)").await;
+        let lost = matches!(events.as_slice(), [RunEvent::Done { error: Some(error), .. }]
+            if error.message.contains("connection was lost") && error.message.contains("nothing ran"));
+        assert!(lost, "{events:?}");
+        assert_eq!(notices.try_recv(), Ok(AppEvent::TransactionsEnded { tab_ids: vec!["tab".into()] }));
+        assert!(!app.transaction_status("tab"));
+        let count = app.execute_query(&id, "SELECT count(*) FROM t").await.unwrap();
+        assert_eq!(count.rows, [[Value::Int(0)]], "the second insert didn't autocommit");
+
+        assert!(!failed(&run(&app, &id, "tab", "INSERT INTO t VALUES (3)").await), "the next run reconnects");
+        break_session(&app, "tab").await;
+        assert!(!failed(&run(&app, &id, "tab", "INSERT INTO t VALUES (4)").await), "no transaction to lose");
+        let count = app.execute_query(&id, "SELECT count(*) FROM t").await.unwrap();
+        assert_eq!(count.rows, [[Value::Int(2)]]);
+    }
+
+    #[tokio::test]
+    async fn the_idle_sweep_keeps_sessions_that_hold_state() {
+        let (app, id, _dir) = setup().await;
+        assert!(!failed(&run(&app, &id, "reader", "SELECT 1").await));
+        let create = "CREATE TEMP TABLE scratch (v INTEGER); INSERT INTO scratch VALUES (7)";
+        assert!(!failed(&run(&app, &id, "keeper", create).await));
+        app.release_idle_tabs(Duration::ZERO);
+        assert!(!has_session(&app, "reader").await, "a tab that only read gives its session back");
+        assert!(has_session(&app, "keeper").await, "a tab with a temp table keeps its session");
+        assert!(!failed(&run(&app, &id, "keeper", "SELECT v FROM scratch").await));
+        assert!(!failed(&run(&app, &id, "reader", "SELECT 1").await));
+    }
 
     // Stands in for a connection that is still opening, which SQLite never is for long.
     async fn hold_connect(app: &BarApp, id: &str) -> OwnedMutexGuard<()> {

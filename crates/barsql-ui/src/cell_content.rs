@@ -113,23 +113,118 @@ pub fn detect(raw: &str) -> Kind {
     Kind::Text
 }
 
-// Reformatting reads decimals and integers past 64 bits as f64, so a long run of digits could lose some.
-fn unsafe_int(text: &str) -> bool {
-    text.as_bytes().split(|b| !b.is_ascii_digit()).any(|run| run.len() >= 16)
+// Reformatting reads decimals and integers past 64 bits as f64, so a number with many digits could lose some.
+fn unsafe_number(text: &str) -> bool {
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut start = None;
+    let numeric = |b: u8| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E');
+    for (ix, b) in text.bytes().enumerate().chain([(text.len(), b' ')]) {
+        if in_string {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match start {
+            Some(_) if numeric(b) => {}
+            Some(from) => {
+                if lossy(&text[from..ix]) {
+                    return true;
+                }
+                start = None;
+                in_string = b == b'"';
+            }
+            None if b == b'-' || b.is_ascii_digit() => start = Some(ix),
+            None => in_string = b == b'"',
+        }
+    }
+    false
+}
+
+fn lossy(number: &str) -> bool {
+    if number.parse::<i64>().is_ok() || number.parse::<u64>().is_ok() {
+        return false;
+    }
+    let mantissa = number.split(['e', 'E']).next().unwrap_or_default();
+    mantissa.bytes().filter(u8::is_ascii_digit).skip_while(|b| *b == b'0').count() >= 16
+}
+
+// Only whitespace outside strings changes, so every number keeps its text.
+fn reflow_json(text: &str, pretty: bool) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(text).ok()?;
+    let mut out = String::with_capacity(text.len() * if pretty { 2 } else { 1 });
+    let mut depth = 0usize;
+    let (mut in_string, mut escaped) = (false, false);
+    let mut chars = text.chars().peekable();
+    let newline = |out: &mut String, depth: usize| {
+        out.push('\n');
+        out.push_str(&"  ".repeat(depth));
+    };
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            c if is_space(c) => {}
+            '"' => {
+                in_string = true;
+                out.push(c);
+            }
+            '{' | '[' => {
+                out.push(c);
+                while chars.next_if(|c| is_space(*c)).is_some() {}
+                if chars.peek().is_some_and(|next| matches!(next, '}' | ']')) {
+                    out.push(chars.next().unwrap_or_default());
+                } else {
+                    depth += 1;
+                    if pretty {
+                        newline(&mut out, depth);
+                    }
+                }
+            }
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                if pretty {
+                    newline(&mut out, depth);
+                }
+                out.push(c);
+            }
+            ',' => {
+                out.push(c);
+                if pretty {
+                    newline(&mut out, depth);
+                }
+            }
+            ':' => out.push_str(if pretty { ": " } else { ":" }),
+            c => out.push(c),
+        }
+    }
+    Some(out)
 }
 
 pub fn beautify_json(raw: &str) -> Option<String> {
     let trimmed = trim_whitespace(raw);
-    if unsafe_int(trimmed) {
-        return Some(trimmed.to_string());
+    if unsafe_number(trimmed) {
+        return reflow_json(trimmed, true);
     }
     restringify_json(trimmed, true)
 }
 
 pub fn minify_json(raw: &str) -> Option<String> {
     let trimmed = trim_whitespace(raw);
-    if unsafe_int(trimmed) {
-        return Some(trimmed.to_string());
+    if unsafe_number(trimmed) {
+        return reflow_json(trimmed, false);
     }
     restringify_json(trimmed, false)
 }
@@ -164,7 +259,19 @@ fn opens_block(line: &str) -> bool {
         && !chars[2..n - 2].contains(&'>')
 }
 
-pub fn format_markup(markup: &str) -> String {
+const VOID_TAGS: [&str; 14] =
+    ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
+// Unclosed tags like <li> still leak a level each, so the indent stops here.
+const MAX_DEPTH: usize = 32;
+// Larger markup opens as it is, since breaking it into lines runs on the UI thread.
+const FORMAT_ON_OPEN_LIMIT: usize = 512 * 1024;
+
+fn is_void(line: &str) -> bool {
+    let name = line[1..].split(|c: char| c == '>' || c == '/' || is_space(c)).next().unwrap_or_default();
+    VOID_TAGS.iter().any(|tag| tag.eq_ignore_ascii_case(name))
+}
+
+pub fn format_markup(markup: &str, html: bool) -> String {
     let broken = join_tags(markup, "\n", false);
     let mut depth = 0usize;
     broken
@@ -176,8 +283,8 @@ pub fn format_markup(markup: &str) -> String {
                 depth = depth.saturating_sub(1);
             }
             let indented = format!("{}{line}", "  ".repeat(depth));
-            if opens_block(line) {
-                depth += 1;
+            if opens_block(line) && !(html && is_void(line)) {
+                depth = (depth + 1).min(MAX_DEPTH);
             }
             indented
         })
@@ -190,16 +297,24 @@ pub fn minify_markup(markup: &str) -> String {
     join_tags(trim_whitespace(markup), "", true)
 }
 
-pub fn initial(raw: &str, null: bool) -> (String, Kind) {
+// An editor opens on the raw text, so saving it unedited keeps the cell as it was.
+pub fn initial(raw: &str, null: bool, beautify: bool) -> (String, Kind) {
     if null {
         return ("NULL".into(), Kind::Null);
     }
-    match detect(raw) {
-        Kind::Json => match beautify_json(raw) {
+    let trimmed = trim_whitespace(raw);
+    // Beautifying is the check that it's JSON, so it parses once; large JSON only gets the check.
+    if beautify && (trimmed.starts_with('{') || trimmed.starts_with('[')) && raw.len() <= FORMAT_ON_OPEN_LIMIT {
+        return match beautify_json(raw) {
             Some(text) => (text, Kind::Json),
             None => (raw.to_string(), Kind::Text),
-        },
-        kind @ (Kind::Xml | Kind::Html) => (format_markup(trim_whitespace(raw)), kind),
+        };
+    }
+    match detect(raw) {
+        kind if !beautify => (raw.to_string(), kind),
+        kind @ (Kind::Xml | Kind::Html) if raw.len() <= FORMAT_ON_OPEN_LIMIT => {
+            (format_markup(trim_whitespace(raw), kind == Kind::Html), kind)
+        }
         kind => (raw.to_string(), kind),
     }
 }
@@ -210,7 +325,7 @@ pub fn apply(content: &str, kind: Kind, mode: Mode) -> Option<(String, Kind)> {
     let text = match (kind, mode) {
         (Kind::Json, Mode::Beautify) => beautify_json(content)?,
         (Kind::Json, Mode::Minify) => minify_json(content)?,
-        (Kind::Xml | Kind::Html, Mode::Beautify) => format_markup(content),
+        (Kind::Xml | Kind::Html, Mode::Beautify) => format_markup(content, kind == Kind::Html),
         (Kind::Xml | Kind::Html, Mode::Minify) => minify_markup(content),
         _ => return None,
     };
@@ -267,25 +382,75 @@ mod tests {
         assert_eq!(beautify_json("{\"a\":1,\"b\":2}").unwrap(), "{\n  \"a\": 1,\n  \"b\": 2\n}");
         assert_eq!(beautify_json(&minify_json("{\"a\": 1}").unwrap()).unwrap(), "{\n  \"a\": 1\n}");
         assert_eq!(beautify_json("not json"), None);
-        assert_eq!(beautify_json(" {\"id\": 12345678901234567890} ").unwrap(), "{\"id\": 12345678901234567890}");
+        assert_eq!(beautify_json(" {\"id\": 12345678901234567890} ").unwrap(), "{\n  \"id\": 12345678901234567890\n}");
+    }
+
+    #[test]
+    fn long_digit_runs_still_format() {
+        let phone = "{\"b\":\"+12345678901234567\",\"a\":1}";
+        assert_eq!(beautify_json(phone).unwrap(), "{\n  \"b\": \"+12345678901234567\",\n  \"a\": 1\n}");
+        assert_eq!(minify_json("{ \"id\" : 9007199254740993 }").unwrap(), "{\"id\":9007199254740993}");
+        let big = "{\"n\": [12345678901234567890123, 0.12345678901234567], \"s\": \"a, \\\"[b]\\\"\", \"e\": {}}";
+        assert_eq!(
+            beautify_json(big).unwrap(),
+            "{\n  \"n\": [\n    12345678901234567890123,\n    0.12345678901234567\n  ],\n  \"s\": \"a, \\\"[b]\\\"\",\n  \"e\": {}\n}"
+        );
+        assert_eq!(
+            minify_json(big).unwrap(),
+            "{\"n\":[12345678901234567890123,0.12345678901234567],\"s\":\"a, \\\"[b]\\\"\",\"e\":{}}"
+        );
+        assert_eq!(beautify_json("{\"n\": 12345678901234567890123,}"), None);
     }
 
     #[test]
     fn markup_breaks_and_indents_tags() {
-        assert_eq!(format_markup("<root><child>x</child></root>"), "<root>\n  <child>x</child>\n</root>");
-        let out = format_markup("<root><br/><br/></root>");
+        assert_eq!(format_markup("<root><child>x</child></root>", false), "<root>\n  <child>x</child>\n</root>");
+        let out = format_markup("<root><br/><br/></root>", false);
         assert!(out.starts_with("<root>") && out.contains("  <br/>"));
     }
 
     #[test]
+    fn void_and_unclosed_tags_dont_pile_up_indents() {
+        let html = "<div><br><img src=\"a\"><input type=\"checkbox\"><p>x</p></div>";
+        assert_eq!(
+            format_markup(html, true),
+            "<div>\n  <br>\n  <img src=\"a\">\n  <input type=\"checkbox\">\n  <p>x</p>\n</div>"
+        );
+        let rows = "<ul><li>a<li>b</ul>".repeat(2_000);
+        let out = format_markup(&rows, true);
+        let widest = out.lines().map(|line| line.len() - line.trim_start().len()).max().unwrap();
+        assert!(widest <= 2 * MAX_DEPTH, "indented {widest} spaces");
+        let big = format!("<div>{}</div>", "<br>".repeat(FORMAT_ON_OPEN_LIMIT / 4));
+        assert_eq!(initial(&big, false, true), (big.clone(), Kind::Html), "too big to format on open");
+    }
+
+    #[test]
     fn initial_content_formats_by_kind() {
-        assert_eq!(initial("", true), ("NULL".into(), Kind::Null));
-        assert_eq!(initial("{\"a\":1}", false), ("{\n  \"a\": 1\n}".into(), Kind::Json));
-        assert_eq!(initial("[1,]", false).1, Kind::Text);
-        let (text, kind) = initial("<note><to>X</to></note>", false);
+        assert_eq!(initial("", true, true), ("NULL".into(), Kind::Null));
+        assert_eq!(initial("{\"a\":1}", false, true), ("{\n  \"a\": 1\n}".into(), Kind::Json));
+        assert_eq!(initial("[1,]", false, true).1, Kind::Text);
+        let (text, kind) = initial("<note><to>X</to></note>", false, true);
         assert_eq!(kind, Kind::Xml);
         assert!(text.lines().count() > 1);
-        assert_eq!(initial("hello world", false), ("hello world".into(), Kind::Text));
+        assert_eq!(initial("hello world", false, true), ("hello world".into(), Kind::Text));
+    }
+
+    #[test]
+    fn large_json_opens_as_it_is() {
+        assert_eq!(initial(" [1, 2] ", false, true), ("[\n  1,\n  2\n]".into(), Kind::Json));
+        assert_eq!(initial("{\"a\":1}", false, false), ("{\"a\":1}".into(), Kind::Json));
+        let big = format!("[{}0]", "0,".repeat(FORMAT_ON_OPEN_LIMIT / 2));
+        assert_eq!(initial(&big, false, true), (big.clone(), Kind::Json), "too big to format on open");
+        let broken = format!("[{}", "0,".repeat(FORMAT_ON_OPEN_LIMIT / 2));
+        assert_eq!(initial(&broken, false, true).1, Kind::Text);
+    }
+
+    #[test]
+    fn initial_content_for_an_editor_is_raw() {
+        let json = "{\"b\":1,\"10\":2,\"price\":10.0}";
+        assert_eq!(initial(json, false, false), (json.into(), Kind::Json));
+        let markup = "<note><to>X</to></note>";
+        assert_eq!(initial(markup, false, false), (markup.into(), Kind::Xml));
     }
 
     #[test]

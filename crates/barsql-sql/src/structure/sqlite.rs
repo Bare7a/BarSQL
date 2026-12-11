@@ -1,12 +1,17 @@
 use std::collections::{HashMap, HashSet};
 
-use barsql_core::{Check, Dependent, DriverType, ForeignKey, Identity, StructColumn, StructIndex, TableStructure};
+use barsql_core::{
+    Check, Dependent, DriverType, ForeignKey, Identity, SqlDialect, StructColumn, StructIndex, TableStructure,
+};
 
-use super::create_sql::{column_item, item_column, names_in, paren_body, split_create_table};
-use super::{Changes, Draft, Step, Warning, check_clause, created_constraints, created_indexes, foreign_key_clause};
+use super::create_sql::{column_item, item_column, names_in, paren_body, split_create_table, without_line_comments};
+use super::{
+    Changes, Draft, Step, Warning, check_clause, created_constraints, created_indexes, foreign_key_clause,
+    ordered_renames,
+};
 use crate::alter::{drop_column, rename_column};
 use crate::lang::tokens::{TokenKind, tokenize};
-use crate::quote::{quote_ident, quote_ident_list, table_ref};
+use crate::quote::{quote_ident, quote_ident_list, quote_literal_in, table_ref};
 
 const LITE: DriverType = DriverType::Sqlite;
 // Kept from a column's original definition when the column itself is rendered again.
@@ -28,10 +33,11 @@ pub(super) fn alter(
             .iter()
             .map(|index| format!("DROP INDEX {}", table_ref(driver, schema, &index.name)));
         steps.extend(dropped.map(Step::sql));
-        steps.extend(changes.renamed.iter().map(|(old, new)| Step::sql(rename_column(driver, schema, name, old, new))));
         steps.extend(changes.dropped.iter().map(|c| Step::sql(drop_column(driver, schema, name, &c.name, false))));
+        let renamed = ordered_renames(driver, original, changes);
+        steps.extend(renamed.iter().map(|(old, new)| Step::sql(rename_column(driver, schema, name, old, new))));
         let added =
-            changes.added.iter().map(|c| format!("ALTER TABLE {table} ADD COLUMN {}", render(c, &c.name, false, &[])));
+            changes.added.iter().map(|c| format!("ALTER TABLE {table} ADD COLUMN {}", render(c, &c.name, None, &[])));
         steps.extend(added.map(Step::sql));
         steps.extend(changes.added_indexes.iter().map(|index| Step::sql(create_index(driver, schema, name, index))));
         steps.push(Step::sql("COMMIT"));
@@ -43,7 +49,8 @@ pub(super) fn alter(
 pub(super) fn create(driver: &DriverType, draft: &Draft) -> Vec<String> {
     let keys = draft.primary_columns();
     let live = draft.columns.iter().filter(|row| !row.dropped).map(|row| &row.column);
-    let mut items: Vec<String> = live.map(|c| render(c, &c.name, keys.len() == 1 && keys[0] == c.name, &[])).collect();
+    let inline = |c: &StructColumn| (keys.len() == 1 && keys[0] == c.name).then_some("PRIMARY KEY");
+    let mut items: Vec<String> = live.map(|c| render(c, &c.name, inline(c), &[])).collect();
     if keys.len() > 1 {
         items.push(format!("PRIMARY KEY ({})", quote_ident_list(driver, &keys)));
     }
@@ -60,13 +67,14 @@ fn create_index(driver: &DriverType, schema: &str, table: &str, index: &StructIn
     format!("CREATE {unique}INDEX {name} ON {on} ({})", quote_ident_list(driver, &index.columns))
 }
 
-fn render(column: &StructColumn, name: &str, inline_key: bool, kept: &[&str]) -> String {
+fn render(column: &StructColumn, name: &str, key: Option<&str>, kept: &[String]) -> String {
     let mut out = quote_ident(&LITE, name);
     if !column.data_type.is_empty() {
         out.push_str(&format!(" {}", column.data_type));
     }
-    if inline_key {
-        out.push_str(" PRIMARY KEY");
+    if let Some(key) = key {
+        out.push(' ');
+        out.push_str(key);
         if column.identity == Identity::AutoIncrement {
             out.push_str(" AUTOINCREMENT");
         }
@@ -80,11 +88,27 @@ fn render(column: &StructColumn, name: &str, inline_key: bool, kept: &[&str]) ->
     if !column.collation.is_empty() {
         out.push_str(&format!(" COLLATE {}", column.collation));
     }
+    if !column.generated.is_empty() {
+        out.push_str(&format!(" GENERATED ALWAYS AS ({})", column.generated));
+    }
     for clause in kept {
         out.push(' ');
         out.push_str(clause);
     }
     out
+}
+
+// A written PRIMARY KEY clause without AUTOINCREMENT, which `render` adds as the model says.
+fn key_clause(text: &str) -> String {
+    let text = without_line_comments(text);
+    let tokens = tokenize(&text, Some(&LITE));
+    let (mut out, mut at) = (String::new(), 0);
+    for token in tokens.iter().filter(|t| t.kind == TokenKind::Ident && t.lower == "autoincrement") {
+        out.push_str(&text[at..token.start]);
+        at = token.end;
+    }
+    out.push_str(&text[at..]);
+    out.trim().to_string()
 }
 
 // ALTER TABLE ADD COLUMN takes only a constant default.
@@ -191,24 +215,112 @@ fn under_old_names(expression: &str, back: &HashMap<&str, &str>) -> String {
     out
 }
 
+// An added column named like a renamed column's old name takes a spare name until the renames are done.
+fn spare_names(original: &TableStructure, changes: &Changes) -> Vec<(String, String)> {
+    let freed: HashSet<String> = changes.renamed.iter().map(|(old, _)| old.to_lowercase()).collect();
+    let all = original.columns.iter().chain(&changes.added);
+    let mut taken: HashSet<String> = all.map(|c| c.name.to_lowercase()).collect();
+    let mut spares: Vec<(String, String)> = Vec::new();
+    for column in changes.added.iter().filter(|c| freed.contains(&c.name.to_lowercase())) {
+        let named = |n: usize| match n {
+            0 => format!("barsql_add_{}", column.name),
+            n => format!("barsql_add{n}_{}", column.name),
+        };
+        let spare = (0..).map(named).find(|spare| !taken.contains(&spare.to_lowercase())).unwrap_or_default();
+        taken.insert(spare.to_lowercase());
+        spares.push((spare, column.name.clone()));
+    }
+    spares
+}
+
+// Dropped unique constraints, checks and foreign keys not yet found in the definition.
+struct Unfound {
+    unique: Vec<Vec<String>>,
+    checks: Vec<String>,
+    keys: Vec<(Vec<String>, String)>,
+}
+
+impl Unfound {
+    fn new(changes: &Changes) -> Self {
+        let lower = |names: &[String]| names.iter().map(|name| name.to_lowercase()).collect::<Vec<_>>();
+        Self {
+            unique: changes
+                .dropped_indexes
+                .iter()
+                .filter(|index| index.constraint)
+                .map(|index| lower(&index.columns))
+                .collect(),
+            checks: changes.dropped_checks.iter().map(|check| check.expression.trim().into()).collect(),
+            keys: changes
+                .dropped_foreign_keys
+                .iter()
+                .map(|key| (lower(&key.columns), key.ref_table.to_lowercase()))
+                .collect(),
+        }
+    }
+
+    fn take_item(&mut self, item: &str) -> bool {
+        let unique = listed_columns(item, "unique").is_some_and(|columns| take(&mut self.unique, columns.as_slice()));
+        let key =
+            listed_columns(item, "foreign").zip(referenced(item)).is_some_and(|wanted| take(&mut self.keys, &wanted));
+        let check =
+            starts_constraint(item, "check") && paren_body(item).is_some_and(|body| take(&mut self.checks, body));
+        unique || check || key
+    }
+
+    // The clauses of dropped constraints on a column. A dropped column takes them along.
+    fn take_clauses<'c>(&mut self, lower: &str, clauses: &[(&str, &'c str)]) -> Vec<&'c str> {
+        let mut gone: Vec<&str> = Vec::new();
+        if clauses.iter().any(|(kind, _)| *kind == "unique")
+            && take(&mut self.unique, std::slice::from_ref(&lower.to_string()))
+        {
+            gone.extend(clauses.iter().filter(|(kind, _)| *kind == "unique").map(|(_, text)| *text));
+        }
+        for (kind, text) in clauses {
+            let found = match *kind {
+                "check" => paren_body(text).is_some_and(|body| take(&mut self.checks, body)),
+                "references" => {
+                    referenced(text).is_some_and(|table| take(&mut self.keys, &(vec![lower.to_string()], table)))
+                }
+                _ => false,
+            };
+            if found {
+                gone.push(text);
+            }
+        }
+        gone
+    }
+
+    fn is_empty(&self) -> bool {
+        self.unique.is_empty() && self.checks.is_empty() && self.keys.is_empty()
+    }
+}
+
 // SQLite's 12-step rebuild. Columns are renamed last, so SQLite rewrites the indexes, triggers and checks using them.
 fn rebuild(driver: &DriverType, original: &TableStructure, changes: &Changes, draft: &Draft) -> Option<Vec<Step>> {
     let split = split_create_table(&original.create_sql)?;
-    let (schema, name) = (original.schema.as_str(), original.name.as_str());
-    let (table, new_table) = (table_ref(driver, schema, name), quote_ident(driver, &format!("barsql_new_{name}")));
-    let back: HashMap<&str, &str> = changes.renamed.iter().map(|(old, new)| (new.as_str(), old.as_str())).collect();
+    let name = original.name.as_str();
+    let spares = spare_names(original, changes);
+    let back: HashMap<&str, &str> =
+        changes.renamed.iter().chain(&spares).map(|(old, new)| (new.as_str(), old.as_str())).collect();
     let old_name = |current: &str| back.get(current).map_or_else(|| current.to_string(), |old| old.to_string());
 
     let dropped: HashSet<String> = changes.dropped.iter().map(|c| c.name.to_lowercase()).collect();
     let modified: HashSet<String> = changes.modified.iter().map(|(old, _)| old.name.to_lowercase()).collect();
-    let new_key: Vec<String> = draft.primary_columns().iter().map(|c| old_name(c)).collect();
+    let new_key: Vec<String> = match &changes.primary_key {
+        Some((_, Some(key))) => key.columns.iter().map(|c| old_name(c)).collect(),
+        _ => Vec::new(),
+    };
     let key_changed = changes.primary_key.is_some();
     let mut key_members: HashSet<String> = HashSet::new();
     if key_changed {
         let old_key = original.primary_key.as_ref().map(|key| key.columns.clone()).unwrap_or_default();
         key_members.extend(old_key.iter().chain(&new_key).map(|c| c.to_lowercase()));
     }
-    let inline_key = |column: &str| key_changed && new_key.len() == 1 && new_key[0].eq_ignore_ascii_case(column);
+    let inline_key = |column: &str| {
+        (key_changed && new_key.len() == 1 && new_key[0].eq_ignore_ascii_case(column))
+            .then(|| "PRIMARY KEY".to_string())
+    };
     let current: HashMap<String, &StructColumn> = draft
         .columns
         .iter()
@@ -216,17 +328,7 @@ fn rebuild(driver: &DriverType, original: &TableStructure, changes: &Changes, dr
         .collect();
 
     // Dropped unique constraints and checks are part of the definition, inline on a column or items of their own.
-    let mut unconstrained: Vec<Vec<String>> = changes
-        .dropped_indexes
-        .iter()
-        .filter(|index| index.constraint)
-        .map(|index| index.columns.iter().map(|c| c.to_lowercase()).collect())
-        .collect();
-    let mut unchecked: Vec<String> =
-        changes.dropped_checks.iter().map(|check| check.expression.trim().into()).collect();
-    let lower = |names: &[String]| names.iter().map(|name| name.to_lowercase()).collect::<Vec<_>>();
-    let mut unreferenced: Vec<(Vec<String>, String)> =
-        changes.dropped_foreign_keys.iter().map(|key| (lower(&key.columns), key.ref_table.to_lowercase())).collect();
+    let mut unfound = Unfound::new(changes);
     let mut items: Vec<String> = Vec::new();
     let mut after_columns = 0;
     let mut key_placed = !key_changed || new_key.len() < 2;
@@ -239,15 +341,8 @@ fn rebuild(driver: &DriverType, original: &TableStructure, changes: &Changes, dr
                 }
                 continue;
             }
-            let unique =
-                listed_columns(item, "unique").is_some_and(|columns| take(&mut unconstrained, columns.as_slice()));
-            let key = listed_columns(item, "foreign")
-                .zip(referenced(item))
-                .is_some_and(|wanted| take(&mut unreferenced, &wanted));
-            let check =
-                starts_constraint(item, "check") && paren_body(item).is_some_and(|body| take(&mut unchecked, body));
-            if !unique && !check && !key {
-                items.push(item.to_string());
+            if !unfound.take_item(item) {
+                items.push(without_line_comments(item));
             }
             continue;
         };
@@ -255,60 +350,89 @@ fn rebuild(driver: &DriverType, original: &TableStructure, changes: &Changes, dr
         let parsed = column_item(item);
         let clauses: Vec<(&str, &str)> =
             parsed.iter().flat_map(|parsed| parsed.clauses.iter()).map(|(kind, text)| (kind.as_str(), *text)).collect();
-        // The clauses of dropped constraints. A dropped column takes them along.
-        let mut gone: Vec<&str> = Vec::new();
-        if clauses.iter().any(|(kind, _)| *kind == "unique") && take(&mut unconstrained, std::slice::from_ref(&lower)) {
-            gone.extend(clauses.iter().filter(|(kind, _)| *kind == "unique").map(|(_, text)| *text));
-        }
-        for (kind, text) in &clauses {
-            let found = match *kind {
-                "check" => paren_body(text).is_some_and(|body| take(&mut unchecked, body)),
-                "references" => {
-                    referenced(text).is_some_and(|table| take(&mut unreferenced, &(vec![lower.clone()], table)))
-                }
-                _ => false,
-            };
-            if found {
-                gone.push(text);
-            }
-        }
+        let gone = unfound.take_clauses(&lower, &clauses);
         if dropped.contains(&lower) {
             continue;
         }
         if modified.contains(&lower) || key_members.contains(&lower) || !gone.is_empty() {
             let new = current.get(&lower).copied()?;
-            let kept: Vec<&str> = clauses
-                .iter()
-                .filter(|(kind, text)| KEPT_CLAUSES.contains(kind) && !gone.contains(text))
-                .map(|(_, text)| *text)
-                .collect();
-            items.push(render(new, &column, inline_key(&column), &kept));
+            let old = original.columns.iter().find(|c| c.name.eq_ignore_ascii_case(&column));
+            let same_generated = !new.generated.is_empty() && old.is_some_and(|old| old.generated == new.generated);
+            let keeps =
+                |kind: &str| KEPT_CLAUSES.contains(&kind) || (same_generated && matches!(kind, "generated" | "as"));
+            let kept = clauses.iter().filter(|(kind, text)| keeps(kind) && !gone.contains(text)).map(|(_, text)| *text);
+            let written_key = clauses.iter().find(|(kind, _)| !key_changed && *kind == "primary");
+            let key = written_key.map(|(_, text)| key_clause(text)).or_else(|| inline_key(&column));
+            let generated_kept = clauses.iter().any(|(kind, _)| matches!(*kind, "generated" | "as")) && same_generated;
+            let new = match generated_kept {
+                true => &StructColumn { generated: String::new(), ..new.clone() },
+                false => new,
+            };
+            let kept: Vec<String> = kept.map(without_line_comments).collect();
+            items.push(render(new, &column, key.as_deref(), &kept));
         } else {
-            items.push(item.to_string());
+            items.push(without_line_comments(item));
         }
         after_columns = items.len();
     }
     // A dropped constraint the definition doesn't show can't be taken out of it.
-    if !unconstrained.is_empty() || !unchecked.is_empty() || !unreferenced.is_empty() {
+    if !unfound.is_empty() {
         return None;
     }
-    let added: Vec<String> = changes.added.iter().map(|c| render(c, &c.name, inline_key(&c.name), &[])).collect();
+    let added: Vec<String> = changes
+        .added
+        .iter()
+        .map(|c| (c, old_name(&c.name)))
+        .map(|(c, name)| render(c, &name, inline_key(&name).as_deref(), &[]))
+        .collect();
     items.splice(after_columns..after_columns, added);
     if !key_placed {
         items.push(format!("PRIMARY KEY ({})", quote_ident_list(driver, &new_key)));
     }
-    items.extend(changes.added_checks.iter().map(|check| {
-        let check = Check { expression: under_old_names(&check.expression, &back), ..check.clone() };
+    items.extend(added_constraints(driver, original, changes, &back));
+    let create =
+        format!("CREATE TABLE {} (\n    {}\n){}", new_table_name(driver, name), items.join(",\n    "), split.options);
+    Some(rebuild_steps(driver, original, changes, draft, create, &spares))
+}
+
+fn new_table_name(driver: &DriverType, name: &str) -> String {
+    quote_ident(driver, &format!("barsql_new_{name}"))
+}
+
+fn added_constraints(
+    driver: &DriverType,
+    original: &TableStructure,
+    changes: &Changes,
+    back: &HashMap<&str, &str>,
+) -> Vec<String> {
+    let (schema, name) = (original.schema.as_str(), original.name.as_str());
+    let old_name = |current: &str| back.get(current).map_or_else(|| current.to_string(), |old| old.to_string());
+    let checks = changes.added_checks.iter().map(|check| {
+        let check = Check { expression: under_old_names(&check.expression, back), ..check.clone() };
         check_clause(driver, &check)
-    }));
+    });
     // A key names this table's columns by their old names. One that refers to this table names its own columns so.
-    items.extend(changes.added_foreign_keys.iter().map(|key| {
+    let keys = changes.added_foreign_keys.iter().map(|key| {
         let old = |names: &[String]| names.iter().map(|name| old_name(name)).collect();
         let own = key.ref_table.eq_ignore_ascii_case(name);
         let ref_columns = if own { old(&key.ref_columns) } else { key.ref_columns.clone() };
         foreign_key_clause(driver, &ForeignKey { columns: old(&key.columns), ref_columns, ..key.clone() }, schema)
-    }));
+    });
+    checks.chain(keys).collect()
+}
 
+// Copy into the new table, swap it in, then restore its dependents and finish the renames.
+fn rebuild_steps(
+    driver: &DriverType,
+    original: &TableStructure,
+    changes: &Changes,
+    draft: &Draft,
+    create: String,
+    spares: &[(String, String)],
+) -> Vec<Step> {
+    let (schema, name) = (original.schema.as_str(), original.name.as_str());
+    let (table, new_table) = (table_ref(driver, schema, name), new_table_name(driver, name));
+    let dropped: HashSet<String> = changes.dropped.iter().map(|c| c.name.to_lowercase()).collect();
     let copied: Vec<String> = original
         .columns
         .iter()
@@ -319,8 +443,21 @@ fn rebuild(driver: &DriverType, original: &TableStructure, changes: &Changes, dr
     let skipped: HashSet<&str> = changes.dropped_indexes.iter().map(|index| index.name.as_str()).collect();
 
     let mut steps = vec![Step::sql("PRAGMA foreign_keys = OFF"), Step::sql("BEGIN")];
-    steps.push(Step::sql(format!("CREATE TABLE {new_table} (\n    {}\n){}", items.join(",\n    "), split.options)));
+    steps.push(Step::sql(create));
     steps.push(Step::sql(format!("INSERT INTO {new_table} ({copied}) SELECT {copied} FROM {table}")));
+    let counted = |c: &StructColumn| c.identity == Identity::AutoIncrement;
+    if original.columns.iter().any(counted) && draft.columns.iter().any(|row| !row.dropped && counted(&row.column)) {
+        // The AUTOINCREMENT high-water mark, which the copy only raises to the largest id left.
+        let sequence = table_ref(driver, schema, "sqlite_sequence");
+        let (old, new) = (
+            quote_literal_in(SqlDialect::Sqlite, name),
+            quote_literal_in(SqlDialect::Sqlite, &format!("barsql_new_{name}")),
+        );
+        steps.push(Step::sql(format!("DELETE FROM {sequence} WHERE name = {new}")));
+        steps.push(Step::sql(format!(
+            "INSERT INTO {sequence} (name, seq) SELECT {new}, seq FROM {sequence} WHERE name = {old}"
+        )));
+    }
     // While the table is briefly gone, renaming the copy in trips over every view and trigger that names it. SQLite
     // skips that check under legacy_alter_table. Turso's server won't set it, so those objects go and come back.
     let turso = *driver == DriverType::Turso;
@@ -347,13 +484,15 @@ fn rebuild(driver: &DriverType, original: &TableStructure, changes: &Changes, dr
         kind => kind == "trigger",
     });
     steps.extend(own.chain(referring.iter().copied()).map(|dependent| Step::sql(dependent.sql.clone())));
-    steps.extend(changes.renamed.iter().map(|(old, new)| Step::sql(rename_column(driver, schema, name, old, new))));
+    let renamed = ordered_renames(driver, original, changes);
+    let renamed = renamed.iter().chain(spares);
+    steps.extend(renamed.map(|(old, new)| Step::sql(rename_column(driver, schema, name, old, new))));
     steps.extend(changes.added_indexes.iter().map(|index| Step::sql(create_index(driver, schema, name, index))));
     let check = format!("PRAGMA foreign_key_check({})", quote_ident(driver, name));
     steps.push(Step { sql: check, expect_no_rows: true });
     steps.push(Step::sql("COMMIT"));
     steps.push(Step::sql("PRAGMA foreign_keys = ON"));
-    Some(steps)
+    steps
 }
 
 #[cfg(test)]
@@ -399,13 +538,41 @@ mod tests {
             sql(&plan),
             [
                 "BEGIN",
-                r#"ALTER TABLE "users" RENAME COLUMN "name" TO "full_name""#,
                 r#"ALTER TABLE "users" DROP COLUMN "legacy""#,
+                r#"ALTER TABLE "users" RENAME COLUMN "name" TO "full_name""#,
                 r#"ALTER TABLE "users" ADD COLUMN "age" INTEGER DEFAULT 0"#,
                 "COMMIT",
             ]
         );
         assert!(plan.warnings.is_empty());
+    }
+
+    #[test]
+    fn sqlite_swaps_names_through_a_spare_one() {
+        let original = simple();
+        let mut draft = Draft::from_structure(&original);
+        draft.rename_column(1, "Legacy".into());
+        draft.rename_column(2, "name".into());
+        let plan = plan_changes(&LITE, &original, &draft).expect("valid");
+        assert_eq!(
+            sql(&plan),
+            [
+                "BEGIN",
+                r#"ALTER TABLE "users" RENAME COLUMN "name" TO "barsql_tmp_name""#,
+                r#"ALTER TABLE "users" RENAME COLUMN "legacy" TO "name""#,
+                r#"ALTER TABLE "users" RENAME COLUMN "barsql_tmp_name" TO "Legacy""#,
+                "COMMIT",
+            ]
+        );
+    }
+
+    #[test]
+    fn sqlite_rebuild_carries_the_autoincrement_sequence_only_when_both_tables_count() {
+        let original = rebuilt();
+        let mut draft = Draft::from_structure(&original);
+        draft.columns[0].column.identity = Identity::None;
+        let plan = plan_changes(&LITE, &original, &draft).expect("valid");
+        assert!(!sql(&plan).iter().any(|step| step.contains("sqlite_sequence")), "{:?}", sql(&plan));
     }
 
     const REBUILT: &str = r#"CREATE TABLE "users" (
@@ -457,6 +624,8 @@ mod tests {
                 "BEGIN",
                 "CREATE TABLE \"barsql_new_users\" (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n    name TEXT COLLATE NOCASE /* shown in lists */,\n    \"age\" INTEGER,\n    total REAL GENERATED ALWAYS AS (age * 2) STORED,\n    CHECK (length(name) > 0)\n) STRICT",
                 r#"INSERT INTO "barsql_new_users" ("id", "name", "age") SELECT "id", "name", "age" FROM "users""#,
+                r#"DELETE FROM "sqlite_sequence" WHERE name = 'barsql_new_users'"#,
+                r#"INSERT INTO "sqlite_sequence" (name, seq) SELECT 'barsql_new_users', seq FROM "sqlite_sequence" WHERE name = 'users'"#,
                 "PRAGMA legacy_alter_table = ON",
                 r#"DROP TABLE "users""#,
                 r#"ALTER TABLE "barsql_new_users" RENAME TO "users""#,
@@ -557,6 +726,108 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_rebuild_keeps_an_unchanged_inline_key_on_a_changed_column() {
+        let original = simple();
+        let mut draft = Draft::from_structure(&original);
+        draft.columns[0].column.data_type = "BIGINT".into();
+        draft.columns[0].column.nullable = false;
+        draft.columns[0].column.default = "1".into();
+        let plan = plan_changes(&LITE, &original, &draft).expect("valid");
+        assert_eq!(
+            sql(&plan)[2],
+            "CREATE TABLE \"barsql_new_users\" (\n    \"id\" BIGINT PRIMARY KEY NOT NULL DEFAULT 1,\n    name TEXT,\n    legacy TEXT\n)"
+        );
+
+        let mut draft = Draft::from_structure(&original);
+        draft.columns[0].column.identity = Identity::AutoIncrement;
+        let plan = plan_changes(&LITE, &original, &draft).expect("valid");
+        assert!(sql(&plan)[2].contains("\"id\" INTEGER PRIMARY KEY AUTOINCREMENT,"), "{}", sql(&plan)[2]);
+    }
+
+    #[test]
+    fn sqlite_rebuild_keeps_autoincrement_and_generated_clauses() {
+        let original = rebuilt();
+        let mut draft = Draft::from_structure(&original);
+        draft.columns[0].column.nullable = false;
+        let plan = plan_changes(&LITE, &original, &draft).expect("valid");
+        assert!(sql(&plan)[2].contains("\"id\" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,"), "{}", sql(&plan)[2]);
+
+        let mut original = table(
+            "items",
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, price REAL, total REAL GENERATED ALWAYS AS (price * 2) STORED CHECK (total > 0))",
+            vec![
+                column("id", "INTEGER"),
+                column("price", "REAL"),
+                StructColumn { generated: "price * 2".into(), ..column("total", "REAL") },
+            ],
+            &["id"],
+        );
+        original.checks = vec![check("", "total > 0")];
+        let mut draft = Draft::from_structure(&original);
+        draft.checks[0].dropped = true;
+        let plan = plan_changes(&LITE, &original, &draft).expect("valid");
+        assert_eq!(
+            sql(&plan)[2],
+            "CREATE TABLE \"barsql_new_items\" (\n    id INTEGER PRIMARY KEY,\n    price REAL,\n    \"total\" REAL GENERATED ALWAYS AS (price * 2) STORED\n)"
+        );
+    }
+
+    #[test]
+    fn sqlite_rebuild_puts_a_changed_key_in_key_order() {
+        let original = table(
+            "accounts",
+            "CREATE TABLE accounts (id INTEGER, tenant_id INTEGER, code TEXT, PRIMARY KEY (tenant_id, id))",
+            vec![column("id", "INTEGER"), column("tenant_id", "INTEGER"), column("code", "TEXT")],
+            &["tenant_id", "id"],
+        );
+        assert!(plan_changes(&LITE, &original, &Draft::from_structure(&original)).expect("valid").is_empty());
+        let mut draft = Draft::from_structure(&original);
+        draft.columns[2].primary = true;
+        let plan = plan_changes(&LITE, &original, &draft).expect("valid");
+        assert!(sql(&plan)[2].contains(r#"PRIMARY KEY ("tenant_id", "id", "code")"#), "{}", sql(&plan)[2]);
+    }
+
+    #[test]
+    fn sqlite_rebuild_drops_line_comments_that_would_swallow_the_next_item() {
+        let original = table(
+            "events",
+            "CREATE TABLE events (\n  id INTEGER PRIMARY KEY, -- the key\n  note TEXT DEFAULT '-- kept' UNIQUE -- why\n    CHECK (note <> ''),\n  created_at TEXT -- when created\n)",
+            vec![
+                column("id", "INTEGER"),
+                StructColumn { default: "'-- kept'".into(), ..column("note", "TEXT") },
+                column("created_at", "TEXT"),
+            ],
+            &["id"],
+        );
+        let mut draft = Draft::from_structure(&original);
+        draft.columns[1].column.nullable = false;
+        let created = StructColumn { nullable: false, default: "(datetime('now'))".into(), ..column("seen", "TEXT") };
+        draft.columns.push(added(created));
+        let plan = plan_changes(&LITE, &original, &draft).expect("valid");
+        assert_eq!(
+            sql(&plan)[2],
+            "CREATE TABLE \"barsql_new_events\" (\n    id INTEGER PRIMARY KEY,\n    \"note\" TEXT NOT NULL DEFAULT '-- kept' UNIQUE CHECK (note <> ''),\n    created_at TEXT,\n    \"seen\" TEXT NOT NULL DEFAULT (datetime('now'))\n)"
+        );
+    }
+
+    #[test]
+    fn sqlite_rebuild_drops_line_comments_in_a_leading_comma_layout() {
+        let original = table(
+            "events",
+            "CREATE TABLE events (\n  id INTEGER -- the key\n  , name TEXT -- shown\n  , PRIMARY KEY (id)\n)",
+            vec![column("id", "INTEGER"), column("name", "TEXT")],
+            &["id"],
+        );
+        let mut draft = Draft::from_structure(&original);
+        draft.columns.push(added(StructColumn { nullable: false, default: "(1)".into(), ..column("n", "INTEGER") }));
+        let plan = plan_changes(&LITE, &original, &draft).expect("valid");
+        assert_eq!(
+            sql(&plan)[2],
+            "CREATE TABLE \"barsql_new_events\" (\n    id INTEGER,\n    name TEXT,\n    \"n\" INTEGER NOT NULL DEFAULT (1),\n    PRIMARY KEY (id)\n)"
+        );
+    }
+
+    #[test]
     fn sqlite_defaults_with_commas_survive() {
         let original = simple();
         let mut draft = Draft::from_structure(&original);
@@ -629,6 +900,27 @@ mod tests {
         let steps = sql(&plan);
         let rename = steps.iter().position(|step| step.contains("RENAME COLUMN")).expect("a rename");
         assert_eq!(steps[rename + 1], r#"CREATE INDEX "idx_users_full_name" ON "users" ("full_name")"#);
+    }
+
+    #[test]
+    fn sqlite_rebuild_adds_a_column_under_a_renamed_ones_old_name() {
+        let original = simple();
+        let mut draft = Draft::from_structure(&original);
+        draft.rename_column(1, "full_name".into());
+        draft.columns.push(added(column("name", "TEXT")));
+        draft.checks.push(Row::added(check("", "length(name) > length(full_name)")));
+        draft.indexes.push(Row::added(index("idx_users_name", &["name"], false)));
+        let plan = plan_changes(&LITE, &original, &draft).expect("valid");
+        let steps = sql(&plan);
+        assert_eq!(
+            steps[2],
+            "CREATE TABLE \"barsql_new_users\" (\n    id INTEGER PRIMARY KEY,\n    name TEXT,\n    legacy TEXT,\n    \"barsql_add_name\" TEXT,\n    CHECK (length(\"barsql_add_name\") > length(\"name\"))\n)"
+        );
+        let at = |wanted: &str| steps.iter().position(|step| *step == wanted).expect(wanted);
+        let renamed = at(r#"ALTER TABLE "users" RENAME COLUMN "name" TO "full_name""#);
+        let named = at(r#"ALTER TABLE "users" RENAME COLUMN "barsql_add_name" TO "name""#);
+        let indexed = at(r#"CREATE INDEX "idx_users_name" ON "users" ("name")"#);
+        assert!(renamed < named && named < indexed, "{steps:?}");
     }
 
     #[test]

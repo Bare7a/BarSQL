@@ -1,11 +1,12 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use barsql_core::{ColumnInfo, ConnectionConfig, DriverType, ObjectKind, SchemaFilter, SqlDialect};
+use barsql_core::{ColumnInfo, ConnectionConfig, DriverType, ObjectKind, ObjectRef, SchemaFilter, SqlDialect};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Entity, Modifiers, MouseButton, MouseDownEvent, TestAppContext, VisualTestContext};
 
+use super::per_connection::GroupKey;
 use super::{
     SchemaTree, SchemaTreeEvent, column_details, column_icon, column_matches, group_icon, match_ranges, relation_look,
     search_mark, table_matches, type_label, type_needle, unbroken_paths,
@@ -212,9 +213,7 @@ fn connecting_loads_and_expands_the_schema_then_tables_open_lazily(cx: &mut Test
     assert_eq!(stored, format!("{{\"{id}:main:things\":true}}"));
 
     let key = group_key(&id, "main", "things", Group::Indexes);
-    tree.update(cx, |tree, cx| {
-        tree.toggle_group(key.clone(), Group::Indexes, "main".into(), Some("things".into()), cx)
-    });
+    tree.update(cx, |tree, cx| tree.toggle_group(GroupKey::table("main", "things", Group::Indexes), cx));
     settle(cx, has(&tree, &format!("o:{key}:things_name")));
 }
 
@@ -253,6 +252,45 @@ fn searching_filters_tables_by_column_and_counts_them(cx: &mut TestAppContext) {
     settle(cx, |cx| ids(&tree, cx).is_empty());
 }
 
+// A search loads columns a few at a time, and doesn't keep asking for a table whose columns failed.
+#[gpui_kit::test]
+fn a_search_loads_columns_a_few_at_a_time_and_a_failure_once(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let id = env.connection.id.clone();
+    let mut seed: Vec<String> = (0..40).map(|n| format!("CREATE TABLE t{n} (a INTEGER)")).collect();
+    seed.extend(
+        ["CREATE TABLE gone (a INTEGER)", "CREATE VIEW broken AS SELECT a FROM gone", "DROP TABLE gone"]
+            .map(String::from),
+    );
+    for sql in &seed {
+        env.runtime.block_on(env.bar.execute_query(&id, sql)).unwrap();
+    }
+    let (tree, cx) = open(&env, cx);
+    connect(&tree, cx);
+    let tables: Vec<String> = cx.update(|_, cx| {
+        crate::schema::get(cx, &id).unwrap().tables("main").unwrap().iter().map(|t| t.name.clone()).collect()
+    });
+    assert!(tables.len() > 40);
+    let state = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let data = crate::schema::get(cx, &id).unwrap();
+            let pending = tables.iter().filter(|t| data.columns_loading("main", t)).count();
+            let settled = tables.iter().all(|t| data.columns("main", t).is_some() || data.columns_failed("main", t));
+            (pending, settled)
+        })
+    };
+    tree.update(cx, |tree, cx| tree.set_needle("zzz".into(), cx));
+    assert_eq!(state(cx).0, crate::schema::COLUMN_LOAD_BATCH);
+    settle(cx, |cx| {
+        let (pending, settled) = state(cx);
+        assert!(pending <= crate::schema::COLUMN_LOAD_BATCH, "{pending} in flight");
+        settled && pending == 0
+    });
+    assert!(cx.update(|_, cx| crate::schema::get(cx, &id).unwrap().columns_failed("main", "broken")));
+    tree.update(cx, |tree, cx| tree.set_needle("zzzz".into(), cx));
+    assert_eq!(state(cx).0, 0, "the failed table isn't asked again");
+}
+
 #[gpui_kit::test]
 fn only_a_filter_that_empties_the_tree_says_so(cx: &mut TestAppContext) {
     let env = Env::new(cx);
@@ -282,6 +320,43 @@ fn only_a_filter_that_empties_the_tree_says_so(cx: &mut TestAppContext) {
         assert_eq!(ids(&tree, cx).contains(&"s:main".to_string()), shown, "{picked}");
         assert!(!cx.update(|_, cx| tree.read(cx).says_all_filtered(cx)), "{picked}");
     }
+}
+
+#[gpui_kit::test]
+fn a_closed_row_leaves_the_saved_expansion_and_reads_back_at_once(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (tree, cx) = open(&env, cx);
+    connect(&tree, cx);
+    let key = format!("{}:main", env.connection.id);
+    let saved = |cx: &mut VisualTestContext| {
+        let raw = cx.update(|_, cx| state::setting(cx, super::SCHEMA_EXPANDED_KEY)).unwrap_or_default();
+        serde_json::from_str::<std::collections::BTreeMap<String, bool>>(&raw).unwrap_or_default()
+    };
+    assert_eq!(saved(cx).get(&key), Some(&true));
+    tree.update(cx, |tree, cx| tree.toggle_schema("main", cx));
+    assert!(cx.update(|_, cx| tree.read(cx).trees.saved_schemas().is_empty()), "no false entry is kept");
+    assert!(saved(cx).is_empty());
+    env.bar.flush_settings().unwrap();
+    assert!(saved(cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn toggling_show_all_databases_redraws_the_tree_at_once(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (tree, cx) = open(&env, cx);
+    connect(&tree, cx);
+    let mysql = |all: bool| ConnectionConfig {
+        driver: DriverType::MySql,
+        database: "other".into(),
+        show_all_databases: all,
+        ..env.connection.clone()
+    };
+    tree.update(cx, |tree, cx| tree.set_connection(Some(mysql(false)), cx));
+    assert!(ids(&tree, cx).contains(&"s:main".to_string()));
+    tree.update(cx, |tree, cx| tree.set_connection(Some(mysql(true)), cx));
+    assert!(!ids(&tree, cx).contains(&"s:main".to_string()), "only the picked database shows");
+    tree.update(cx, |tree, cx| tree.set_connection(Some(mysql(false)), cx));
+    assert!(ids(&tree, cx).contains(&"s:main".to_string()));
 }
 
 #[gpui_kit::test]
@@ -317,12 +392,178 @@ fn refresh_reloads_and_forgets_loaded_groups(cx: &mut TestAppContext) {
     let (tree, cx) = open(&env, cx);
     connect(&tree, cx);
     let key = crate::schema_objects::routines_key(&id, "main");
-    tree.update(cx, |tree, cx| tree.toggle_group(key.clone(), Group::Routines, "main".into(), None, cx));
+    tree.update(cx, |tree, cx| tree.toggle_group(GroupKey::routines("main"), cx));
     settle(cx, has(&tree, &format!("n:{key}")));
     env.runtime.block_on(env.bar.execute_query(&id, "CREATE TABLE later (id INTEGER)")).unwrap();
     tree.update(cx, |tree, cx| tree.refresh(cx));
     settle(cx, has(&tree, "t:main.later"));
     assert!(!ids(&tree, cx).contains(&format!("n:{key}")), "groups start collapsed again");
+}
+
+fn error(tree: &Entity<SchemaTree>, cx: &mut VisualTestContext) -> Option<String> {
+    cx.update(|_, cx| tree.read(cx).error.clone())
+}
+
+// A failure's own notice doesn't ask again: an open table waits for a toggle, Refresh or reconnect. A load that
+// then succeeds takes the error card away.
+#[gpui_kit::test]
+fn a_failed_column_load_waits_for_the_user_and_a_success_clears_its_error(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let id = env.connection.id.clone();
+    for sql in ["CREATE TABLE gone (a INTEGER)", "CREATE VIEW broken AS SELECT a FROM gone", "DROP TABLE gone"] {
+        env.runtime.block_on(env.bar.execute_query(&id, sql)).unwrap();
+    }
+    let (tree, cx) = open(&env, cx);
+    connect(&tree, cx);
+    tree.update(cx, |tree, cx| tree.toggle_table("main", "broken", cx));
+    settle(cx, |cx| error(&tree, cx).is_some());
+    let loading = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| crate::schema::get(cx, &id).unwrap().columns_loading("main", "broken"))
+    };
+    for _ in 0..5 {
+        cx.run_until_parked();
+        assert!(!loading(cx), "asked again by its own failure");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    env.runtime.block_on(env.bar.execute_query(&id, "CREATE TABLE gone (a INTEGER)")).unwrap();
+    tree.update(cx, |tree, cx| {
+        tree.toggle_table("main", "broken", cx);
+        tree.toggle_table("main", "broken", cx);
+    });
+    settle(cx, has(&tree, "c:main.broken.a"));
+    assert_eq!(error(&tree, cx), None);
+}
+
+// SQLite lists main's tables for any schema, so a failed schema's retry succeeds.
+#[gpui_kit::test]
+fn a_failed_table_list_waits_for_a_toggle_and_a_success_clears_its_error(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let id = env.connection.id.clone();
+    let (tree, cx) = open(&env, cx);
+    connect(&tree, cx);
+    tree.update(cx, |tree, _| tree.trees.entry(&id).open_schema("audit"));
+    cx.update(|_, cx| crate::schema::add_failed_schema(&id, "audit", cx));
+    let loading = cx.update(|_, cx| crate::schema::get(cx, &id).unwrap().tables_loading("audit"));
+    assert!(!loading, "asked again by its own failure");
+    assert!(error(&tree, cx).is_some());
+
+    tree.update(cx, |tree, cx| {
+        tree.toggle_schema("audit", cx);
+        tree.toggle_schema("audit", cx);
+    });
+    settle(cx, |cx| cx.update(|_, cx| crate::schema::get(cx, &id).unwrap().tables("audit").is_some()));
+    assert_eq!(error(&tree, cx), None);
+}
+
+// A save that reconnects, a disconnect or a database change forgets the schema, and the groups loaded before it go.
+#[gpui_kit::test]
+fn forgetting_the_schema_forgets_its_object_groups(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let id = env.connection.id.clone();
+    env.runtime.block_on(env.bar.execute_query(&id, "CREATE INDEX things_name ON things(name)")).unwrap();
+    let (tree, cx) = open(&env, cx);
+    connect(&tree, cx);
+    tree.update(cx, |tree, cx| tree.toggle_table("main", "things", cx));
+    settle(cx, has(&tree, "c:main.things.id"));
+    let key = group_key(&id, "main", "things", Group::Indexes);
+    let group = GroupKey::table("main", "things", Group::Indexes);
+    tree.update(cx, |tree, cx| tree.toggle_group(group.clone(), cx));
+    let index = format!("o:{key}:things_name");
+    settle(cx, has(&tree, &index));
+
+    env.runtime.block_on(env.bar.execute_query(&id, "DROP INDEX things_name")).unwrap();
+    cx.update(|_, cx| crate::schema::reload(&id, DriverType::Sqlite, cx));
+    settle(cx, has(&tree, "c:main.things.id"));
+    assert!(!ids(&tree, cx).contains(&index), "the dropped index isn't listed from before");
+    assert!(cx.update(|_, cx| !tree.read(cx).trees.get(&id).unwrap().groups.contains_key(&group)));
+}
+
+// As after a rename, drop or new table: the old rows stay while the new list loads, so the tree keeps its place.
+#[gpui_kit::test]
+fn reloading_a_schemas_tables_keeps_its_rows_until_the_new_list_is_in(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let id = env.connection.id.clone();
+    let (tree, cx) = open(&env, cx);
+    connect(&tree, cx);
+    tree.update(cx, |tree, cx| tree.toggle_table("main", "things", cx));
+    settle(cx, has(&tree, "c:main.things.name"));
+    env.runtime.block_on(env.bar.execute_query(&id, "CREATE TABLE later (id INTEGER)")).unwrap();
+
+    tree.update(cx, |tree, cx| tree.refresh_schema("main", cx));
+    settle(cx, |cx| {
+        let rows = ids(&tree, cx);
+        assert!(rows.contains(&"c:main.things.name".to_string()), "{rows:?}");
+        rows.contains(&"t:main.later".to_string())
+    });
+    settle(cx, |cx| cx.update(|_, cx| !crate::schema::get(cx, &id).unwrap().columns_loading("main", "things")));
+    assert!(ids(&tree, cx).contains(&"c:main.things.name".to_string()));
+}
+
+// Another saved SQLite file, connected and loaded without the tree, with its schema closed.
+fn other_connection(env: &Env, dir: &tempfile::TempDir, cx: &mut TestAppContext) -> ConnectionConfig {
+    let config = ConnectionConfig {
+        name: "Other".into(),
+        driver: DriverType::Sqlite,
+        file_path: dir.path().join("other.db").display().to_string(),
+        ..Default::default()
+    };
+    let other = env.runtime.block_on(env.bar.save_connection(config)).unwrap();
+    env.runtime.block_on(env.bar.execute_query(&other.id, "CREATE TABLE extra (a INTEGER)")).unwrap();
+    cx.update(|cx| crate::schema::ensure_loaded(&other.id, DriverType::Sqlite, cx));
+    for _ in 0..1000 {
+        cx.run_until_parked();
+        if cx.update(|cx| crate::schema::get(cx, &other.id).is_some_and(|d| d.schemas().is_some() && !d.loading())) {
+            return other;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the other connection never loaded");
+}
+
+// The tree moved on to another connection before the first one's load and DDL fetch came back.
+#[gpui_kit::test]
+fn a_late_result_stays_with_its_own_connection(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let other = other_connection(&env, &dir, cx);
+    let (tree, cx) = open(&env, cx);
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let seen = opened.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&tree, move |_, event: &SchemaTreeEvent, _| {
+            if let SchemaTreeEvent::OpenScript { connection, .. } = event {
+                seen.borrow_mut().push(connection.id.clone());
+            }
+        })
+        .detach()
+    });
+    let things =
+        ObjectRef { schema: "main".into(), name: "things".into(), kind: ObjectKind::Table, ..Default::default() };
+    let shown = other;
+    tree.update_in(cx, |tree, window, cx| {
+        tree.with_ddl(things, true, window, cx);
+        tree.set_connection(Some(shown), cx);
+    });
+    settle(cx, |_| !opened.borrow().is_empty());
+    assert_eq!(*opened.borrow(), std::slice::from_ref(&env.connection.id), "on the table's connection");
+    settle(cx, |cx| cx.update(|_, cx| !crate::schema::get(cx, &env.connection.id).unwrap().loading()));
+    assert_eq!(ids(&tree, cx), ["s:main"], "the other connection's schema stays closed");
+}
+
+#[gpui_kit::test]
+fn a_connect_failure_shows_only_on_its_own_connection(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (tree, cx) = open(&env, cx);
+    let missing = ConnectionConfig { id: "missing".into(), name: "Missing".into(), ..env.connection.clone() };
+    tree.update(cx, |tree, cx| {
+        tree.set_connection(Some(missing), cx);
+        tree.connect(cx);
+    });
+    let shown = env.connection.clone();
+    tree.update(cx, |tree, cx| tree.set_connection(Some(shown), cx));
+    settle(cx, |cx| cx.update(|_, cx| tree.read(cx).connecting.is_none()));
+    assert_eq!(error(&tree, cx), None);
 }
 
 fn cursor(tree: &Entity<SchemaTree>, cx: &mut VisualTestContext) -> Option<String> {

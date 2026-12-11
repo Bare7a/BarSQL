@@ -1,11 +1,14 @@
 use barsql_app::EditorTab;
 use gpui_kit::component::Theme;
 use gpui_kit::component::scroll::ScrollbarMode;
-use gpui_kit::{Entity, Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px};
+use gpui_kit::{
+    AppContext as _, BorrowAppContext as _, Entity, Modifiers, MouseButton, Pixels, Point, TestAppContext,
+    VisualTestContext, point, px,
+};
 
+use super::glyphs::{GLYPH_INSET, glyph_strip, visible_run_lines};
 use super::{
-    GLYPH_INSET, QueryTab, TxnState, char_offset, dotted_title, editor_floor, glyph_strip, misspelt_range, new_tab_id,
-    results_share, word_range,
+    QueryTab, TxnState, char_offset, dotted_title, editor_floor, misspelt_range, new_tab_id, results_share, word_range,
 };
 use crate::results::ResultStatus;
 use crate::schema;
@@ -76,8 +79,7 @@ fn text(tab: &Entity<QueryTab>, cx: &mut VisualTestContext) -> String {
 
 fn set_text(tab: &Entity<QueryTab>, sql: &str, cx: &mut VisualTestContext) {
     cx.update(|window, cx| {
-        let editor = tab.read(cx).editor.clone();
-        editor.update(cx, |state, cx| state.set_value(sql.to_string(), window, cx));
+        tab.update(cx, |tab, cx| tab.set_value(sql, window, cx));
     });
 }
 
@@ -252,6 +254,65 @@ fn unknown_tables_are_flagged_once_the_schema_loads(cx: &mut TestAppContext) {
     assert_eq!(messages, Some(vec!["Unknown table \"nothing_here\"".to_string()]));
 }
 
+fn warnings(tab: &Entity<QueryTab>, cx: &mut VisualTestContext) -> Vec<String> {
+    cx.update(|_, cx| {
+        let editor = tab.read(cx).editor.clone();
+        editor.update(cx, |state, _| {
+            state.diagnostics_mut().map_or_else(Vec::new, |set| set.iter().map(|d| d.message.to_string()).collect())
+        })
+    })
+}
+
+// A name typed last isn't flagged while the caret touches it, but is once the caret moves away.
+#[gpui_kit::test]
+fn a_typed_unknown_table_is_flagged_once_the_caret_leaves_it(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (tab, cx) = open(&env, cx, "SELECT * FROM ");
+    let connection_id = env.connection.id.clone();
+    settle(cx, |cx| cx.update(|_, cx| schema::catalog(cx, &connection_id).is_some()));
+    cx.simulate_keystrokes(end_of_text());
+    cx.simulate_input("nothing_here");
+    cx.simulate_keystrokes("escape");
+    cx.executor().advance_clock(super::DIAGNOSTICS_DEBOUNCE);
+    cx.run_until_parked();
+    assert_eq!(warnings(&tab, cx), [] as [String; 0], "withheld under the caret");
+    cx.simulate_keystrokes("home");
+    cx.run_until_parked();
+    cx.executor().advance_clock(super::DIAGNOSTICS_DEBOUNCE);
+    cx.run_until_parked();
+    assert_eq!(warnings(&tab, cx), ["Unknown table \"nothing_here\""]);
+}
+
+// Save and the rename of a linked tab write the saved query off the UI thread.
+#[gpui_kit::test]
+fn saving_and_renaming_a_linked_tab_write_off_the_ui_thread(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (tab, cx) = open(&env, cx, "SELECT 1");
+    let query = barsql_core::SavedQuery {
+        name: "Alpha".into(),
+        connection_id: env.connection.id.clone(),
+        sql: "SELECT 1".into(),
+        ..Default::default()
+    };
+    let saved = env.bar.save_saved_query(query).unwrap();
+    cx.update(|_, cx| crate::saved_queries::refresh(cx));
+    tab.update(cx, |tab, cx| tab.link(&saved, "SELECT 1".into(), cx));
+    cx.simulate_keystrokes(end_of_text());
+    cx.simulate_input(" + 1");
+    let stored = |env: &Env| env.bar.list_saved_queries("").into_iter().map(|q| (q.name, q.sql)).collect::<Vec<_>>();
+    tab.update_in(cx, |tab, window, cx| tab.save(window, cx));
+    assert_eq!(stored(&env), [("Alpha".to_string(), "SELECT 1".to_string())], "nothing written by the caller");
+    cx.run_until_parked();
+    assert_eq!(stored(&env), [("Alpha".to_string(), "SELECT 1 + 1".to_string())]);
+    assert!(!cx.update(|_, cx| tab.read(cx).is_dirty(cx)));
+
+    tab.update_in(cx, |tab, window, cx| tab.apply_rename("Beta".into(), window, cx));
+    assert_eq!(stored(&env)[0].0, "Alpha");
+    cx.run_until_parked();
+    assert_eq!(stored(&env)[0].0, "Beta");
+    assert_eq!(cx.update(|_, cx| tab.read(cx).title.to_string()), "Beta");
+}
+
 #[gpui_kit::test]
 fn jumping_to_an_error_finds_its_statement_after_the_run(cx: &mut TestAppContext) {
     let env = Env::new(cx);
@@ -274,9 +335,114 @@ fn format_rewrites_the_text_and_undo_brings_it_back(cx: &mut TestAppContext) {
     let env = Env::new(cx);
     let (tab, cx) = open(&env, cx, "select id from things where id = 1");
     cx.dispatch_action(crate::actions::FormatQuery);
+    cx.run_until_parked();
     assert_eq!(text(&tab, cx), "SELECT\n  id\nFROM\n  things\nWHERE\n  id = 1");
     cx.simulate_keystrokes(&format!("{}-z", modifier()));
     assert_eq!(text(&tab, cx), "select id from things where id = 1");
+}
+
+// Formatted text isn't replaced, so the caret and the undo history stay.
+#[gpui_kit::test]
+fn formatting_formatted_text_changes_nothing(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let sql = "SELECT\n  id\nFROM\n  things";
+    let (tab, cx) = open(&env, cx, sql);
+    cx.simulate_keystrokes(end_of_text());
+    let caret = |cx: &mut VisualTestContext| cx.update(|_, cx| tab.read(cx).editor.read(cx).cursor());
+    assert_eq!(caret(cx), sql.len());
+    cx.dispatch_action(crate::actions::FormatQuery);
+    cx.run_until_parked();
+    assert_eq!((text(&tab, cx).as_str(), caret(cx)), (sql, sql.len()));
+}
+
+fn end_of_text() -> &'static str {
+    if cfg!(target_os = "macos") { "cmd-down" } else { "ctrl-end" }
+}
+
+// Ctrl+Z after a fix puts the caret back, with nothing selected for the next key to replace.
+#[gpui_kit::test]
+fn undoing_a_fix_leaves_nothing_selected(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (tab, cx) = open(&env, cx, "SELECT id, nmae FROM things");
+    let fix = crate::results::Fix {
+        statement: "SELECT id, nmae FROM things".into(),
+        position: 12,
+        name: "nmae".into(),
+        meant: "name".into(),
+    };
+    tab.update_in(cx, |tab, window, cx| tab.apply_fix(&fix, window, cx));
+    assert_eq!(text(&tab, cx), "SELECT id, name FROM things");
+    cx.simulate_keystrokes(&format!("{}-z", modifier()));
+    assert_eq!(text(&tab, cx), "SELECT id, nmae FROM things");
+    let selected = cx.update(|_, cx| tab.read(cx).editor.read(cx).selected_range());
+    assert!(selected.is_empty(), "{selected:?}");
+}
+
+#[test]
+fn only_the_laid_out_rows_get_run_glyphs() {
+    let lines = [1, 3, 4, 9, 20];
+    assert_eq!(visible_run_lines(&lines, 0..3), [1, 3]);
+    assert_eq!(visible_run_lines(&lines, 3..9), [4, 9]);
+    assert_eq!(visible_run_lines(&lines, 20..30), [] as [usize; 0]);
+    assert_eq!(visible_run_lines(&lines, 5..5), [] as [usize; 0]);
+}
+
+// The run lines and the unsaved state are kept as the text changes, not worked out per frame.
+#[gpui_kit::test]
+fn run_lines_and_the_unsaved_state_follow_edits(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (tab, cx) = open(&env, cx, "SELECT 1;");
+    let lines = |cx: &mut VisualTestContext| cx.update(|_, cx| tab.read(cx).run_lines.to_vec());
+    assert_eq!(lines(cx), [1]);
+    tab.update(cx, |tab, _| (tab.link.id, tab.link.baseline) = ("q".into(), "SELECT 1;".into()));
+    cx.simulate_keystrokes(end_of_text());
+    cx.simulate_input("\n\nSELECT 2; SELECT 3;");
+    assert_eq!(lines(cx), [1, 3]);
+    assert!(cx.update(|_, cx| tab.read(cx).is_dirty(cx)));
+    while text(&tab, cx) != "SELECT 1;" {
+        cx.simulate_keystrokes(&format!("{}-z", modifier()));
+    }
+    assert_eq!(lines(cx), [1]);
+    assert!(!cx.update(|_, cx| tab.read(cx).is_dirty(cx)));
+}
+
+// The status bar counts selected characters, not bytes.
+#[gpui_kit::test]
+fn the_caret_counts_selected_characters(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let sql = "SELECT 'héllo 🌍'";
+    let (tab, cx) = open(&env, cx, sql);
+    cx.update(|_, cx| {
+        let editor = tab.read(cx).editor.clone();
+        editor.update(cx, |state, cx| state.set_selected_range(sql.find('h').unwrap()..sql.len() - 1, cx));
+    });
+    let caret = cx.update(|_, cx| tab.read(cx).caret(cx));
+    assert_eq!((caret.selected, caret.selections), (7, 1));
+}
+
+// A tab that isn't drawn leaves its text alone when schemas or the language change, until it shows.
+#[gpui_kit::test]
+fn a_hidden_tab_analyses_its_text_once_it_shows(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (shown, cx) = open(&env, cx, "SELECT * FROM things");
+    let editor_tab = EditorTab {
+        id: new_tab_id(),
+        connection_id: env.connection.id.clone(),
+        sql: "SELECT 1".into(),
+        ..Default::default()
+    };
+    let connection = env.connection.clone();
+    let hidden = cx.update(|window, cx| cx.new(|cx| QueryTab::new(editor_tab, connection, window, cx)));
+    let connection_id = env.connection.id.clone();
+    settle(cx, |cx| cx.update(|_, cx| schema::catalog(cx, &connection_id).is_some()));
+    for _ in 0..3 {
+        cx.update(|_, cx| cx.update_global::<crate::i18n::I18n, _>(|_, _| {}));
+        cx.executor().advance_clock(super::DIAGNOSTICS_DEBOUNCE);
+        cx.run_until_parked();
+    }
+    let analyses = |tab: &Entity<QueryTab>, cx: &mut VisualTestContext| cx.update(|_, cx| tab.read(cx).analyses);
+    assert_eq!(analyses(&hidden, cx), 0);
+    assert!(analyses(&shown, cx) >= 1);
 }
 
 #[gpui_kit::test]

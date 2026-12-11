@@ -11,7 +11,7 @@ use gpui_kit::component::{ActiveTheme, Disableable, Sizable, WindowExt, h_flex, 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::file_dialogs::{pick_save_path, reveal_path};
+use crate::file_dialogs::{pick_save_path, reveal_path, safe_stem};
 use crate::form::{self, SelectMenu};
 use crate::grid::copy::{self, CopyTarget};
 use crate::grid::format_label;
@@ -87,6 +87,21 @@ impl ExportDialog {
         CopyTarget { columns, rows }
     }
 
+    // The target's rows and columns, counted without copying them.
+    fn target_size(&self) -> (usize, usize) {
+        let source = &self.source;
+        let rows = match self.rows {
+            RowScope::Selected if !source.selected_rows.is_empty() => source.selected_rows.len(),
+            _ => source.order.len(),
+        };
+        let columns = match self.columns {
+            ColumnScope::Selected if !source.selected_columns.is_empty() => source.selected_columns.len(),
+            ColumnScope::All => source.set.columns.len(),
+            _ => source.visible.len(),
+        };
+        (rows, columns)
+    }
+
     // Only the loaded part of the table goes out.
     fn loaded_only(&self) -> bool {
         self.source.more_rows && (self.rows == RowScope::All || self.source.selected_rows.is_empty())
@@ -103,12 +118,8 @@ impl ExportDialog {
     }
 
     fn file_name(&self, format: ExportFormat) -> String {
-        // Characters Windows refuses in file names.
-        let unsafe_char = |c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c);
-        let name = self.source.name.as_deref().unwrap_or_default();
-        let name: String = name.chars().map(|c| if unsafe_char(c) { '_' } else { c }).collect();
-        let stem = name.trim().trim_end_matches('.').trim_end();
-        format!("{}.{}", if stem.is_empty() { "export" } else { stem }, format.ext())
+        let stem = safe_stem(self.source.name.as_deref().unwrap_or_default());
+        format!("{}.{}", if stem.is_empty() { "export" } else { &stem }, format.ext())
     }
 
     fn copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -220,7 +231,7 @@ impl ExportDialog {
                 toast::push(message, ToastKind::Success, None, Some(reveal), cx);
                 window.close_dialog(cx);
             }
-            // A partial file stays on disk, so don't report it as a finished export.
+            // The target keeps what it held before.
             Ok(WriteOutcome { rows, cancelled: true }) => {
                 let message = t_count(cx, "toast.exportStopped", rows as i64, &[("fileName", &file_name)]);
                 toast::error(message, cx);
@@ -295,7 +306,7 @@ impl Render for ExportDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let format = copy_format(cx);
         let writing = self.writing();
-        let target = self.target();
+        let (target_rows, target_columns) = self.target_size();
         let selected_rows = self.source.selected_rows.len();
         let (all_columns, visible, selected_columns) =
             (self.source.set.columns.len(), self.source.visible.len(), self.source.selected_columns.len());
@@ -366,10 +377,10 @@ impl Render for ExportDialog {
                 .text_size(TEXT_SM)
                 .text_color(cx.theme().muted_foreground)
                 .when(self.copying, |el| el.child(Spinner::new(ICON_XS)))
-                .child(summary(target.rows.len(), target.columns.len(), self.loaded_only(), format, cx))
+                .child(summary(target_rows, target_columns, self.loaded_only(), format, cx))
                 .into_any_element(),
             Some(done) => {
-                let total = target.rows.len();
+                let total = target_rows;
                 let label = t_with(cx, "export.progress", &[("done", &count(cx, done)), ("total", &count(cx, total))]);
                 form::progress("export-progress", label, if total == 0 { 1. } else { done as f32 / total as f32 }, cx)
                     .into_any_element()
@@ -414,8 +425,8 @@ impl Global for Opened {}
 #[cfg(test)]
 impl ExportDialog {
     pub(crate) fn summary(&self, cx: &App) -> String {
-        let target = self.target();
-        summary(target.rows.len(), target.columns.len(), self.loaded_only(), copy_format(cx), cx).to_string()
+        let (rows, columns) = self.target_size();
+        summary(rows, columns, self.loaded_only(), copy_format(cx), cx).to_string()
     }
 
     // Whether Selected can be picked, and whether it is.
@@ -642,5 +653,35 @@ mod tests {
         assert_eq!(named(Some("Posts: a/b?"), ExportFormat::Json, cx), "Posts_ a_b_.json");
         assert_eq!(named(Some("notes. "), ExportFormat::Markdown, cx), "notes.md");
         assert_eq!(named(None, ExportFormat::Sql, cx), "export.sql");
+    }
+
+    #[gpui_kit::test]
+    fn the_counts_match_the_target_in_every_scope(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let cx = window(cx);
+        let dialog = dialog(ExportSource { selected_columns: vec![2], ..source() }, cx);
+        for rows in [RowScope::All, RowScope::Selected] {
+            for columns in [ColumnScope::All, ColumnScope::Visible, ColumnScope::Selected] {
+                let (size, target) = dialog.update(cx, |dialog, _| {
+                    (dialog.rows, dialog.columns) = (rows, columns);
+                    (dialog.target_size(), dialog.target())
+                });
+                assert_eq!(size, (target.rows.len(), target.columns.len()), "{rows:?} {columns:?}");
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_stopped_export_says_the_file_was_left_alone(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let cx = window(cx);
+        let dialog = dialog(source(), cx);
+        dialog.update_in(cx, |dialog, window, cx| {
+            let outcome = Ok(barsql_io::WriteOutcome { rows: 2, cancelled: true });
+            dialog.finish(outcome, "out.csv".into(), window, cx);
+        });
+        let toasts = cx.update(|_, cx| toast::messages(cx));
+        let said = "Export stopped after 2 rows - nothing was saved to out.csv";
+        assert!(toasts.iter().any(|(_, text)| text == said), "{toasts:?}");
     }
 }

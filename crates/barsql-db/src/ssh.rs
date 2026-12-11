@@ -8,7 +8,8 @@ use barsql_core::config::{SSH_AUTH_AGENT, SSH_AUTH_KEY, SSH_AUTH_PASSWORD};
 use barsql_core::{QueryError, SshConfig};
 use russh::ChannelStream;
 use russh::client::{self, AuthResult, Handle, Msg};
-use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, check_known_hosts_path, decode_secret_key};
+use russh::keys::known_hosts::known_host_keys_path;
+use russh::keys::{Algorithm, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate, decode_secret_key};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
@@ -77,7 +78,37 @@ pub struct SshTunnel {
 
 pub struct Forward {
     pub addr: SocketAddr,
+    pub failure: ForwardFailure,
     task: JoinHandle<()>,
+}
+
+// Why the forward last closed a local connection without a channel, which its driver only sees as a closed socket.
+#[derive(Clone, Default)]
+pub struct ForwardFailure(Arc<Mutex<Option<QueryError>>>);
+
+impl ForwardFailure {
+    pub fn take(&self) -> Option<QueryError> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    pub(crate) fn set(&self, error: Option<QueryError>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = error;
+    }
+}
+
+// Pipes one accepted local connection through its channel, or notes why there is none and closes it.
+async fn serve<L, R>(mut local: L, remote: Result<R, QueryError>, failure: &ForwardFailure)
+where
+    L: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    match remote {
+        Ok(mut remote) => {
+            failure.set(None);
+            let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+        }
+        Err(error) => failure.set(Some(error)),
+    }
 }
 
 impl Drop for Forward {
@@ -105,17 +136,18 @@ impl SshTunnel {
             .map_err(|_| tunnel_error(&format!("cannot reach bastion {}: i/o timeout", options.addr())))?
             .map_err(|err| tunnel_error(&format!("cannot reach bastion {}: {err}", options.addr())))?;
         let problem = Arc::new(Mutex::new(None));
-        let handler = HostKeyCheck {
-            host: options.host.clone(),
-            port: options.port,
-            known_hosts: known_hosts.clone(),
-            problem: problem.clone(),
-        };
+        let known = known_hosts
+            .as_ref()
+            .map(|path| known_host_keys_path(&options.host, options.port, path).map_err(|err| err.to_string()));
+        let recorded = known.as_ref().and_then(|keys| keys.as_ref().ok()).map_or(&[][..], Vec::as_slice);
+        let preferred = russh::Preferred { key: host_key_order(recorded).into(), ..Default::default() };
         let config = Arc::new(client::Config {
             keepalive_interval: Some(KEEPALIVE),
             inactivity_timeout: None,
+            preferred,
             ..Default::default()
         });
+        let handler = HostKeyCheck { known, problem: problem.clone() };
         let handshake = tokio::time::timeout(DIAL_TIMEOUT, client::connect_stream(config, socket, handler)).await;
         let mut handle = match handshake {
             Ok(Ok(handle)) => handle,
@@ -192,23 +224,30 @@ impl TunnelSlot {
 
     // Loopback-only listener for drivers like mysql_async. Reopens the bastion connection if it died.
     pub(crate) async fn forward(self: &Arc<Self>, host: &str, port: u16) -> Result<Forward, QueryError> {
-        self.get().await?;
+        // Opened up front so a target the bastion can't reach fails with the tunnel's reason, not a closed socket.
+        let mut first = Some(self.open(host, port).await?);
         let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|err| QueryError::message(err.to_string()))?;
         let addr = listener.local_addr().map_err(|err| QueryError::message(err.to_string()))?;
         let slot = self.clone();
         let host = host.to_string();
+        let failure = ForwardFailure::default();
+        let noted = failure.clone();
         let task = tokio::spawn(async move {
-            while let Ok((mut local, _)) = listener.accept().await {
+            while let Ok((local, _)) = listener.accept().await {
                 let slot = slot.clone();
                 let host = host.clone();
+                let first = first.take();
+                let noted = noted.clone();
                 tokio::spawn(async move {
-                    if let Ok(mut remote) = slot.open(&host, port).await {
-                        let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
-                    }
+                    let remote = match first {
+                        Some(remote) => Ok(remote),
+                        None => slot.open(&host, port).await,
+                    };
+                    serve(local, remote, &noted).await;
                 });
             }
         });
-        Ok(Forward { addr, task })
+        Ok(Forward { addr, failure, task })
     }
 }
 
@@ -290,9 +329,9 @@ fn known_hosts_path(options: &SshOptions) -> Result<PathBuf, QueryError> {
     let path = home.join(".ssh").join("known_hosts");
     if std::fs::metadata(&path).is_err() {
         return Err(tunnel_error(&format!(
-            "no known_hosts file at {path} - add the bastion with `ssh-keyscan -H {host} >> {path}`, or enable \"Skip host key check\"",
+            "no known_hosts file at {path} - add the bastion with `{keyscan} >> {path}`, or enable \"Skip host key check\"",
             path = path.display(),
-            host = options.host
+            keyscan = keyscan(options)
         )));
     }
     Ok(path)
@@ -310,8 +349,9 @@ fn describe_handshake_error(
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| Path::new("~").join(".ssh").join("known_hosts").display().to_string());
             tunnel_error(&format!(
-                "bastion {host} is not in known_hosts - add it with `ssh-keyscan -H {host} >> {path}`, or enable \"Skip host key check\"",
-                host = options.host
+                "bastion {host} is not in known_hosts - add it with `{keyscan} >> {path}`, or enable \"Skip host key check\"",
+                host = options.host,
+                keyscan = keyscan(options)
             ))
         }
         Some(HostKeyProblem::Changed(detail)) => tunnel_error(&format!(
@@ -319,6 +359,13 @@ fn describe_handshake_error(
             options.host
         )),
         None => tunnel_error(&format!("handshake with {} failed: {err}", options.addr())),
+    }
+}
+
+fn keyscan(options: &SshOptions) -> String {
+    match options.port {
+        22 => format!("ssh-keyscan -H {}", options.host),
+        port => format!("ssh-keyscan -H -p {port} {}", options.host),
     }
 }
 
@@ -349,9 +396,8 @@ fn join_host_port(host: &str, port: u16) -> String {
 }
 
 struct HostKeyCheck {
-    host: String,
-    port: u16,
-    known_hosts: Option<PathBuf>,
+    // The bastion's lines in known_hosts, or None to skip the check.
+    known: Option<Result<Vec<(usize, PublicKey)>, String>>,
     problem: Arc<Mutex<Option<HostKeyProblem>>>,
 }
 
@@ -359,21 +405,42 @@ impl client::Handler for HostKeyCheck {
     type Error = russh::Error;
 
     async fn check_server_key(&mut self, server_key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
-        let Some(path) = &self.known_hosts else {
+        let Some(known) = &self.known else {
             return Ok(true);
         };
-        let PublicKeyOrCertificate::PublicKey { key, .. } = server_key else {
-            *self.problem.lock().unwrap_or_else(|e| e.into_inner()) = Some(HostKeyProblem::Unknown);
-            return Ok(false);
+        let verdict = match (server_key, known) {
+            (_, Err(err)) => Some(HostKeyProblem::Changed(err.clone())),
+            (PublicKeyOrCertificate::PublicKey { key, .. }, Ok(recorded)) => host_key_verdict(key, recorded),
+            _ => Some(HostKeyProblem::Unknown),
         };
-        let verdict = match check_known_hosts_path(&self.host, self.port, key, path) {
-            Ok(true) => return Ok(true),
-            Ok(false) => HostKeyProblem::Unknown,
-            Err(err) => HostKeyProblem::Changed(err.to_string()),
-        };
+        let Some(verdict) = verdict else { return Ok(true) };
         *self.problem.lock().unwrap_or_else(|e| e.into_inner()) = Some(verdict);
         Ok(false)
     }
+}
+
+// As OpenSSH does: any recorded key may match, and only a recorded key of the same type without a match is a change.
+fn host_key_verdict(key: &PublicKey, recorded: &[(usize, PublicKey)]) -> Option<HostKeyProblem> {
+    if recorded.iter().any(|(_, known)| known.key_data() == key.key_data()) {
+        return None;
+    }
+    match recorded.iter().find(|(_, known)| known.algorithm() == key.algorithm()) {
+        Some(&(line, _)) => Some(HostKeyProblem::Changed(russh::keys::Error::KeyChanged { line }.to_string())),
+        None => Some(HostKeyProblem::Unknown),
+    }
+}
+
+// The key types on record first, as OpenSSH asks, so a bastion that also has a newer type shows the known one.
+fn host_key_order(recorded: &[(usize, PublicKey)]) -> Vec<Algorithm> {
+    let family = |algorithm: &Algorithm| match algorithm {
+        Algorithm::Rsa { .. } => Algorithm::Rsa { hash: None },
+        other => other.clone(),
+    };
+    let on_record =
+        |algorithm: &Algorithm| recorded.iter().any(|(_, known)| family(&known.algorithm()) == family(algorithm));
+    let (known, rest): (Vec<Algorithm>, Vec<Algorithm>) =
+        russh::Preferred::DEFAULT.key.iter().cloned().partition(on_record);
+    known.into_iter().chain(rest).collect()
 }
 
 fn tunnel_error(message: &str) -> QueryError {
@@ -405,6 +472,81 @@ mod tests {
         let weak = Arc::downgrade(&a);
         drop((a, b));
         assert!(weak.upgrade().is_none(), "the last engine closes the session");
+    }
+
+    fn key(base64: &str) -> PublicKey {
+        russh::keys::parse_public_key_base64(base64).unwrap()
+    }
+
+    const ED25519_OLD: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIJdD7y3aLq454yWBdwLWbieU1ebz9/cu7/QEXn9OIeZJ";
+    const ED25519_NEW: &str = "AAAAC3NzaC1lZDI1NTE5AAAAILIG2T/B0l0gaqj3puu510tu9N1OkQ4znY3LYuEm5zCF";
+    const ECDSA: &str = "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBJ0rbw5bKvLYtp40bSPwjMWir/qIiAtulD98I4ngKVTSij9Z\
+                         XoGxjIsOG9MfSPLkFLI87ZnEJE1WyInitYkbGcY=";
+    const RSA: &str = "AAAAB3NzaC1yc2EAAAADAQABAAAAgQCzwXHhiBQQfJttL34R4BxwOr1u39gOs+eQMDsKIOzDsbRs+S50MBTGfRQ6uWOZtXtF/uEgp\
+                       JFM0IHirKs1o4Di5VjMPGOulXcaah6GzMutvAb//1IupxweDrCM4jazt63IhyXpSaIio/zZLBPF4kITQiG15R78WFTEd69ylL0OHQ==";
+
+    #[test]
+    fn a_host_key_may_match_any_recorded_key() {
+        let (old, new, ecdsa) = (key(ED25519_OLD), key(ED25519_NEW), key(ECDSA));
+        assert!(host_key_verdict(&new, &[(1, old.clone()), (2, new.clone())]).is_none(), "rotated, both on record");
+        let changed = host_key_verdict(&new, &[(1, ecdsa.clone()), (4, old)]);
+        assert!(matches!(changed, Some(HostKeyProblem::Changed(detail)) if detail.contains("line 4")));
+        assert!(matches!(host_key_verdict(&new, &[(1, ecdsa)]), Some(HostKeyProblem::Unknown)));
+        assert!(matches!(host_key_verdict(&new, &[]), Some(HostKeyProblem::Unknown)));
+    }
+
+    #[test]
+    fn key_types_on_record_are_asked_for_first() {
+        let default = russh::Preferred::DEFAULT.key.to_vec();
+        assert_eq!(host_key_order(&[]), default);
+        let order = host_key_order(&[(1, key(ECDSA))]);
+        assert_eq!(order[0], Algorithm::Ecdsa { curve: russh::keys::EcdsaCurve::NistP256 });
+        assert_eq!(order.len(), default.len());
+        let order = host_key_order(&[(1, key(RSA))]);
+        assert!(order[..3].iter().all(|a| matches!(a, Algorithm::Rsa { .. })), "{order:?}");
+    }
+
+    #[test]
+    fn keyscan_names_a_port_other_than_22() {
+        let mut options = SshOptions {
+            host: "bastion".into(),
+            port: 22,
+            username: "u".into(),
+            auth: SshAuth::Agent,
+            known_hosts: None,
+            ignore_host_key: false,
+        };
+        assert_eq!(keyscan(&options), "ssh-keyscan -H bastion");
+        options.port = 2222;
+        assert_eq!(keyscan(&options), "ssh-keyscan -H -p 2222 bastion");
+    }
+
+    #[tokio::test]
+    async fn a_connection_without_a_channel_leaves_the_reason_behind() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+        let failure = ForwardFailure::default();
+        let (local, mut driver) = duplex(64);
+        let refused: Result<tokio::io::DuplexStream, _> = Err(tunnel_error("cannot reach db:3306 from the bastion"));
+        serve(local, refused, &failure).await;
+        assert_eq!(driver.read(&mut [0; 8]).await.unwrap(), 0, "the driver sees a closed socket");
+        let noted = failure.clone().take().expect("the tunnel's reason is kept");
+        assert!(noted.message.contains("from the bastion"), "{noted:?}");
+        assert!(failure.take().is_none(), "said once");
+
+        failure.set(Some(tunnel_error("old")));
+        let (local, mut driver) = duplex(64);
+        let (remote, mut target) = duplex(64);
+        let served = tokio::spawn({
+            let failure = failure.clone();
+            async move { serve(local, Ok(remote), &failure).await }
+        });
+        driver.write_all(b"hi").await.unwrap();
+        let mut got = [0; 2];
+        target.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hi");
+        assert!(failure.take().is_none(), "a channel that opens clears an older reason");
+        drop((driver, target));
+        served.await.unwrap();
     }
 
     #[test]

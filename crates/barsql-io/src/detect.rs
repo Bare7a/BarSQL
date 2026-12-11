@@ -48,7 +48,21 @@ pub fn sniff_format(head: &[u8]) -> FileFormat {
     }
     let word = text.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default();
     let spaced = text[word.len()..].starts_with([' ', '\t', ';']);
-    if spaced && SQL_STARTS.contains(&word.to_ascii_lowercase().as_str()) { FileFormat::Sql } else { FileFormat::Csv }
+    let keyword = spaced && SQL_STARTS.contains(&word.to_ascii_lowercase().as_str());
+    if keyword && !looks_delimited(text) { FileFormat::Sql } else { FileFormat::Csv }
+}
+
+// A header of plain names that the next line splits into as many fields, like "Start Date,End Date".
+fn looks_delimited(text: &str) -> bool {
+    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+    let Some(header) = lines.next() else { return false };
+    let next = lines.next();
+    [',', '\t', ';', '|'].into_iter().any(|delim| {
+        let fields: Vec<&str> = header.split(delim).collect();
+        fields.len() > 1
+            && fields.iter().all(|f| !f.trim().is_empty() && !f.contains(['(', ')', '=', ';', '*', '\'']))
+            && next.is_none_or(|line| line.split(delim).count() == fields.len())
+    })
 }
 
 #[cfg(test)]
@@ -90,6 +104,23 @@ mod tests {
             (b"COMMIT;", FileFormat::Sql),
             (b"name,age\nann,31\n", FileFormat::Csv),
             (b"", FileFormat::Csv),
+        ] {
+            assert_eq!(sniff_format(head), want, "{:?}", String::from_utf8_lossy(head));
+        }
+    }
+
+    #[test]
+    fn a_delimited_header_starting_with_a_keyword_is_csv() {
+        for (head, want) in [
+            (&b"Start Date,End Date\n2026-01-01,2026-02-01\n"[..], FileFormat::Csv),
+            (b"comment\tauthor\nnice\tann\n", FileFormat::Csv),
+            (b"comment;author\nnice;ann\n", FileFormat::Csv),
+            (b"Start Date,End Date", FileFormat::Csv),
+            (b"select a, b\nfrom t;\n", FileFormat::Sql),
+            (b"select a,\n  b\nfrom t", FileFormat::Sql),
+            (b"drop table a, b;\n", FileFormat::Sql),
+            (b"use shop;\nselect 1;\n", FileFormat::Sql),
+            (b"set a = 1, b = 2;\n", FileFormat::Sql),
         ] {
             assert_eq!(sniff_format(head), want, "{:?}", String::from_utf8_lossy(head));
         }

@@ -21,10 +21,10 @@ use barsql_core::{
 use barsql_sql::{first_keyword, strip_leading_comments};
 
 use crate::dump::DumpColumn;
-use crate::event::{ScriptEvent, Sink, StatementResult, emit_notes};
+use crate::event::{ScriptEvent, Sink, StatementResult};
 use crate::http::{HttpClient, Origin, Request, Response};
 use crate::lite::{LiteRows, LiteSource, LiteValue, catalog, values};
-use crate::script::{self, Buffered, StatementRun, StatementRunner, summary_for_exec, summary_for_rows};
+use crate::script::{self, Buffered, StatementRun, StatementRunner, summary_for_rows};
 use crate::ssh::{SshOptions, TunnelSlot};
 use crate::tls::{TlsMode, http_client_config};
 use crate::{Cancel, ChunkBuilder, ColumnMeta, join_error};
@@ -119,6 +119,7 @@ impl TursoEngine {
             path: self.options.endpoint.path.clone(),
             baton: None,
             stateful: false,
+            may_hold_transaction: false,
             notes: Vec::new(),
         })
     }
@@ -132,8 +133,12 @@ impl TursoEngine {
         }
     }
 
-    async fn post(&self, client: &HttpClient, target: &str, body: &[u8]) -> Result<Response, HError> {
-        let req = self.authorized(Request::post(target, body)).header("Content-Type", "application/json");
+    // Only the app's own reads and stream bookkeeping are `replayable`, never the user's statements.
+    async fn post(&self, client: &HttpClient, target: &str, body: &[u8], replayable: bool) -> Result<Response, HError> {
+        let req = self
+            .authorized(Request::post(target, body))
+            .header("Content-Type", "application/json")
+            .replayable(replayable);
         let mut res = client.send(&req).await.map_err(|err| HError { message: err.message, code: None })?;
         if !res.is_success() {
             let body = res.read_to_end(MAX_BODY).await.unwrap_or_default();
@@ -148,9 +153,11 @@ impl TursoEngine {
         path: &str,
         baton: Option<String>,
         requests: Vec<PipelineRequest>,
+        replayable: bool,
     ) -> Result<PipelineResponse, HError> {
         let body = serde_json::to_vec(&PipelineBody { baton, requests }).expect("serializable");
-        let mut res = self.post(client, &format!("{path}/{}/pipeline", self.protocol.version()), &body).await?;
+        let target = format!("{path}/{}/pipeline", self.protocol.version());
+        let mut res = self.post(client, &target, &body, replayable).await?;
         let body = res.read_to_end(MAX_BODY).await.map_err(|err| HError { message: err.message, code: None })?;
         serde_json::from_slice(&body)
             .map_err(|err| HError { message: format!("the server's answer isn't Hrana: {err}"), code: None })
@@ -159,8 +166,10 @@ impl TursoEngine {
     // One statement on a stream of its own, closed with it. For the catalog and other reads of the app's own.
     async fn stateless(&self, sql: &str, params: &[LiteValue]) -> Result<LiteRows, QueryError> {
         let requests = vec![PipelineRequest::Execute { stmt: Stmt::new(sql, params) }, PipelineRequest::Close];
-        let res =
-            self.pipeline(&self.client, &self.options.endpoint.path, None, requests).await.map_err(hrana_error)?;
+        let res = self
+            .pipeline(&self.client, &self.options.endpoint.path, None, requests, true)
+            .await
+            .map_err(hrana_error)?;
         match res.results.into_iter().next() {
             Some(PipelineResult::Ok { response: PipelineOk::Execute { result } }) => Ok(lite_rows(result)),
             Some(PipelineResult::Error { error }) => Err(hrana_error(error)),
@@ -183,7 +192,7 @@ impl TursoEngine {
     // The protocol's version check, which runs no statement and opens no stream.
     pub async fn round_trip(&self) -> Result<Duration, QueryError> {
         let target = format!("{}/{}", self.options.endpoint.path, self.protocol.version());
-        Ok(self.client.time(&self.authorized(Request::get(&target)), MAX_BODY).await?)
+        Ok(self.client.time(&self.authorized(Request::get(&target).replayable(true)), MAX_BODY).await?)
     }
 
     pub async fn connection_info(self: &Arc<Self>) -> Result<ConnectionStatus, QueryError> {
@@ -294,7 +303,8 @@ async fn detect(client: &HttpClient, options: &TursoOptions) -> Result<Protocol,
     let mut last = 0;
     for (version, protocol) in [("v3", Protocol::V3), ("v2", Protocol::V2)] {
         let target = format!("{path}/{version}");
-        let mut req = Request::get(&target).header("User-Agent", concat!("BarSQL/", env!("CARGO_PKG_VERSION")));
+        let mut req =
+            Request::get(&target).header("User-Agent", concat!("BarSQL/", env!("CARGO_PKG_VERSION"))).replayable(true);
         if !options.token.is_empty() {
             req = req.header("Authorization", format!("Bearer {}", options.token));
         }
@@ -341,87 +351,36 @@ pub struct TursoSession {
     baton: Option<String>,
     // The stream holds something a new one wouldn't, like a PRAGMA the user set.
     stateful: bool,
+    // Something ran that can open a transaction, so the end of the run checks for one.
+    may_hold_transaction: bool,
     // Said once, with the next statement's result.
     notes: Vec<String>,
 }
 
-// One statement's result as it streams in.
-struct Streaming<'s> {
-    index: usize,
-    stmt: &'s str,
-    batch_rows: usize,
-    sink: &'s Sink,
-    started: Instant,
-    columns: Option<Arc<[ColumnMeta]>>,
-    time_columns: Vec<bool>,
-    builder: ChunkBuilder,
-    rows: usize,
+// A column is read as a time when `true`.
+type Streaming<'s> = crate::event::Streaming<'s, bool>;
+
+async fn begin(out: &mut Streaming<'_>, cols: Vec<hrana::Col>) {
+    if cols.is_empty() {
+        return;
+    }
+    let columns = cols
+        .into_iter()
+        .map(|c| ColumnMeta {
+            name: c.name.unwrap_or_default(),
+            type_name: c.decltype.unwrap_or_default().to_uppercase(),
+            ..Default::default()
+        })
+        .collect();
+    out.begin(columns, |c| values::is_time_type(&c.type_name)).await;
 }
 
-impl Streaming<'_> {
-    async fn begin(&mut self, cols: Vec<hrana::Col>) {
-        if cols.is_empty() {
-            return;
-        }
-        let columns: Arc<[ColumnMeta]> = cols
-            .into_iter()
-            .map(|c| ColumnMeta {
-                name: c.name.unwrap_or_default(),
-                type_name: c.decltype.unwrap_or_default().to_uppercase(),
-                ..Default::default()
-            })
-            .collect();
-        self.time_columns = columns.iter().map(|c| values::is_time_type(&c.type_name)).collect();
-        self.builder = ChunkBuilder::new(columns.len(), self.batch_rows.min(1024));
-        let _ = self
-            .sink
-            .send(ScriptEvent::Meta { result_index: self.index, columns: columns.clone(), statement: self.stmt.into() })
-            .await;
-        self.columns = Some(columns);
-    }
-
-    async fn row(&mut self, row: &[hrana::HValue]) {
-        for (i, time) in self.time_columns.iter().enumerate() {
-            match row.get(i) {
-                Some(value) => value.with_ref(|v| values::push(v, *time, &mut self.builder)),
-                None => self.builder.push_null(),
-            }
-        }
-        self.builder.end_row();
-        self.rows += 1;
-        if self.builder.rows() >= self.batch_rows {
-            self.flush().await;
-        }
-    }
-
-    async fn flush(&mut self) {
-        if self.builder.is_empty() {
-            return;
-        }
-        let width = self.time_columns.len();
-        let full = std::mem::replace(&mut self.builder, ChunkBuilder::new(width, self.batch_rows.min(1024)));
-        let _ = self.sink.send(ScriptEvent::Rows { result_index: self.index, chunk: Arc::new(full.finish()) }).await;
-    }
-
-    async fn end(&mut self, affected: u64, notes: Vec<String>, error: Option<QueryError>) -> StatementRun {
-        self.flush().await;
-        let summary = match &self.columns {
-            Some(columns) => summary_for_rows(columns, self.rows, self.started),
-            None if error.is_none() => summary_for_exec(affected, self.started),
-            None => Default::default(),
-        };
-        emit_notes(self.sink, self.index, notes).await;
-        let has_summary = self.columns.is_some() || error.is_none();
-        let result = StatementResult {
-            result_index: self.index,
-            statement: self.stmt.into(),
-            summary: has_summary.then_some(summary),
-            error: error.clone(),
-            ..Default::default()
-        };
-        let _ = self.sink.send(ScriptEvent::Result(Box::new(result))).await;
-        StatementRun { sets: 1, error }
-    }
+async fn row(out: &mut Streaming<'_>, row: &[hrana::HValue]) {
+    out.row(|i, time, builder| match row.get(i) {
+        Some(value) => value.with_ref(|v| values::push(v, *time, builder)),
+        None => builder.push_null(),
+    })
+    .await;
 }
 
 impl TursoSession {
@@ -444,6 +403,15 @@ impl TursoSession {
         if std::mem::take(&mut self.stateful) {
             self.notes.push(format!("{why} {LOST_STATE}"));
         }
+    }
+
+    // The baton for the next request. A new stream starts at the connection's own URL, not where the last one moved.
+    fn baton(&mut self) -> Option<String> {
+        if self.baton.is_none() {
+            self.client = self.engine.client.clone();
+            self.path.clone_from(&self.engine.options.endpoint.path);
+        }
+        self.baton.clone()
     }
 
     // Follows the server to the base_url it names for the rest of the stream.
@@ -480,11 +448,12 @@ impl TursoSession {
 
     // Rolls back a transaction the run left open, and says so.
     async fn close_open_transaction(&mut self) -> Option<QueryError> {
-        if self.engine.protocol != Protocol::V3 || self.baton.is_none() {
+        let may_hold = std::mem::take(&mut self.may_hold_transaction);
+        if self.engine.protocol != Protocol::V3 || self.baton.is_none() || !may_hold {
             return None;
         }
         let requests = vec![PipelineRequest::GetAutocommit];
-        let res = self.engine.pipeline(&self.client, &self.path, self.baton.clone(), requests).await.ok()?;
+        let res = self.engine.pipeline(&self.client, &self.path, self.baton.clone(), requests, true).await.ok()?;
         self.follow(res.baton, res.base_url);
         let open = matches!(
             res.results.first(),
@@ -494,7 +463,7 @@ impl TursoSession {
             return None;
         }
         let rollback = vec![PipelineRequest::Execute { stmt: Stmt::new("ROLLBACK", &[]) }];
-        match self.engine.pipeline(&self.client, &self.path, self.baton.clone(), rollback).await {
+        match self.engine.pipeline(&self.client, &self.path, self.baton.clone(), rollback, false).await {
             Ok(res) => self.follow(res.baton, res.base_url),
             Err(_) => self.baton = None,
         }
@@ -520,6 +489,7 @@ impl TursoSession {
     // An apply's own transaction, on a new stream when the server had dropped this one. Nothing ran on the old one, and
     // the apply's statements follow at once, before the new one can idle out.
     pub(crate) async fn begin_edits(&mut self) -> Result<(), QueryError> {
+        self.may_hold_transaction = true;
         let begun = match self.transaction_word("BEGIN").await {
             Err(error) if error.lost_stream() && self.baton.is_some() => {
                 self.drop_stream("The server had closed this tab's stream, so the changes were saved on a new one.");
@@ -534,7 +504,10 @@ impl TursoSession {
     // back as it expires, and the next run starts on a new one.
     pub(crate) async fn end_edits(&mut self, commit: bool) -> Result<(), QueryError> {
         match self.transaction_word(if commit { "COMMIT" } else { "ROLLBACK" }).await {
-            Ok(ended) => ended,
+            Ok(ended) => {
+                self.may_hold_transaction &= ended.is_err();
+                ended
+            }
             Err(error) => {
                 if !commit {
                     self.drop_stream(
@@ -549,7 +522,8 @@ impl TursoSession {
     // The outer error is a request that got no answer.
     async fn transaction_word(&mut self, word: &str) -> Result<Result<(), QueryError>, HError> {
         let requests = vec![PipelineRequest::Execute { stmt: Stmt::new(word, &[]) }];
-        let res = self.engine.pipeline(&self.client, &self.path, self.baton.clone(), requests).await?;
+        let baton = self.baton();
+        let res = self.engine.pipeline(&self.client, &self.path, baton, requests, false).await?;
         self.follow(res.baton, res.base_url);
         Ok(match res.results.into_iter().next() {
             Some(PipelineResult::Ok { .. }) => Ok(()),
@@ -561,8 +535,8 @@ impl TursoSession {
     async fn execute_args(&mut self, sql: &str, params: &[Value]) -> Result<StmtResult, QueryError> {
         let args: Vec<LiteValue> = params.iter().map(LiteValue::from_value).collect();
         let requests = vec![PipelineRequest::Execute { stmt: Stmt::new(sql, &args) }];
-        let res =
-            self.engine.pipeline(&self.client, &self.path, self.baton.clone(), requests).await.map_err(hrana_error)?;
+        let baton = self.baton();
+        let res = self.engine.pipeline(&self.client, &self.path, baton, requests, false).await.map_err(hrana_error)?;
         self.follow(res.baton, res.base_url);
         match res.results.into_iter().next() {
             Some(PipelineResult::Ok { response: PipelineOk::Execute { result } }) => Ok(result),
@@ -621,6 +595,7 @@ impl TursoSession {
                 }
                 Ok(run) => {
                     self.stateful |= run.error.is_none() && sets_state(out.stmt);
+                    self.may_hold_transaction |= opens_transaction(out.stmt);
                     return run;
                 }
             }
@@ -630,10 +605,10 @@ impl TursoSession {
 
     async fn cursor(&mut self, out: &mut Streaming<'_>) -> Result<StatementRun, HError> {
         let steps = vec![CursorStep { stmt: Stmt::new(out.stmt, &[]) }];
-        let body = serde_json::to_vec(&CursorBody { baton: self.baton.clone(), batch: CursorBatch { steps } })
+        let body = serde_json::to_vec(&CursorBody { baton: self.baton(), batch: CursorBatch { steps } })
             .expect("serializable");
         let target = format!("{}/v3/cursor", self.path);
-        let mut res = self.engine.post(&self.client, &target, &body).await?;
+        let mut res = self.engine.post(&self.client, &target, &body, false).await?;
         let lost = |err: crate::http::HttpError| HError { message: err.message, code: None };
         let head = res.next_line(MAX_LINE).await.map_err(lost)?.unwrap_or_default();
         let head: CursorHead = serde_json::from_slice(&head)
@@ -646,12 +621,15 @@ impl TursoSession {
             let entry: CursorEntry = serde_json::from_slice(&line)
                 .map_err(|err| HError { message: format!("the server's answer isn't Hrana: {err}"), code: None })?;
             match entry {
-                CursorEntry::StepBegin { cols } => out.begin(cols).await,
-                CursorEntry::Row { row } => out.row(&row).await,
+                CursorEntry::StepBegin { cols } => begin(out, cols).await,
+                CursorEntry::Row { row: values } => row(out, &values).await,
+                // Reading the body to its end hands the connection back for the next request.
                 CursorEntry::StepEnd { affected_row_count } => {
+                    let _ = res.read_to_end(MAX_LINE).await;
                     return Ok(out.end(affected_row_count, std::mem::take(&mut self.notes), None).await);
                 }
                 CursorEntry::StepError { error, .. } | CursorEntry::Error { error } => {
+                    let _ = res.read_to_end(MAX_LINE).await;
                     let error = statement_error(error, out.stmt);
                     return Ok(out.end(0, std::mem::take(&mut self.notes), Some(error)).await);
                 }
@@ -663,13 +641,14 @@ impl TursoSession {
 
     async fn pipeline_statement(&mut self, out: &mut Streaming<'_>) -> Result<StatementRun, HError> {
         let requests = vec![PipelineRequest::Execute { stmt: Stmt::new(out.stmt, &[]) }];
-        let res = self.engine.pipeline(&self.client, &self.path, self.baton.clone(), requests).await?;
+        let baton = self.baton();
+        let res = self.engine.pipeline(&self.client, &self.path, baton, requests, false).await?;
         self.follow(res.baton, res.base_url);
         match res.results.into_iter().next() {
             Some(PipelineResult::Ok { response: PipelineOk::Execute { result } }) => {
-                out.begin(result.cols).await;
-                for row in &result.rows {
-                    out.row(row).await;
+                begin(out, result.cols).await;
+                for values in &result.rows {
+                    row(out, values).await;
                 }
                 Ok(out.end(result.affected_row_count, std::mem::take(&mut self.notes), None).await)
             }
@@ -692,13 +671,18 @@ fn sets_state(stmt: &str) -> bool {
     }
 }
 
+// SQLite opens a transaction only with these.
+fn opens_transaction(stmt: &str) -> bool {
+    matches!(first_keyword(strip_leading_comments(stmt)).as_str(), "BEGIN" | "SAVEPOINT")
+}
+
 // The server drops an unused stream on its own after a few seconds, but closing it frees it now.
 impl Drop for TursoSession {
     fn drop(&mut self) {
         let (Some(baton), Ok(handle)) = (self.baton.take(), tokio::runtime::Handle::try_current()) else { return };
         let (engine, client, path) = (self.engine.clone(), self.client.clone(), self.path.clone());
         handle.spawn(async move {
-            let _ = engine.pipeline(&client, &path, Some(baton), vec![PipelineRequest::Close]).await;
+            let _ = engine.pipeline(&client, &path, Some(baton), vec![PipelineRequest::Close], true).await;
         });
     }
 }
@@ -718,17 +702,7 @@ impl StatementRunner for TursoSession {
         sink: &Sink,
         cancel: &Cancel,
     ) -> StatementRun {
-        let mut out = Streaming {
-            index: first_index,
-            stmt,
-            batch_rows,
-            sink,
-            started: Instant::now(),
-            columns: None,
-            time_columns: Vec::new(),
-            builder: ChunkBuilder::new(0, 1),
-            rows: 0,
-        };
+        let mut out = Streaming::new(first_index, stmt, batch_rows, sink);
         if cancel.is_cancelled() {
             return out.end(0, Vec::new(), Some(QueryError::cancelled())).await;
         }

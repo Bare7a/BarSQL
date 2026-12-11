@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use barsql_app::ConnectionFolder;
 use barsql_core::ConnectionConfig;
@@ -28,6 +29,13 @@ use crate::tokens::{ICON_MD, RADIUS, TEXT_BASE, TEXT_XS};
 const COLLAPSED_KEY: &str = "barsql-folders-collapsed";
 
 type PanelAction = Box<dyn Fn(&mut ConnectionsPanel, &mut Window, &mut Context<ConnectionsPanel>)>;
+
+// Set by the workspace: what to ask before disconnecting, when its tabs would lose work.
+pub struct DisconnectGuard(pub AskFirst);
+
+pub type AskFirst = Rc<dyn Fn(&str, &App) -> Option<Confirm>>;
+
+impl Global for DisconnectGuard {}
 
 #[derive(Clone)]
 struct ConnectionDrag {
@@ -112,20 +120,23 @@ impl ConnectionsPanel {
         }
     }
 
-    // Connection ids in display order, each with the index of the list child it sits in.
+    // Connection ids in display order, each with the index of the list child it sits in. A folder's header, its
+    // rows and its empty note are each a child of their own.
     fn nav_rows(&self) -> Vec<(String, usize)> {
         let folder_ids: Vec<&str> = self.folders.iter().map(|f| f.id.as_str()).collect();
         let loose =
             self.connections.iter().filter(|c| c.folder_id.is_empty() || !folder_ids.contains(&c.folder_id.as_str()));
         let mut rows: Vec<(String, usize)> = loose.enumerate().map(|(ix, c)| (c.id.clone(), ix)).collect();
-        let base = rows.len();
-        for (offset, folder) in self.folders.iter().enumerate() {
+        let mut child = rows.len();
+        for folder in &self.folders {
+            child += 1;
             if self.collapsed.get(&folder.id) == Some(&true) {
                 continue;
             }
-            rows.extend(
-                self.connections.iter().filter(|c| c.folder_id == folder.id).map(|c| (c.id.clone(), base + offset)),
-            );
+            let members: Vec<&ConnectionConfig> =
+                self.connections.iter().filter(|c| c.folder_id == folder.id).collect();
+            rows.extend(members.iter().enumerate().map(|(ix, c)| (c.id.clone(), child + ix)));
+            child += members.len().max(1);
         }
         rows
     }
@@ -177,7 +188,19 @@ impl ConnectionsPanel {
         .detach();
     }
 
-    fn disconnect(&mut self, id: String, cx: &mut Context<Self>) {
+    fn disconnect(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(confirm) =
+            cx.try_global::<DisconnectGuard>().map(|guard| guard.0.clone()).and_then(|ask| ask(&id, cx))
+        else {
+            return self.disconnect_now(id, cx);
+        };
+        let this = cx.entity().downgrade();
+        dialogs::confirm(confirm, window, cx, move |_, cx| {
+            let _ = this.update(cx, |panel, cx| panel.disconnect_now(id.clone(), cx));
+        });
+    }
+
+    fn disconnect_now(&mut self, id: String, cx: &mut Context<Self>) {
         let bar = state::bar(cx);
         let target = id.clone();
         let task = state::spawn(cx, async move { bar.disconnect(&target).await });
@@ -232,11 +255,17 @@ impl ConnectionsPanel {
         if from == to {
             return;
         }
+        let folder_id = self.connections[to].folder_id.clone();
         let moved = self.connections.remove(from);
+        // A row in another group takes the dragged connection into that group.
+        let regrouped = (moved.folder_id != folder_id).then(|| moved.clone());
         self.connections.insert(to, moved);
         let ordered: Vec<String> = self.connections.iter().map(|c| c.id.clone()).collect();
         if let Err(error) = state::bar(cx).reorder_connections(&ordered) {
             failed(error.message, "errors.reorderConnectionsFailed", window, cx);
+        }
+        if let Some(connection) = regrouped {
+            self.move_to_folder(connection, folder_id, window, cx);
         }
         cx.emit(ConnectionsEvent::Changed);
         cx.notify();
@@ -353,7 +382,7 @@ impl ConnectionsPanel {
                     PopupMenuItem::new(t(cx, if connected { "tooltip.disconnect" } else { "tooltip.connect" }))
                         .on_click(with(Box::new(move |panel, window, cx| {
                             if connected {
-                                panel.disconnect(id.clone(), cx)
+                                panel.disconnect(id.clone(), window, cx)
                             } else {
                                 panel.connect(id.clone(), window, cx)
                             }
@@ -480,7 +509,7 @@ impl ConnectionsPanel {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             if connected {
-                                this.disconnect(toggle.clone(), cx)
+                                this.disconnect(toggle.clone(), window, cx)
                             } else {
                                 this.connect(toggle.clone(), window, cx)
                             }
@@ -549,7 +578,8 @@ impl ConnectionsPanel {
             .into_any_element()
     }
 
-    fn render_folder(&self, folder: &ConnectionFolder, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    // The header, then each row, so the keyboard can scroll to a row.
+    fn render_folder(&self, folder: &ConnectionFolder, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme().clone();
         let collapsed = self.collapsed.get(&folder.id) == Some(&true);
         let members: Vec<ConnectionConfig> =
@@ -592,8 +622,12 @@ impl ConnectionsPanel {
                     ),
                 )
             });
-        let body = (!collapsed).then(|| {
-            if members.is_empty() {
+        let mut rows = vec![header.into_any_element()];
+        if collapsed {
+            return rows;
+        }
+        if members.is_empty() {
+            rows.push(
                 div()
                     .py(rems(0.385))
                     .px(rems(0.615))
@@ -601,13 +635,13 @@ impl ConnectionsPanel {
                     .text_size(TEXT_XS)
                     .text_color(theme.muted_foreground)
                     .child(t(cx, "sidebar.folderEmpty"))
-                    .into_any_element()
-            } else {
-                let rows: Vec<AnyElement> = members.iter().map(|c| self.render_connection(c, window, cx)).collect();
-                v_flex().pl(rems(0.615)).children(rows).into_any_element()
-            }
-        });
-        v_flex().child(header).children(body).into_any_element()
+                    .into_any_element(),
+            );
+        }
+        for member in &members {
+            rows.push(v_flex().pl(rems(0.615)).child(self.render_connection(member, window, cx)).into_any_element());
+        }
+        rows
     }
 }
 
@@ -642,7 +676,7 @@ impl Render for ConnectionsPanel {
         } else {
             let mut rows: Vec<AnyElement> = loose.iter().map(|c| self.render_connection(c, window, cx)).collect();
             let folders = self.folders.clone();
-            rows.extend(folders.iter().map(|f| self.render_folder(f, window, cx)));
+            rows.extend(folders.iter().flat_map(|f| self.render_folder(f, window, cx)));
             let list = v_flex()
                 .id("connection-list")
                 .debug_selector(|| "connection-list".into())
@@ -687,10 +721,10 @@ mod tests {
     use barsql_app::ConnectionFolder;
     use barsql_core::{ConnectionConfig, DriverType};
     use gpui_kit::component::WindowExt;
-    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+    use gpui_kit::{App, Entity, TestAppContext, VisualTestContext};
 
-    use super::{ConnectionsEvent, ConnectionsPanel, connection_subtitle, parse_color};
-    use crate::dialogs::Alerted;
+    use super::{ConnectionsEvent, ConnectionsPanel, DisconnectGuard, connection_subtitle, parse_color};
+    use crate::dialogs::{Alerted, Confirm};
     use crate::test_support::{Env, chord, in_root, settle};
 
     #[gpui_kit::test]
@@ -729,11 +763,43 @@ mod tests {
         let order = || env.bar.list_connections().into_iter().map(|c| c.id).collect::<Vec<_>>();
         assert_eq!(order(), [a.clone(), b.clone(), c.clone()]);
         drag(cx, format!("connection-row-{a}"), format!("connection-row-{c}"));
-        assert_eq!(order(), [b.clone(), c.clone(), a.clone()]);
+        assert_eq!(order(), [b.clone(), c, a]);
 
         load(cx);
         drag(cx, format!("connection-row-{b}"), format!("folder-row-{}", folder.id));
         settle(cx, |_| env.bar.list_connections().iter().any(|conn| conn.id == b && conn.folder_id == folder.id));
+    }
+
+    #[gpui_kit::test]
+    fn dropping_on_a_row_in_another_group_joins_that_group(cx: &mut TestAppContext) {
+        let env = Env::new(cx);
+        let folder = env.bar.save_folder(ConnectionFolder { id: String::new(), name: "Prod".into() }).unwrap();
+        let save = |name: &str, folder_id: &str| {
+            let config = ConnectionConfig {
+                name: name.into(),
+                driver: DriverType::Sqlite,
+                file_path: format!("/tmp/{name}.db"),
+                folder_id: folder_id.into(),
+                ..Default::default()
+            };
+            env.runtime.block_on(env.bar.save_connection(config)).unwrap().id
+        };
+        let (b, c) = (save("B", &folder.id), save("C", ""));
+        let a = env.connection.id.clone();
+        let (panel, cx) = cx.add_window_view(|_, cx| ConnectionsPanel::new(cx));
+        let load = |cx: &mut VisualTestContext| {
+            let (connections, folders) = (env.bar.list_connections(), env.bar.list_folders());
+            panel.update(cx, |panel, cx| panel.set_state(connections, folders, None, cx));
+        };
+        let folder_of = |id: &str| env.bar.list_connections().into_iter().find(|c| c.id == id).unwrap().folder_id;
+        load(cx);
+        panel.update_in(cx, |panel, window, cx| panel.reorder(&c, &b, window, cx));
+        settle(cx, |_| folder_of(&c) == folder.id);
+        let order = env.bar.list_connections().into_iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(order, [a.clone(), c.clone(), b.clone()]);
+        load(cx);
+        panel.update_in(cx, |panel, window, cx| panel.reorder(&c, &a, window, cx));
+        settle(cx, |_| folder_of(&c).is_empty());
     }
 
     #[gpui_kit::test]
@@ -766,7 +832,7 @@ mod tests {
         panel.update_in(cx, |panel, window, cx| panel.connect(id.clone(), window, cx));
         settle(cx, |_| events.borrow().contains(&format!("connected {id}")));
         assert!(env.bar.is_connected(&id));
-        panel.update(cx, |panel, cx| panel.disconnect(id.clone(), cx));
+        panel.update_in(cx, |panel, window, cx| panel.disconnect(id.clone(), window, cx));
         settle(cx, |_| !env.bar.is_connected(&id));
     }
 
@@ -825,6 +891,64 @@ mod tests {
         answer(cx, "enter");
         assert_eq!(alerted(cx), "Could not delete folder");
         assert_eq!(state(), before);
+    }
+
+    // In a folder taller than the list, the keyboard's row stays on screen.
+    #[gpui_kit::test]
+    fn arrows_scroll_to_the_row_inside_a_folder(cx: &mut TestAppContext) {
+        let env = Env::new(cx);
+        let folder = env.bar.save_folder(ConnectionFolder { id: String::new(), name: "Prod".into() }).unwrap();
+        let ids: Vec<String> = (0..20)
+            .map(|n| {
+                let config = ConnectionConfig {
+                    id: String::new(),
+                    name: format!("Member {n}"),
+                    folder_id: folder.id.clone(),
+                    ..env.connection.clone()
+                };
+                env.runtime.block_on(env.bar.save_connection(config)).unwrap().id
+            })
+            .collect();
+        let (panel, cx) = open_in_root(&env, cx);
+        for id in std::iter::once(&env.connection.id).chain(&ids) {
+            panel.update(cx, |panel, cx| panel.step(1, cx));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let row: &'static str = Box::leak(format!("connection-row-{id}").into_boxed_str());
+            let (list, row) = (cx.debug_bounds("connection-list").unwrap(), cx.debug_bounds(row).unwrap());
+            assert!(list.top() <= row.top() && row.bottom() <= list.bottom(), "{id}: {row:?} inside {list:?}");
+        }
+    }
+
+    // Disconnecting rolls back the tabs' transactions, so it asks first when the workspace says they'd lose work.
+    #[gpui_kit::test]
+    fn disconnecting_asks_first_when_tabs_would_lose_work(cx: &mut TestAppContext) {
+        let env = Env::new(cx);
+        let id = env.connection.id.clone();
+        env.runtime.block_on(env.bar.connect(&id)).unwrap();
+        let (panel, cx) = open_in_root(&env, cx);
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let seen = asked.clone();
+        cx.update(|_, cx| {
+            cx.set_global(DisconnectGuard(Rc::new(move |id: &str, _: &App| {
+                seen.borrow_mut().push(id.to_string());
+                Some(Confirm {
+                    title: "Roll back?".into(),
+                    description: "".into(),
+                    detail: None,
+                    confirm: "Disconnect".into(),
+                    danger: true,
+                })
+            })))
+        });
+        panel.update_in(cx, |panel, window, cx| panel.disconnect(id.clone(), window, cx));
+        cx.run_until_parked();
+        assert_eq!(*asked.borrow(), std::slice::from_ref(&id));
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)), "it asks");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+        assert!(env.bar.is_connected(&id), "nothing closes before the answer");
+        answer(cx, "enter");
+        settle(cx, |_| !env.bar.is_connected(&id));
     }
 
     #[test]

@@ -32,6 +32,14 @@ pub fn is_missing_database(error: &QueryError) -> bool {
     matches!(error.code.as_str(), "3D000" | "1049" | "81" | "4060")
 }
 
+// The connection's port, or the engine's default for 0.
+pub(crate) fn port_or(port: i64, default: u16) -> Result<u16, QueryError> {
+    if port == 0 {
+        return Ok(default);
+    }
+    u16::try_from(port).map_err(|_| QueryError::message(format!("invalid port {port}")))
+}
+
 // A pool for Postgres, MySQL and SQL Server, a single connection for SQLite, an HTTP client for Turso and
 // ClickHouse.
 #[derive(Clone)]
@@ -361,6 +369,13 @@ impl Engine {
         validate_table_filter(&self.driver(), &req.filter).map_err(QueryError::message)?;
         let schema = self.schema_or(&req.schema);
         let columns = self.list_columns(&schema, &req.table).await?;
+        self.table_query_over(req, columns)
+    }
+
+    // A later page of a table whose columns the caller already read, without reading the catalog again.
+    pub fn table_query_over(&self, req: &TableDataRequest, columns: Vec<ColumnInfo>) -> Result<TableQuery, QueryError> {
+        validate_table_filter(&self.driver(), &req.filter).map_err(QueryError::message)?;
+        let schema = self.schema_or(&req.schema);
         let pks = primary_keys(&columns);
         let sql = build_table_select(&self.driver(), &schema, req, &columns, &pks);
         Ok(TableQuery { sql, schema, columns, primary_keys: pks })
@@ -419,6 +434,26 @@ impl Engine {
         (total, None)
     }
 
+    // A table's deletes and updates in one transaction, batched like a result's. Returns the deletes that found no row.
+    pub async fn apply_table_edits(&self, delete: &RowDelete, updates: &[RowUpdate]) -> Result<i64, QueryError> {
+        self.require_writable()?;
+        if delete.primary_keys.is_empty() && updates.is_empty() {
+            return Ok(0);
+        }
+        let schema = self.schema_or(&delete.schema);
+        if updates.iter().any(|u| u.table != delete.table || self.schema_or(&u.schema) != schema) {
+            return Err(QueryError::message("edits for more than one table"));
+        }
+        let columns = self.list_columns(&schema, &delete.table).await?;
+        if primary_keys(&columns).is_empty() {
+            return Err(QueryError::message("table has no primary key"));
+        }
+        let delete = RowDelete { schema: schema.clone(), ..delete.clone() };
+        let updates: Vec<RowUpdate> =
+            updates.iter().map(|u| RowUpdate { schema: schema.clone(), ..u.clone() }).collect();
+        self.pooled_session().await?.apply_row_edits(&delete, &updates, &columns).await
+    }
+
     // Returns the stored row with defaults and computed columns, like Postgres RETURNING *.
     pub async fn insert_row(&self, schema: &str, table: &str, values: &Row) -> Result<Row, QueryError> {
         self.require_writable()?;
@@ -427,7 +462,7 @@ impl Engine {
             Self::Postgres(_) => {
                 let schema = self.schema_or(schema);
                 let sql = postgres_insert_sql(&schema, table, values)?;
-                let mut session = self.session().await?;
+                let mut session = self.pooled_session().await?;
                 let res = session.buffered(&format!("{sql} RETURNING *"), &Cancel::new()).await?;
                 Ok(first_row(&res))
             }
@@ -573,6 +608,9 @@ impl Session {
         self.assert_allowed(sql)?;
         let run =
             dispatch_session!(self, s => s.stream_statement(sql, 0, crate::event::BATCH_ROWS, sink, cancel).await);
+        if let Self::Sqlite(s) = self {
+            s.release();
+        }
         match run.error {
             Some(err) => Err(err),
             None => Ok(()),

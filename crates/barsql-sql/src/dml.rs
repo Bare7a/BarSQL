@@ -197,7 +197,7 @@ fn bind_bytes(driver: &DriverType, data_type: &str, text: &str, args: &mut Vec<V
     })
 }
 
-fn hex_digits(text: &str) -> Option<&str> {
+pub fn hex_digits(text: &str) -> Option<&str> {
     text.strip_prefix("\\x")
         .filter(|hex| !hex.is_empty() && hex.len().is_multiple_of(2) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
@@ -208,7 +208,7 @@ fn text_affinity(data_type: &str) -> bool {
     !t.contains("INT") && ["CHAR", "CLOB", "TEXT"].iter().any(|k| t.contains(k))
 }
 
-fn is_binary_type(dialect: Option<SqlDialect>, data_type: &str) -> bool {
+pub fn is_binary_type(dialect: Option<SqlDialect>, data_type: &str) -> bool {
     let base = data_type.split('(').next().unwrap_or_default().trim().to_ascii_lowercase();
     match dialect {
         Some(SqlDialect::Postgres) => base == "bytea",
@@ -278,16 +278,17 @@ pub fn build_table_select(
         sql.push_str(" WHERE ");
         sql.push_str(&req.filter);
     }
-    // An unknown client-supplied sort column is ignored rather than reported.
-    let order_by = if !req.order_by.is_empty() && column_exists(cols, &req.order_by) {
-        Some(req.order_by.as_str())
-    } else {
-        pks.first().map(String::as_str).or_else(|| cols.first().map(|c| c.name.as_str()))
-    };
+    // An unknown client-supplied sort column is ignored rather than reported. The key breaks ties, so pages
+    // neither repeat nor skip rows; a table without one stays unsorted.
+    let sorted = (!req.order_by.is_empty() && column_exists(cols, &req.order_by)).then_some(req.order_by.as_str());
+    let ties = pks.iter().map(String::as_str).filter(|pk| !pk.is_empty() && Some(*pk) != sorted);
+    let order_by: Vec<&str> = sorted.into_iter().chain(ties).collect();
     let paging = Dialect::for_driver(driver).paging;
-    if let Some(order_by) = order_by.filter(|o| !o.is_empty()) {
+    if !order_by.is_empty() {
         let dir = if req.order_dir.eq_ignore_ascii_case("DESC") { "DESC" } else { "ASC" };
-        sql.push_str(&format!(" ORDER BY {} {dir}", quote_ident(driver, order_by)));
+        let keys: Vec<String> =
+            order_by.iter().map(|column| format!("{} {dir}", quote_ident(driver, column))).collect();
+        sql.push_str(&format!(" ORDER BY {}", keys.join(", ")));
     } else if paging == Paging::OffsetFetch {
         // OFFSET ... FETCH needs an ORDER BY, even one that orders nothing.
         sql.push_str(" ORDER BY (SELECT NULL)");
@@ -333,7 +334,7 @@ pub fn sql_type_for(driver: &DriverType, import_type: &str) -> &'static str {
 }
 
 // Substring matches, so VARCHAR(50), LONGTEXT, NVARCHAR etc. all hit.
-const EMPTY_STRING_TYPES: &[&str] = &["CHAR", "TEXT", "CLOB", "STRING", "ENUM", "SET", "BINARY", "BLOB", "BYTEA"];
+const EMPTY_STRING_TYPES: &[&str] = &["CHAR", "TEXT", "CLOB", "STRING", "ENUM", "BINARY", "BLOB", "BYTEA"];
 const NON_TEXT_TYPES: &[&str] = &[
     "INT", "SERIAL", "DECIMAL", "NUMERIC", "FLOAT", "DOUBLE", "REAL", "MONEY", "BIT", "BOOL", "DATE", "TIME", "YEAR",
     "JSON", "UUID", "INTERVAL", "XML", "OID", "ARRAY",
@@ -342,7 +343,9 @@ const NON_TEXT_TYPES: &[&str] = &[
 // Unknown or blank types are assumed to hold ''.
 pub fn accepts_empty_string(data_type: &str) -> bool {
     let upper = to_upper(data_type.trim());
-    if upper.is_empty() || EMPTY_STRING_TYPES.iter().any(|t| upper.contains(t)) {
+    // MySQL's SET only as the whole type name, as DATETIMEOFFSET holds it too.
+    let set = upper.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next() == Some("SET");
+    if upper.is_empty() || set || EMPTY_STRING_TYPES.iter().any(|t| upper.contains(t)) {
         return true;
     }
     !NON_TEXT_TYPES.iter().any(|t| upper.contains(t))
@@ -767,6 +770,10 @@ mod tests {
             ("NVARCHAR(10)", true),
             ("CHAR(1)", true),
             ("ENUM('a','b')", true),
+            ("set('a','b')", true),
+            ("SET", true),
+            ("datetimeoffset", false),
+            ("DATETIMEOFFSET(7)", false),
             ("BYTEA", true),
             ("BLOB", true),
             ("", true),
@@ -814,11 +821,52 @@ mod tests {
         );
         assert_eq!(
             build_table_select(&pg, "s", &req("name", "desc", "id > 1", 50, 10), &columns, &cols(&["id"])),
-            r#"SELECT * FROM "s"."t" WHERE id > 1 ORDER BY "name" DESC LIMIT 50 OFFSET 10"#
+            r#"SELECT * FROM "s"."t" WHERE id > 1 ORDER BY "name" DESC, "id" DESC LIMIT 50 OFFSET 10"#
         );
         assert_eq!(
-            build_table_select(&DriverType::Sqlite, "main", &req("nope", "", "", 10, 0), &columns, &[]),
+            build_table_select(&DriverType::Sqlite, "main", &req("nope", "", "", 10, 0), &columns, &cols(&["id"])),
             r#"SELECT * FROM "t" ORDER BY "id" ASC LIMIT 10 OFFSET 0"#
+        );
+    }
+
+    #[test]
+    fn a_keyless_table_pages_unsorted() {
+        let columns = vec![ColumnInfo { name: "doc".into(), data_type: "json".into(), ..Default::default() }];
+        let req = TableDataRequest { table: "t".into(), limit: 10, ..Default::default() };
+        assert_eq!(
+            build_table_select(&DriverType::Postgres, "s", &req, &columns, &[]),
+            r#"SELECT * FROM "s"."t" LIMIT 10 OFFSET 0"#
+        );
+        assert_eq!(
+            build_table_select(&DriverType::SqlServer, "dbo", &req, &columns, &[]),
+            "SELECT * FROM [dbo].[t] ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY"
+        );
+    }
+
+    #[test]
+    fn the_key_breaks_ties_in_a_sort() {
+        let columns: Vec<ColumnInfo> =
+            ["a", "b", "name"].iter().map(|name| ColumnInfo { name: (*name).into(), ..Default::default() }).collect();
+        let req = |order_by: &str, dir: &str| TableDataRequest {
+            table: "t".into(),
+            order_by: order_by.into(),
+            order_dir: dir.into(),
+            limit: 10,
+            ..Default::default()
+        };
+        let pg = DriverType::Postgres;
+        let key = cols(&["a", "b"]);
+        assert_eq!(
+            build_table_select(&pg, "s", &req("name", "DESC"), &columns, &key),
+            r#"SELECT * FROM "s"."t" ORDER BY "name" DESC, "a" DESC, "b" DESC LIMIT 10 OFFSET 0"#
+        );
+        assert_eq!(
+            build_table_select(&pg, "s", &req("a", ""), &columns, &key),
+            r#"SELECT * FROM "s"."t" ORDER BY "a" ASC, "b" ASC LIMIT 10 OFFSET 0"#
+        );
+        assert_eq!(
+            build_table_select(&pg, "s", &req("b", ""), &columns, &key),
+            r#"SELECT * FROM "s"."t" ORDER BY "b" ASC, "a" ASC LIMIT 10 OFFSET 0"#
         );
     }
 }

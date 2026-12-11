@@ -72,10 +72,39 @@ pub fn json_cell(raw: &RawValue) -> JsonCell<'_> {
         Some(b't') => JsonCell::Bool(true),
         Some(b'f') => JsonCell::Bool(false),
         Some(b'"') if !text.contains('\\') => JsonCell::Text(Cow::Borrowed(&text[1..text.len() - 1])),
-        Some(b'"') => JsonCell::Text(Cow::Owned(serde_json::from_str(text).unwrap_or_default())),
+        Some(b'"') => JsonCell::Text(Cow::Owned(
+            serde_json::from_str(text).unwrap_or_else(|_| unescape_lossy(&text[1..text.len() - 1])),
+        )),
         Some(b'{' | b'[') => JsonCell::Json(text),
         _ => JsonCell::Number(text),
     }
+}
+
+// For what serde_json refuses: a lone surrogate escape becomes U+FFFD.
+fn unescape_lossy(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut units: Vec<u16> = Vec::new();
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        let escaped = if c == '\\' { chars.next() } else { None };
+        if escaped == Some('u') {
+            let hex: String = chars.by_ref().take(4).collect();
+            units.push(u16::from_str_radix(&hex, 16).unwrap_or(0xfffd));
+            continue;
+        }
+        out.extend(char::decode_utf16(units.drain(..)).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
+        out.push(match escaped {
+            None => c,
+            Some('b') => '\u{8}',
+            Some('f') => '\u{c}',
+            Some('n') => '\n',
+            Some('r') => '\r',
+            Some('t') => '\t',
+            Some(other) => other,
+        });
+    }
+    out.extend(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
+    out
 }
 
 // Reads one record at a time, from a top-level array or from JSON Lines.
@@ -698,6 +727,19 @@ mod tests {
         assert_eq!(json_cell(&raw(r#""a\"b\\cé""#)), JsonCell::Text("a\"b\\c\u{e9}".into()));
         assert!(matches!(json_cell(&raw(r#""plain""#)), JsonCell::Text(Cow::Borrowed("plain"))));
         assert_eq!(json_cell(&raw("[1, {\"a\": null}]")), JsonCell::Json("[1, {\"a\": null}]"));
+    }
+
+    #[test]
+    fn a_lone_surrogate_becomes_a_replacement_character() {
+        let raw = |s: &str| serde_json::from_str::<Box<RawValue>>(s).unwrap();
+        let text = |s: &str| match json_cell(&raw(s)) {
+            JsonCell::Text(text) => text.into_owned(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(text(r#""a\ud800b""#), "a\u{fffd}b");
+        assert_eq!(text(r#""\udc00\t\u00e9\ud83d\ude00\"\/""#), "\u{fffd}\t\u{e9}\u{1f600}\"/");
+        assert_eq!(text(r#""x\ud83d""#), "x\u{fffd}");
+        assert_eq!(shown("{\"a\":\"\\ud800\"}"), ["1: a=\"\\ud800\""]);
     }
 
     #[test]

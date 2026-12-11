@@ -8,13 +8,15 @@ mod framing;
 #[cfg(test)]
 mod tests;
 
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Waker};
 use std::time::{Duration, Instant};
 
 use barsql_core::QueryError;
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
@@ -51,7 +53,7 @@ impl Origin {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HttpError {
     pub message: String,
-    // Nothing of a response arrived, so a reused connection had gone stale and the request never ran.
+    // Nothing of a response arrived, though the server may still have run the request.
     pub before_response: bool,
 }
 
@@ -77,19 +79,26 @@ pub(crate) struct Request<'a> {
     pub target: &'a str,
     pub headers: Vec<(&'a str, String)>,
     pub body: &'a [u8],
+    // Safe to send again when a reused connection drops it, since running it twice changes nothing.
+    pub replayable: bool,
 }
 
 impl<'a> Request<'a> {
     pub(crate) fn get(target: &'a str) -> Self {
-        Self { method: "GET", target, headers: Vec::new(), body: &[] }
+        Self { method: "GET", target, headers: Vec::new(), body: &[], replayable: false }
     }
 
     pub(crate) fn post(target: &'a str, body: &'a [u8]) -> Self {
-        Self { method: "POST", target, headers: Vec::new(), body }
+        Self { method: "POST", target, headers: Vec::new(), body, replayable: false }
     }
 
     pub(crate) fn header(mut self, name: &'a str, value: impl Into<String>) -> Self {
         self.headers.push((name, value.into()));
+        self
+    }
+
+    pub(crate) fn replayable(mut self, replayable: bool) -> Self {
+        self.replayable = replayable;
         self
     }
 }
@@ -108,6 +117,14 @@ impl Conn {
         let read = self.io.read(&mut self.buf[start..]).await;
         self.buf.truncate(start + *read.as_ref().unwrap_or(&0));
         read
+    }
+
+    // An idle connection has nothing to read. A close, an error or stray bytes mean the server is done with it.
+    fn looks_open(&mut self) -> bool {
+        let mut byte = [0u8; 1];
+        let mut buf = ReadBuf::new(&mut byte);
+        let mut cx = Context::from_waker(Waker::noop());
+        self.buf.is_empty() && Pin::new(&mut self.io).poll_read(&mut cx, &mut buf).is_pending()
     }
 }
 
@@ -200,12 +217,17 @@ impl HttpClient {
         Ok(Conn { io, buf: Vec::new() })
     }
 
-    // A reused connection the server closed meanwhile fails before any response arrives, and then the request is
-    // sent once more on a new one.
+    // An idle connection the server has visibly closed is dialed again before anything is written. One that dies
+    // after the request went out is lost, unless the request is replayable: then it's sent once more on a new one.
     pub(crate) async fn send(&self, req: &Request<'_>) -> Result<Response, HttpError> {
-        if let Some(conn) = self.take_idle() {
+        if let Some((name, _)) = req.headers.iter().find(|(_, value)| value.bytes().any(is_control)) {
+            return Err(HttpError::new(format!("the {name} header can't contain line breaks or control characters")));
+        }
+        if let Some(mut conn) = self.take_idle()
+            && conn.looks_open()
+        {
             match self.exchange(conn, req).await {
-                Err(err) if err.before_response => {}
+                Err(err) if err.before_response && req.replayable => {}
                 other => return other,
             }
         }
@@ -242,6 +264,7 @@ impl HttpClient {
                 conn: Some(conn),
                 framing,
                 pending: Vec::new(),
+                pos: 0,
             });
         }
     }
@@ -258,6 +281,11 @@ impl Head {
     pub(crate) fn header(&self, name: &str) -> Option<&str> {
         header(&self.headers, name)
     }
+}
+
+// Tab is the one control byte a header value may hold.
+fn is_control(b: u8) -> bool {
+    (b < 0x20 && b != b'\t') || b == 0x7f
 }
 
 fn header<'h>(headers: &'h [(String, String)], name: &str) -> Option<&'h str> {
@@ -325,8 +353,9 @@ pub(crate) struct Response {
     // Taken once the body ends, back to the client if it can be reused.
     conn: Option<Conn>,
     framing: Framing,
-    // Body bytes read past the last line handed out.
+    // Body bytes read but not yet handed out, from `pos` on.
     pending: Vec<u8>,
+    pos: usize,
 }
 
 impl Response {
@@ -340,8 +369,10 @@ impl Response {
 
     // The next piece of the body, or None at its end.
     pub(crate) async fn chunk(&mut self) -> Result<Option<Vec<u8>>, HttpError> {
-        if !self.pending.is_empty() {
-            return Ok(Some(std::mem::take(&mut self.pending)));
+        if self.pos < self.pending.len() {
+            let mut rest = std::mem::take(&mut self.pending);
+            rest.drain(..std::mem::take(&mut self.pos));
+            return Ok(Some(rest));
         }
         let Some(conn) = self.conn.as_mut() else { return Ok(None) };
         loop {
@@ -386,12 +417,15 @@ impl Response {
     pub(crate) async fn next_line(&mut self, limit: usize) -> Result<Option<Vec<u8>>, HttpError> {
         let mut line: Vec<u8> = Vec::new();
         loop {
-            if let Some(at) = self.pending.iter().position(|&b| b == b'\n') {
-                line.extend_from_slice(&self.pending[..at]);
-                self.pending.drain(..=at);
+            let rest = &self.pending[self.pos..];
+            if let Some(at) = rest.iter().position(|&b| b == b'\n') {
+                line.extend_from_slice(&rest[..at]);
+                self.pos += at + 1;
                 return Ok(Some(line));
             }
-            line.append(&mut self.pending);
+            line.extend_from_slice(rest);
+            self.pending.clear();
+            self.pos = 0;
             if line.len() > limit {
                 return Err(HttpError::new(format!(
                     "a line of the response is longer than {} MiB",

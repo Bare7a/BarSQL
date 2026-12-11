@@ -281,9 +281,13 @@ mod install {
     use sha2::{Digest, Sha256};
     use zip::write::SimpleFileOptions;
 
-    use super::super::helper::{Host, Job, admin_swap, run_helper, sweep_staging};
-    use super::super::install::{InstallEvent, Stage, download_and_stage, extract_single, staging_dir_in};
-    use super::super::{Asset, Kind, Release, arch, bundle_target, check, platform};
+    #[cfg(windows)]
+    use super::super::helper::restore;
+    use super::super::helper::{Host, Job, admin_swap, copy_any, read_failure, run_helper, start, sweep_staging};
+    use super::super::install::{
+        InstallEvent, Stage, download_and_stage, download_and_stage_within, extract_single, staging_dir_in,
+    };
+    use super::super::{Asset, FailureReason, Kind, Release, arch, bundle_target, check, platform};
     use super::Server;
 
     fn app_zip(entries: &[(&str, &[u8], u32)], links: &[(&str, &str)]) -> Vec<u8> {
@@ -429,6 +433,143 @@ mod install {
         fs::remove_dir_all(staged.dir).unwrap();
     }
 
+    #[test]
+    fn a_stalled_download_fails_instead_of_hanging() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = io::Read::read(&mut stream, &mut request);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nten bytes!");
+            std::thread::sleep(Duration::from_secs(15));
+        });
+        let release = Release {
+            version: "9.9.9".into(),
+            name: String::new(),
+            notes: String::new(),
+            html_url: String::new(),
+            asset: Asset { name: "BarSQL".into(), size: 1000, url: format!("{base}/download/BarSQL") },
+            digest: Some(vec![0; 32]),
+        };
+        let started = std::time::Instant::now();
+        let error = download_and_stage_within(&release, &AtomicBool::new(false), Duration::from_millis(300), |_| {})
+            .unwrap_err();
+        assert_eq!(error.stage, Stage::Download, "{}", error.message);
+        assert!(started.elapsed() < Duration::from_secs(10), "gave up after {:?}", started.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_folders_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let staging = staging_dir_in(dir.path(), 7).unwrap();
+        assert_eq!(fs::metadata(&staging).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn copies_are_new_files_with_the_same_bytes_and_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = app(dir.path(), "BarSQL.app", "new");
+        let file = from.join("Contents/version");
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&file, permissions).unwrap();
+        let to = dir.path().join("copy.app");
+        copy_any(&from, &to).unwrap();
+        assert_eq!(version(&to), "new");
+        assert!(fs::metadata(to.join("Contents/version")).unwrap().permissions().readonly());
+        for path in [file, to.join("Contents/version")] {
+            let mut permissions = fs::metadata(&path).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            fs::set_permissions(&path, permissions).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_launcher_that_exits_with_an_error_is_a_failed_launch() {
+        let shell = |code: &str| {
+            let mut command = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+            command.arg(if cfg!(windows) { "/C" } else { "-c" }).arg(format!("exit {code}"));
+            command
+        };
+        assert!(start(shell("3"), true).is_err());
+        assert!(start(shell("0"), true).is_ok());
+    }
+
+    // The helper runs from the target, and Windows won't delete or overwrite a running image.
+    #[cfg(windows)]
+    #[test]
+    fn a_restore_puts_the_backup_over_a_running_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("BarSQL.exe");
+        fs::copy(r"C:\Windows\System32\PING.EXE", &target).unwrap();
+        let mut running = std::process::Command::new(&target)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let backup = dir.path().join("BarSQL.exe.bak");
+        fs::write(&backup, "old build").unwrap();
+        let restored = restore(&backup, &target);
+        let _ = running.kill();
+        let _ = running.wait();
+        restored.unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old build");
+        assert!(!backup.exists());
+    }
+
+    struct Watching {
+        failure: PathBuf,
+        launch_fails: bool,
+        seen: RefCell<Vec<Option<String>>>,
+    }
+
+    impl Host for Watching {
+        fn exited(&self, _: u32, _: Duration) -> bool {
+            true
+        }
+
+        fn launch(&self, _: &Path) -> io::Result<()> {
+            self.seen.borrow_mut().push(fs::read_to_string(&self.failure).ok());
+            if self.launch_fails { Err(io::Error::other("no")) } else { Ok(()) }
+        }
+
+        fn as_admin(&self, _: &Path, _: &[OsString], _: &str) -> io::Result<i32> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn the_started_app_finds_why_its_update_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = app(dir.path(), "BarSQL.app", "old");
+        let log = dir.path().join("update.log");
+        let failure = dir.path().join("update-failure.txt");
+        let watch = |launch_fails| Watching { failure: failure.clone(), launch_fails, seen: RefCell::default() };
+        let logged = |new: &Path| Job { log: Some(log.clone()), ..job(&target, new) };
+
+        let host = watch(false);
+        assert_eq!(run_helper(&logged(&dir.path().join("barsql-update-1-2/BarSQL.app")), &host), 11);
+        assert_eq!(*host.seen.borrow(), [Some("9.9.9\n11\nnew missing\n".to_string())], "written before the launch");
+        let read = read_failure(&failure, "1.3.2").unwrap();
+        assert_eq!((read.version.as_str(), read.reason()), ("9.9.9", FailureReason::Missing));
+        assert_eq!(read_failure(&failure, "9.9.9"), None, "this build is the one that failed to install");
+
+        let host = watch(true);
+        let new = app(&dir.path().join("barsql-update-3-4"), "BarSQL.app", "new");
+        assert_eq!(run_helper(&logged(&new), &host), 15);
+        let read = read_failure(&failure, "1.3.2").unwrap();
+        assert_eq!(read.reason(), FailureReason::LaunchFailed);
+        assert!(read.detail.starts_with("launch failed: no"), "{}", read.detail);
+
+        let new = app(&dir.path().join("barsql-update-5-6"), "BarSQL.app", "new");
+        assert_eq!(run_helper(&logged(&new), &watch(false)), 0);
+        assert!(!failure.exists(), "a working update clears the failure");
+    }
+
     fn app(root: &Path, name: &str, text: &str) -> PathBuf {
         let path = root.join(name);
         fs::create_dir_all(path.join("Contents")).unwrap();
@@ -510,7 +651,7 @@ mod install {
         let failing = Fake { launch_fails: true, ..Fake::default() };
         assert_eq!(run_helper(&job(&target, &new), &failing), 15);
         assert_eq!(version(&target), "old", "the backup is back");
-        assert_eq!(*failing.launched.borrow(), [target.clone(), target.clone()], "the new build, then the old one");
+        assert_eq!(*failing.launched.borrow(), [target.clone(), target], "the new build, then the old one");
         assert_eq!(run_helper(&job(&dir.path().join("gone.app"), &new), &Fake::default()), 10);
     }
 

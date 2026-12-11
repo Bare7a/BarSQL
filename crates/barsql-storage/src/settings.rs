@@ -1,48 +1,42 @@
 use std::collections::BTreeMap;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::path::Path;
 
-use crate::{load_json_file, save_json_file};
+use crate::JsonStore;
 
 // Flat key/value preferences. Keys like "barsql-theme" are opaque here.
 pub struct SettingsStore {
-    path: PathBuf,
-    values: Mutex<BTreeMap<String, String>>,
+    store: JsonStore<BTreeMap<String, String>>,
 }
 
 impl SettingsStore {
     pub fn open(data_dir: &Path) -> io::Result<Self> {
-        let path = data_dir.join("settings.json");
-        let values = load_json_file(&path)?;
-        Ok(Self { path, values: Mutex::new(values) })
+        Ok(Self { store: JsonStore::open(data_dir.join("settings.json"))? })
     }
 
     pub fn all(&self) -> BTreeMap<String, String> {
-        self.lock().clone()
+        self.store.read(BTreeMap::clone)
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
-        self.lock().get(key).cloned()
+        self.store.read(|values| values.get(key).cloned())
     }
 
     // Unlike the other stores, keeps a value whose write failed: the UI has applied it and reads it back from here.
     pub fn set(&self, key: &str, value: &str) -> io::Result<()> {
-        let mut values = self.lock();
-        values.insert(key.to_string(), value.to_string());
-        save_json_file(&self.path, &*values)
+        self.store.lock().apply(|values| {
+            values.insert(key.to_string(), value.to_string());
+        })
     }
 
     pub fn delete(&self, key: &str) -> io::Result<()> {
-        let mut values = self.lock();
-        if values.remove(key).is_none() {
+        let mut values = self.store.lock();
+        if !values.contains_key(key) {
             return Ok(());
         }
-        save_json_file(&self.path, &*values)
-    }
-
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, String>> {
-        self.values.lock().unwrap_or_else(|e| e.into_inner())
+        values.apply(|values| {
+            values.remove(key);
+        })
     }
 }
 

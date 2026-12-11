@@ -21,6 +21,17 @@
     "ready": "Update bereit",
     "adminPrompt": "BarSQL benötigt Ihr Passwort, um das Update zu installieren.",
     "during": "Fehler beim {{stage}}: {{message}}",
+    "lastFailure": {
+      "text": "Der letzte Versuch, v{{version}} zu installieren, wurde nicht abgeschlossen: {{reason}}",
+      "missing": "Das heruntergeladene Update war nicht mehr vorhanden.",
+      "noBackup": "Die aktuelle Version konnte nicht gesichert werden.",
+      "swapFailed": "Die neue Version konnte die aktuelle nicht ersetzen.",
+      "restoreFailed": "Die aktuelle Version konnte nicht sauber wiederhergestellt werden.",
+      "launchFailed": "Die neue Version ist nicht gestartet.",
+      "appStillRunning": "BarSQL lief noch.",
+      "adminFailed": "Die Administrator-Abfrage wurde abgebrochen oder der Paketmanager ist fehlgeschlagen.",
+      "readOnlyVolume": "BarSQL läuft von einem schreibgeschützten Ort. Verschieben Sie es zuerst in den Ordner „Programme“."
+    },
     "stage": {
       "check": "Suchen",
       "download": "Herunterladen",
@@ -184,6 +195,8 @@
     "copyMessage": "Meldung kopieren",
     "metaRows_one": "{{count}} Zeile · {{ms}} ms",
     "metaRows_other": "{{count}} Zeilen · {{ms}} ms",
+    "metaRowsSoFar_one": "Bisher {{count}} Zeile",
+    "metaRowsSoFar_other": "Bisher {{count}} Zeilen",
     "metaAffected_one": "{{count}} Zeile betroffen · {{ms}} ms",
     "metaAffected_other": "{{count}} Zeilen betroffen · {{ms}} ms",
     "metaDone": "Fertig · {{ms}} ms",
@@ -334,7 +347,9 @@
       "runSelection": "Auswahl oder Anweisung ausführen",
       "commandPalette": "Befehlspalette",
       "saveQueryAs": "Abfrage speichern unter"
-    }
+    },
+    "needsModifier": "Halten Sie Strg oder Alt zu dieser Taste gedrückt, oder verwenden Sie eine Funktionstaste wie F5.",
+    "unbindable": "Diese Taste kann nicht für ein Tastenkürzel verwendet werden. Wählen Sie eine andere."
   },
   "tabs": {
     "close": "Schließen",
@@ -356,6 +371,14 @@
     "quitDescription_one": "Ein Tab hat eine offene Transaktion. Beim Beenden wird sie zurückgerollt, und die Änderungen darin gehen verloren.",
     "quitDescription_other": "{{count}} Tabs haben offene Transaktionen. Beim Beenden werden sie zurückgerollt, und die Änderungen darin gehen verloren.",
     "quitConfirm": "Zurückrollen und beenden",
+    "importTitle": "Import abbrechen und beenden?",
+    "importDescription_one": "Ein Import läuft noch. Beenden stoppt ihn zwischen zwei Stapeln: Die bisher geladenen Zeilen bleiben, der Rest der Datei wird nicht geladen.",
+    "importDescription_other": "{{count}} Importe laufen noch. Beenden stoppt sie zwischen zwei Stapeln: Die bisher geladenen Zeilen bleiben, der Rest jeder Datei wird nicht geladen.",
+    "importConfirm": "Abbrechen und beenden",
+    "disconnectTitle": "Zurückrollen und trennen?",
+    "disconnectDescription_one": "Ein Tab dieser Verbindung hat eine offene Transaktion oder eine laufende Abfrage. Beim Trennen wird die Transaktion zurückgerollt und die Abfrage gestoppt, und die Änderungen darin gehen verloren.",
+    "disconnectDescription_other": "{{count}} Tabs dieser Verbindung haben offene Transaktionen oder laufende Abfragen. Beim Trennen werden die Transaktionen zurückgerollt und die Abfragen gestoppt, und die Änderungen darin gehen verloren.",
+    "disconnectConfirm": "Trennen",
     "rolledBack_one": "Die Verbindung wurde geschlossen, daher wurde die offene Transaktion in {{tabs}} zurückgerollt.",
     "rolledBack_other": "Die Verbindung wurde geschlossen, daher wurden die offenen Transaktionen in {{count}} Tabs zurückgerollt: {{tabs}}.",
     "discardTitle": "Nicht angewendete Änderungen verwerfen?",
@@ -369,8 +392,8 @@
   "toast": {
     "copiedMcpSetup": "MCP-Einrichtung in die Zwischenablage kopiert",
     "historyDeleted": "Verlaufseintrag gelöscht",
-    "exportStopped_one": "Export abgebrochen - {{fileName}} enthält nur die erste Zeile",
-    "exportStopped_other": "Export abgebrochen - {{fileName}} enthält nur die ersten {{count}} Zeilen"
+    "exportStopped_one": "Export nach 1 Zeile abgebrochen - in {{fileName}} wurde nichts gespeichert",
+    "exportStopped_other": "Export nach {{count}} Zeilen abgebrochen - in {{fileName}} wurde nichts gespeichert"
   },
   "menu": {
     "editTableStructure": "Tabellenstruktur bearbeiten",
@@ -398,11 +421,16 @@
     "commandPalette": "Befehlspalette…"
   },
   "errors": {
+    "storeSetAsideTitle": "Einige gespeicherte Daten konnten nicht gelesen werden",
+    "storeSetAsideMoved": "{{file}} konnte nicht gelesen werden ({{error}}), daher hat BarSQL sie neu angelegt. Die alte Datei wurde als {{copy}} aufbewahrt.",
+    "storeSetAsideKept": "{{file}} konnte nicht gelesen werden ({{error}}) und blieb an ihrem Platz. BarSQL überschreibt sie nicht, bis sie repariert oder entfernt ist.",
     "pathNotText": "{{path}} kann nicht verwendet werden: Der Pfad ist kein gültiges UTF-8. Benennen Sie ihn um und versuchen Sie es erneut.",
     "deleteQueryFailed": "Abfrage konnte nicht gelöscht werden",
     "deleteQueryFailedDetail": "Die gespeicherte Abfrage ist nicht mehr in der Bibliothek.",
     "deleteConnectionFailed": "Verbindung konnte nicht gelöscht werden",
     "reorderConnectionsFailed": "Reihenfolge der Verbindungen konnte nicht gespeichert werden",
+    "historyConnectionGone": "Abfrage konnte nicht geöffnet werden",
+    "historyConnectionGoneDetail": "Die Verbindung, auf der diese Abfrage lief, wurde gelöscht.",
     "saveFolderFailed": "Ordner konnte nicht gespeichert werden",
     "deleteFolderFailed": "Ordner konnte nicht gelöscht werden",
     "deleteHistoryFailed": "Verlaufseintrag konnte nicht gelöscht werden",
@@ -415,7 +443,8 @@
     "didYouMean": "Meinten Sie {{name}}?",
     "bug": "In BarSQL ist ein interner Fehler aufgetreten. Details stehen in crash.log im Datenordner.",
     "moveQueryFailed": "Abfrage konnte nicht verschoben werden",
-    "addFolderFailed": "Ordner konnte nicht hinzugefügt werden"
+    "addFolderFailed": "Ordner konnte nicht hinzugefügt werden",
+    "fileChangedOnDisk": "Die Datei wurde auf der Festplatte geändert, seit BarSQL sie zuletzt gelesen hat, daher wurde nichts geschrieben. BarSQL zeigt jetzt die neuere Version; prüfen Sie sie und versuchen Sie es erneut."
   },
   "goToLine": { "title": "Gehe zu Zeile", "label": "Zeile oder Zeile:Spalte", "go": "Gehe zu" },
   "status": {
@@ -534,6 +563,11 @@
     "resultStatements_other": "{{statements}} Anweisungen ausgeführt",
     "skipped_one": "{{skipped}} übersprungen",
     "skipped_other": "{{skipped}} übersprungen",
+    "partialRows_one": "Vor dem Fehler wurde {{rows}} Zeile importiert.",
+    "partialRows_other": "Vor dem Fehler wurden {{rows}} Zeilen importiert.",
+    "partialStatements_one": "Vor dem Fehler wurde {{statements}} Anweisung ausgeführt.",
+    "partialStatements_other": "Vor dem Fehler wurden {{statements}} Anweisungen ausgeführt.",
+    "partialNone": "Es wurde nichts importiert.",
     "ignoredKeys": "Nicht geladen, da die Vorschau diese Schlüssel nie gesehen hat: {{keys}}",
     "openTable": "Tabelle öffnen",
     "again": "Weitere Datei importieren",
@@ -543,10 +577,6 @@
     "notUtf8": "Diese Datei ist kein UTF-8-Text, daher werden Zeichen, die sich nicht lesen lassen, als � importiert. Speichern Sie sie als UTF-8 und wählen Sie sie erneut.",
     "fileRows_one": "{{rows}} Zeile",
     "fileRows_other": "{{rows}} Zeilen",
-    "doneRows_one": "{{rows}} Zeile importiert, {{skipped}} übersprungen",
-    "doneRows_other": "{{rows}} Zeilen importiert, {{skipped}} übersprungen",
-    "doneStatements_one": "{{statements}} Anweisung ausgeführt, {{skipped}} übersprungen",
-    "doneStatements_other": "{{statements}} Anweisungen ausgeführt, {{skipped}} übersprungen",
     "notAColumn": "{{table}} hat keine Spalte {{column}}",
     "mismatch": "Werte, die nach {{kind}} aussehen, passen womöglich nicht in {{type}}"
   },
@@ -638,6 +668,8 @@
     "loading": "Spalten werden geladen…",
     "unknownTable": "Auf dieser Verbindung nicht gefunden",
     "columnsFailed": "Spalten nicht geladen",
+    "schemaFailed": "Die Tabellen der Verbindung wurden nicht geladen",
+    "disconnected": "Verbinden, um die Spalten anzuzeigen",
     "removeTable": "Tabelle entfernen",
     "setAlias": "Alias festlegen…",
     "aliasTitle": "Alias für {{table}}",
@@ -730,7 +762,9 @@
     "compare": "Vergleichen",
     "hint": "Wählen Sie das Schema, das angeglichen werden soll, dann Vergleichen.",
     "loading": "Wird verglichen…",
+    "columnsFailed": "Die Spalten von {{table}} wurden nicht geladen, daher wurde nichts verglichen: {{error}}",
     "same": "Die Schemas haben dieselben Tabellen und Spalten.",
+    "partial": "Nur die ersten {{compared}} der {{total}} Tabellen in {{name}} wurden verglichen.",
     "missingTable": "fehlt in {{schema}} · {{count}} Spalten",
     "extraTable": "nur in {{schema}}",
     "changedTable_one": "{{count}} Spalte unterscheidet sich",
@@ -791,6 +825,10 @@
     "gone": "Diese Tabelle existiert nicht mehr.",
     "stale": "Die Tabelle wurde anderswo geändert. Neu laden, um sie zu sehen – die Änderungen hier gehen dabei verloren.",
     "reload": "Neu laden",
+    "changedSince": "Die Tabelle wurde geändert, seit dieser Tab sie geladen hat, daher wurde nichts angewendet. Lade sie neu und nimm deine Änderungen erneut vor.",
+    "stepFailed": "Anweisung {{step}} von {{total}} ist fehlgeschlagen: {{sql}}",
+    "stepsKept_one": "{{count}} Anweisung davor bleibt angewendet. Der Tab zeigt die Tabelle jetzt so, wie sie ist.",
+    "stepsKept_other": "{{count}} Anweisungen davor bleiben angewendet. Der Tab zeigt die Tabelle jetzt so, wie sie ist.",
     "addRow": {
       "column": "Spalte hinzufügen",
       "index": "Index hinzufügen",
@@ -856,6 +894,16 @@
     "close": "Schließen"
   },
   "dialog": {
+    "pickSqlite": "SQLite-Datenbank auswählen",
+    "pickSshKey": "Privaten SSH-Schlüssel auswählen",
+    "pickKnownHosts": "known_hosts-Datei auswählen",
+    "sqliteFiles": "SQLite-Datenbank",
+    "pickExtensions": "SQLite-Erweiterungen auswählen",
+    "extensionFiles": "SQLite-Erweiterung",
+    "pickImport": "Datei zum Importieren auswählen",
+    "dataFiles": "Datendateien",
+    "typeFiles": "{{ext}}-Dateien",
+    "allFiles": "Alle Dateien",
     "saveTo": "Speichern in",
     "saveToFile": "Erstellt {{file}}",
     "deleteSharedDescription": "{{file}} von der Festplatte löschen? Verknüpfte Editor-Tabs bleiben offen, sind aber nicht mehr synchronisiert."

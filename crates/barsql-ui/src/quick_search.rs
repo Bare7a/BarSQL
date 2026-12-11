@@ -6,19 +6,20 @@ use barsql_core::capabilities::DefaultSchema;
 use barsql_core::{ConnectionConfig, SavedQuery, SharedFolder, TableInfo, scope};
 use barsql_io::is_space;
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::input::{Enter, InputEvent, InputState, MoveDown, MoveUp};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::scroll::ScrollbarAxis;
-use gpui_kit::component::{ActiveTheme, Icon, VirtualListScrollHandle, WindowExt, h_flex, v_flex, v_virtual_list};
+use gpui_kit::component::{ActiveTheme, Icon, VirtualListScrollHandle, WindowExt, h_flex, v_virtual_list};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use self::launcher::Launcher;
 use crate::assets::engine_icon;
 use crate::connections_panel::{connection_detail, parse_color};
-use crate::fuzzy::{fuzzy_match, rank_candidate};
+use crate::fuzzy::{FuzzyResult, Pattern};
 use crate::i18n::t;
-use crate::modal::{self, AtTop as _};
+use crate::modal;
 use crate::scrollbars::HoverScrollbar as _;
-use crate::tokens::{ICON_SM, RADIUS_LG, TEXT_BASE, TEXT_XS};
+use crate::tokens::{ICON_SM, TEXT_BASE, TEXT_XS};
 use crate::{form, saved_queries, schema, state};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -84,6 +85,7 @@ impl Kind {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub struct Item {
     pub kind: Kind,
@@ -92,16 +94,43 @@ pub struct Item {
     // Connection colour. None draws the icon muted.
     pub color: Option<String>,
     pub icon: Lucide,
-    pub score: f64,
     pub ranges: Vec<Range<usize>>,
     pub target: Target,
 }
 
-impl Item {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Source {
+    Tab(usize),
+    Connection(usize),
+    // Group and table.
+    Table(usize, usize),
+    Saved(usize),
+}
+
+// A match before it becomes an Item, which only the rows drawn and the one opened need.
+#[derive(Clone, Debug)]
+struct Hit {
+    kind: Kind,
+    label: String,
+    score: f64,
+    ranges: Vec<Range<usize>>,
+    source: Source,
+}
+
+impl Hit {
     fn rank(&self) -> f64 {
         self.score + self.kind.bias()
     }
 }
+
+// What a row shows besides its label.
+struct Look {
+    detail: Option<String>,
+    color: Option<String>,
+    icon: Lucide,
+}
+
+type Info = (Option<String>, Option<String>);
 
 // Linked tabs count, and so do unlinked tabs of the same name opened before linking.
 fn is_saved_open(tabs: &[TabEntry], saved: &SavedQuery) -> bool {
@@ -117,97 +146,154 @@ fn relation_icon(kind: &str) -> Lucide {
     if schema::is_view_kind(kind) { Lucide::View } else { Lucide::Table2 }
 }
 
+#[cfg(test)]
+thread_local! {
+    static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// A connection's label and colour.
+fn connection_info(connections: &[ConnectionConfig], id: &str) -> Info {
+    #[cfg(test)]
+    LOOKUPS.with(|count| count.set(count.get() + 1));
+    scope::resolve(connections, id).map(|c| (c.label(), c.color)).unzip()
+}
+
+impl Candidates {
+    // A shared query names its folder where the library's name their connection.
+    fn saved_info(&self, saved: &SavedQuery) -> (Option<&SharedFolder>, Info) {
+        let folder = self.shared.iter().find(|folder| folder.id == saved.folder_id);
+        let (conn_name, color) = match saved.connection_id.is_empty() {
+            true => (None, None),
+            false => connection_info(&self.connections, &saved.connection_id),
+        };
+        let detail = match folder {
+            Some(folder) => Some(folder.label(&self.shared)),
+            None => conn_name,
+        };
+        (folder, (detail, color))
+    }
+
+    // `group` is a table group's connection info when the caller already has it.
+    fn look(&self, source: Source, group: Option<Info>) -> Look {
+        #[cfg(test)]
+        BUILT.with(|count| count.set(count.get() + 1));
+        match source {
+            Source::Tab(ix) => {
+                let tab = &self.tabs[ix];
+                let (detail, color) = connection_info(&self.connections, &tab.connection_id);
+                Look { detail, color, icon: tab.icon }
+            }
+            Source::Connection(ix) => {
+                let conn = &self.connections[ix];
+                let detail = Some(connection_detail(conn, &self.connections, &self.folders));
+                Look { detail, color: Some(conn.color.clone()), icon: Lucide::Database }
+            }
+            Source::Table(g, ix) => {
+                let tables = &self.tables[g];
+                let (conn_name, color) =
+                    group.unwrap_or_else(|| connection_info(&self.connections, &tables.connection_id));
+                let conn_name = conn_name.unwrap_or_default();
+                let detail = Some(if conn_name.is_empty() { tables.schema.clone() } else { conn_name });
+                Look { detail, color, icon: relation_icon(&tables.tables[ix].kind) }
+            }
+            Source::Saved(ix) => {
+                let (folder, (detail, color)) = self.saved_info(&self.saved[ix]);
+                Look { detail, color, icon: if folder.is_some() { Lucide::Users } else { Lucide::Bookmark } }
+            }
+        }
+    }
+
+    fn target(&self, source: Source) -> Target {
+        #[cfg(test)]
+        BUILT.with(|count| count.set(count.get() + 1));
+        match source {
+            Source::Tab(ix) => Target::Tab(self.tabs[ix].id.clone()),
+            Source::Connection(ix) => Target::Connection(Box::new(self.connections[ix].clone())),
+            Source::Table(g, ix) => {
+                let tables = &self.tables[g];
+                Target::Table {
+                    connection_id: tables.connection_id.clone(),
+                    schema: tables.schema.clone(),
+                    table: tables.tables[ix].name.clone(),
+                }
+            }
+            Source::Saved(ix) => Target::Saved(Box::new(self.saved[ix].clone())),
+        }
+    }
+}
+
+// Every match as the dialog would show it.
+#[cfg(test)]
+pub fn rank(query: &str, candidates: &Candidates) -> Vec<Item> {
+    let mut groups: Vec<Option<Info>> = vec![None; candidates.tables.len()];
+    hits(query, candidates)
+        .into_iter()
+        .map(|hit| {
+            let group = match hit.source {
+                Source::Table(g, _) => Some(
+                    groups[g]
+                        .get_or_insert_with(|| {
+                            connection_info(&candidates.connections, &candidates.tables[g].connection_id)
+                        })
+                        .clone(),
+                ),
+                _ => None,
+            };
+            let Look { detail, color, icon } = candidates.look(hit.source, group);
+            let target = candidates.target(hit.source);
+            Item { kind: hit.kind, label: hit.label, detail, color, icon, ranges: hit.ranges, target }
+        })
+        .collect()
+}
+
+fn hit(kind: Kind, label: &str, m: FuzzyResult, source: Source) -> Hit {
+    Hit { kind, label: label.to_string(), score: m.score, ranges: m.ranges, source }
+}
+
 // An empty query lists only tabs and connections. Tables and saved queries need a query, and ones already open
 // as tabs are skipped.
-pub fn rank(query: &str, candidates: &Candidates) -> Vec<Item> {
-    let q = query.trim_matches(is_space).to_lowercase();
-    let connection = |id: &str| scope::resolve(&candidates.connections, id);
-    let name = |id: &str| connection(id).map(|c| c.label());
-    let color = |id: &str| connection(id).map(|c| c.color);
+fn hits(query: &str, candidates: &Candidates) -> Vec<Hit> {
+    // The matcher folds case per character, as it does the names.
+    let pattern = Pattern::new(query.trim_matches(is_space));
     let mut items = Vec::new();
 
-    for tab in &candidates.tabs {
-        let detail = name(&tab.connection_id);
-        let Some(m) = rank_candidate(&q, &tab.title, &[detail.as_deref().unwrap_or_default()]) else { continue };
-        items.push(Item {
-            kind: Kind::Tab,
-            label: tab.title.clone(),
-            detail,
-            color: color(&tab.connection_id),
-            icon: tab.icon,
-            score: m.score,
-            ranges: m.ranges,
-            target: Target::Tab(tab.id.clone()),
-        });
+    for (ix, tab) in candidates.tabs.iter().enumerate() {
+        let (detail, _) = connection_info(&candidates.connections, &tab.connection_id);
+        let Some(m) = pattern.rank(&tab.title, &[detail.as_deref().unwrap_or_default()]) else { continue };
+        items.push(hit(Kind::Tab, &tab.title, m, Source::Tab(ix)));
     }
 
-    for conn in &candidates.connections {
-        let Some(m) = rank_candidate(&q, &conn.name, &[&conn.host, &conn.database]) else { continue };
-        items.push(Item {
-            kind: Kind::Connection,
-            label: conn.name.clone(),
-            detail: Some(connection_detail(conn, &candidates.connections, &candidates.folders)),
-            color: Some(conn.color.clone()),
-            icon: Lucide::Database,
-            score: m.score,
-            ranges: m.ranges,
-            target: Target::Connection(Box::new(conn.clone())),
-        });
+    for (ix, conn) in candidates.connections.iter().enumerate() {
+        let Some(m) = pattern.rank(&conn.name, &[&conn.host, &conn.database]) else { continue };
+        items.push(hit(Kind::Connection, &conn.name, m, Source::Connection(ix)));
     }
 
-    if !q.is_empty() {
-        for group in &candidates.tables {
-            let conn_name = name(&group.connection_id).unwrap_or_default();
-            for table in &group.tables {
-                let open = candidates.tabs.iter().any(|tab| {
-                    tab.connection_id == group.connection_id
-                        && tab
-                            .table
-                            .as_ref()
-                            .is_some_and(|(schema, name)| *schema == group.schema && *name == table.name)
-                });
-                if open {
+    if !pattern.is_empty() {
+        for (g, group) in candidates.tables.iter().enumerate() {
+            let open: Vec<&str> = candidates
+                .tabs
+                .iter()
+                .filter(|tab| tab.connection_id == group.connection_id)
+                .filter_map(|tab| tab.table.as_ref().filter(|(schema, _)| *schema == group.schema))
+                .map(|(_, name)| name.as_str())
+                .collect();
+            for (ix, table) in group.tables.iter().enumerate() {
+                if open.contains(&table.name.as_str()) {
                     continue;
                 }
-                let Some(m) = fuzzy_match(&q, &table.name) else { continue };
-                items.push(Item {
-                    kind: Kind::Table,
-                    label: table.name.clone(),
-                    detail: Some(if conn_name.is_empty() { group.schema.clone() } else { conn_name.clone() }),
-                    color: color(&group.connection_id),
-                    icon: relation_icon(&table.kind),
-                    score: m.score,
-                    ranges: m.ranges,
-                    target: Target::Table {
-                        connection_id: group.connection_id.clone(),
-                        schema: group.schema.clone(),
-                        table: table.name.clone(),
-                    },
-                });
+                let Some(m) = pattern.matches(&table.name) else { continue };
+                items.push(hit(Kind::Table, &table.name, m, Source::Table(g, ix)));
             }
         }
 
-        for saved in &candidates.saved {
+        for (ix, saved) in candidates.saved.iter().enumerate() {
             if is_saved_open(&candidates.tabs, saved) {
                 continue;
             }
-            // A shared query names its folder where the library's name their connection.
-            let folder = candidates.shared.iter().find(|folder| folder.id == saved.folder_id);
-            let detail = match folder {
-                Some(folder) => Some(folder.label(&candidates.shared)),
-                None => (!saved.connection_id.is_empty()).then(|| name(&saved.connection_id)).flatten(),
-            };
-            let Some(m) = rank_candidate(&q, &saved.name, &[detail.as_deref().unwrap_or_default()]) else { continue };
-            items.push(Item {
-                kind: Kind::Saved,
-                label: saved.name.clone(),
-                detail,
-                color: (!saved.connection_id.is_empty()).then(|| color(&saved.connection_id)).flatten(),
-                icon: if folder.is_some() { Lucide::Users } else { Lucide::Bookmark },
-                score: m.score,
-                ranges: m.ranges,
-                target: Target::Saved(Box::new(saved.clone())),
-            });
+            let (_, (detail, _)) = candidates.saved_info(saved);
+            let Some(m) = pattern.rank(&saved.name, &[detail.as_deref().unwrap_or_default()]) else { continue };
+            items.push(hit(Kind::Saved, &saved.name, m, Source::Saved(ix)));
         }
     }
 
@@ -249,12 +335,6 @@ fn loaded_tables(connections: &[ConnectionConfig], cx: &App) -> Vec<SchemaTables
         .collect()
 }
 
-// Converts character ranges to byte ranges.
-fn byte_ranges(text: &str, ranges: &[Range<usize>]) -> Vec<Range<usize>> {
-    let offsets: Vec<usize> = text.char_indices().map(|(at, _)| at).chain([text.len()]).collect();
-    ranges.iter().filter_map(|range| Some(*offsets.get(range.start)?..*offsets.get(range.end)?)).collect()
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Row {
     Heading(Kind),
@@ -272,7 +352,7 @@ impl Row {
     }
 }
 
-fn rows(items: &[Item]) -> Vec<Row> {
+fn rows(items: &[Hit]) -> Vec<Row> {
     let mut rows = Vec::with_capacity(items.len() + 4);
     for (ix, item) in items.iter().enumerate() {
         if ix == 0 || items[ix - 1].kind != item.kind {
@@ -290,7 +370,7 @@ pub struct QuickSearchDialog {
     input: Entity<InputState>,
     candidates: Candidates,
     query: String,
-    items: Vec<Item>,
+    items: Vec<Hit>,
     rows: Vec<Row>,
     active: usize,
     scroll: VirtualListScrollHandle,
@@ -298,16 +378,46 @@ pub struct QuickSearchDialog {
     _subscriptions: Vec<Subscription>,
 }
 
+impl Launcher for QuickSearchDialog {
+    fn input(&self) -> &Entity<InputState> {
+        &self.input
+    }
+
+    fn active(&self) -> usize {
+        self.active
+    }
+
+    fn set_active(&mut self, ix: usize) {
+        self.active = ix;
+    }
+
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn step(&mut self, down: bool, _: &mut Window, cx: &mut Context<Self>) {
+        if self.move_cursor(down) {
+            self.reveal(!down);
+            cx.notify();
+        }
+    }
+
+    // Closes first, so the dialog hands focus back before the opened tab takes it.
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hit) = self.items.get(self.active_ix()) else { return };
+        let (target, on_open) = (self.candidates.target(hit.source), self.on_open.clone());
+        window.close_dialog(cx);
+        on_open(target, window, cx);
+    }
+}
+
 impl QuickSearchDialog {
     fn new(candidates: Candidates, on_open: OnOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(t(cx, "quickSearch.placeholder")));
+        let placeholder = t(cx, "quickSearch.placeholder");
+        let (input, on_change) =
+            launcher::input(placeholder, window, cx, |this, query, _, cx| this.set_query(query, cx));
         let subscriptions = vec![
-            cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let value = input.read(cx).value().to_string();
-                    this.set_query(value, cx);
-                }
-            }),
+            on_change,
             cx.observe_global::<schema::Schemas>(|this, cx| {
                 this.candidates.tables = loaded_tables(&this.candidates.connections, cx);
                 this.rerank(cx);
@@ -328,29 +438,17 @@ impl QuickSearchDialog {
         this
     }
 
+    // A new query starts on its best match.
     fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
         self.query = query;
+        self.active = 0;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         self.rerank(cx);
     }
 
     fn rerank(&mut self, cx: &mut Context<Self>) {
-        self.items = rank(&self.query, &self.candidates);
+        self.items = hits(&self.query, &self.candidates);
         self.rows = rows(&self.items);
-        cx.notify();
-    }
-
-    // Results can shrink while typing, so clamp the active row on read.
-    fn active_ix(&self) -> usize {
-        self.active.min(self.items.len().saturating_sub(1))
-    }
-
-    fn step(&mut self, down: bool, cx: &mut Context<Self>) {
-        if self.items.is_empty() {
-            return;
-        }
-        let current = self.active_ix();
-        self.active = if down { (current + 1).min(self.items.len() - 1) } else { current.saturating_sub(1) };
-        self.reveal(!down);
         cx.notify();
     }
 
@@ -370,14 +468,6 @@ impl QuickSearchDialog {
         }
     }
 
-    // Closes first, so the dialog hands focus back before the opened tab takes it.
-    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(item) = self.items.get(self.active_ix()) else { return };
-        let (target, on_open) = (item.target.clone(), self.on_open.clone());
-        window.close_dialog(cx);
-        on_open(target, window, cx);
-    }
-
     fn list_row(&self, row: Row, active: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let height = row.height(window);
         match row {
@@ -391,48 +481,33 @@ impl QuickSearchDialog {
         }
     }
 
-    fn row(&self, ix: usize, item: &Item, active: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let theme = cx.theme();
-        let color = item.color.as_deref().and_then(parse_color).unwrap_or(theme.muted_foreground);
-        let highlight =
-            HighlightStyle { color: Some(theme.foreground.blend(theme.primary.opacity(0.7))), ..Default::default() };
-        let label = StyledText::new(item.label.clone())
-            .with_highlights(byte_ranges(&item.label, &item.ranges).into_iter().map(|range| (range, highlight)));
-        let detail = item.detail.clone().filter(|detail| !detail.is_empty());
-        let icon = match &item.target {
-            Target::Connection(connection) => engine_icon(&connection.driver),
-            _ => Icon::new(item.icon),
+    fn row(&self, ix: usize, hit: &Hit, active: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let look = self.candidates.look(hit.source, None);
+        let muted = cx.theme().muted_foreground;
+        let color = look.color.as_deref().and_then(parse_color).unwrap_or(muted);
+        let label = launcher::label(&hit.label, &hit.ranges, cx);
+        let detail = look.detail.filter(|detail| !detail.is_empty());
+        let icon = match hit.source {
+            Source::Connection(c) => engine_icon(&self.candidates.connections[c].driver),
+            _ => Icon::new(look.icon),
         };
-        h_flex()
+        let row = h_flex()
             .id(("quick-search-item", ix))
             .debug_selector(move || format!("quick-search-row-{ix}"))
             .w_full()
             .gap(rems(0.462))
-            .px(rems(0.923))
-            .cursor_pointer()
-            .when(active, |el| el.bg(theme.accent))
-            .hover(|style| style.bg(theme.accent))
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered && this.active != ix {
-                    this.active = ix;
-                    cx.notify();
-                }
-            }))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.active = ix;
-                this.confirm(window, cx);
-            }))
+            .px(rems(0.923));
+        launcher::row(row, ix, active, cx)
             .child(icon.size(ICON_SM).text_color(color))
             .child(div().flex_1().min_w_0().truncate().text_size(TEXT_BASE).child(label))
             .when_some(detail, |el, detail| {
-                el.child(div().flex_none().text_size(TEXT_XS).text_color(theme.muted_foreground).child(detail))
+                el.child(div().flex_none().text_size(TEXT_XS).text_color(muted).child(detail))
             })
     }
 }
 
 impl Render for QuickSearchDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
         let list = if self.items.is_empty() {
             form::empty_state(None, t(cx, "quickSearch.noResults"), cx).into_any_element()
         } else {
@@ -453,26 +528,9 @@ impl Render for QuickSearchDialog {
                 .hover_scrollbar(&self.scroll, ScrollbarAxis::Vertical)
                 .into_any_element()
         };
-        v_flex()
+        launcher::frame(self, "QuickSearch", window, cx)
             .debug_selector(|| "quick-search".into())
             .max_h(window.viewport_size().height * 0.8)
-            .key_context("QuickSearch")
-            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
-                cx.stop_propagation();
-                this.step(false, cx);
-            }))
-            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
-                cx.stop_propagation();
-                this.step(true, cx);
-            }))
-            .on_action(cx.listener(|this, _: &Enter, window, cx| this.confirm(window, cx)))
-            .child(
-                div()
-                    .p(rems(0.769))
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(Styled::h(form::input(&self.input, window, cx), rems(2.462))),
-            )
             .child(list)
             .child(legend(cx))
     }
@@ -514,21 +572,7 @@ pub fn open(
         connections,
     };
     let view = cx.new(|cx| QuickSearchDialog::new(candidates, Rc::new(on_open), window, cx));
-    let dialog = view.clone();
-    window.open_dialog(cx, move |modal, window, cx| {
-        let rem = window.rem_size();
-        modal
-            .w(rem * modal::LAUNCHER_REM)
-            .at_top(rem * 5.5, window)
-            .p_0()
-            .bg(cx.theme().sidebar)
-            .rounded(RADIUS_LG)
-            .close_button(false)
-            .on_ok(|_, _, _| false)
-            .child(dialog.clone())
-    });
-    let input = view.read(cx).input.clone();
-    window.defer(cx, move |window, cx| input.update(cx, |state, cx| state.focus(window, cx)));
+    launcher::open(&view, window, cx, |modal| modal);
     view
 }
 
@@ -539,5 +583,6 @@ pub fn type_query(view: &Entity<QuickSearchDialog>, query: &str, window: &mut Wi
     view.update(cx, |this, cx| this.set_query(query.to_string(), cx));
 }
 
+pub(crate) mod launcher;
 #[cfg(test)]
 mod tests;

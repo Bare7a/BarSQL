@@ -1,9 +1,11 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use barsql_core::{MessageLevel, QueryError, ResultSummary, ServerMessage};
 use barsql_sql::QueryPlan;
 
-use crate::{ColumnMeta, ResultChunk};
+use crate::script::{StatementRun, summary_for_exec, summary_for_rows};
+use crate::{ChunkBuilder, ColumnMeta, ResultChunk};
 
 pub const BATCH_ROWS: usize = 5000;
 // Per statement. Past it, messages are only counted.
@@ -15,7 +17,8 @@ pub const MAX_MESSAGES: usize = 1000;
 #[derive(Debug)]
 pub enum ScriptEvent {
     // `statement` is the text its Result will carry, so the rows can be traced to a table while they stream.
-    Meta { result_index: usize, columns: Arc<[ColumnMeta]>, statement: String },
+    // `statement_start` is the result_index of its statement's first result: a SQL Server batch gives several.
+    Meta { result_index: usize, statement_start: usize, columns: Arc<[ColumnMeta]>, statement: String },
     Rows { result_index: usize, chunk: Arc<ResultChunk> },
     // `dropped` counts the messages past MAX_MESSAGES since the last event.
     Messages { result_index: usize, messages: Vec<ServerMessage>, dropped: usize },
@@ -75,6 +78,90 @@ pub(crate) async fn emit_notes(sink: &Sink, result_index: usize, notes: Vec<Stri
     if !notes.is_empty() {
         let messages = notes.into_iter().map(|note| ServerMessage::new(MessageLevel::Warning, note)).collect();
         emit(sink, ScriptEvent::Messages { result_index, messages, dropped: 0 }).await;
+    }
+}
+
+// One statement's result as it streams in, for engines that read rows themselves. `K` is how each column is read.
+pub(crate) struct Streaming<'s, K> {
+    pub(crate) index: usize,
+    pub(crate) stmt: &'s str,
+    batch_rows: usize,
+    sink: &'s Sink,
+    started: Instant,
+    columns: Option<Arc<[ColumnMeta]>>,
+    kinds: Vec<K>,
+    builder: ChunkBuilder,
+    rows: usize,
+}
+
+impl<'s, K> Streaming<'s, K> {
+    pub(crate) fn new(index: usize, stmt: &'s str, batch_rows: usize, sink: &'s Sink) -> Self {
+        Self {
+            index,
+            stmt,
+            batch_rows,
+            sink,
+            started: Instant::now(),
+            columns: None,
+            kinds: Vec::new(),
+            builder: ChunkBuilder::new(0, 1),
+            rows: 0,
+        }
+    }
+
+    pub(crate) fn width(&self) -> usize {
+        self.kinds.len()
+    }
+
+    pub(crate) async fn begin(&mut self, columns: Vec<ColumnMeta>, kind: impl Fn(&ColumnMeta) -> K) {
+        self.kinds = columns.iter().map(kind).collect();
+        self.builder = ChunkBuilder::new(columns.len(), self.batch_rows.min(1024));
+        let columns: Arc<[ColumnMeta]> = columns.into();
+        let (result_index, statement) = (self.index, self.stmt.into());
+        let meta =
+            ScriptEvent::Meta { result_index, statement_start: result_index, columns: columns.clone(), statement };
+        let _ = self.sink.send(meta).await;
+        self.columns = Some(columns);
+    }
+
+    // `push` writes the cell of column `i`.
+    pub(crate) async fn row(&mut self, mut push: impl FnMut(usize, &K, &mut ChunkBuilder)) {
+        for (i, kind) in self.kinds.iter().enumerate() {
+            push(i, kind, &mut self.builder);
+        }
+        self.builder.end_row();
+        self.rows += 1;
+        if self.builder.rows() >= self.batch_rows {
+            self.flush().await;
+        }
+    }
+
+    async fn flush(&mut self) {
+        if self.builder.is_empty() {
+            return;
+        }
+        let width = self.kinds.len();
+        let full = std::mem::replace(&mut self.builder, ChunkBuilder::new(width, self.batch_rows.min(1024)));
+        let _ = self.sink.send(ScriptEvent::Rows { result_index: self.index, chunk: Arc::new(full.finish()) }).await;
+    }
+
+    pub(crate) async fn end(&mut self, affected: u64, notes: Vec<String>, error: Option<QueryError>) -> StatementRun {
+        self.flush().await;
+        let summary = match &self.columns {
+            Some(columns) => Some(summary_for_rows(columns, self.rows, self.started)),
+            None if error.is_none() => Some(summary_for_exec(affected, self.started)),
+            None => None,
+        };
+        emit_notes(self.sink, self.index, notes).await;
+        let result = StatementResult {
+            result_index: self.index,
+            statement: self.stmt.into(),
+            summary,
+            error: error.clone(),
+            ..Default::default()
+        };
+        let _ = self.sink.send(ScriptEvent::Result(Box::new(result))).await;
+        StatementRun { sets: 1, error }
     }
 }
 

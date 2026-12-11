@@ -10,8 +10,7 @@ use tiberius::time::{DateTime2, Time};
 use tiberius::{ColumnData, ColumnType};
 
 use crate::ChunkBuilder;
-use crate::display::{push_bytes, push_float, push_float_f32};
-use crate::postgres::MAX_SAFE_INTEGER;
+use crate::display::{MAX_SAFE_INTEGER, push_float, push_float_f32};
 use crate::temporal::Timestamp;
 
 const NANOS_PER_SECOND: i64 = 1_000_000_000;
@@ -35,7 +34,11 @@ pub(crate) fn push(data: &ColumnData<'_>, column: ColumnType, out: &mut ChunkBui
         ColumnData::String(Some(text)) => out.push_text(|s| s.push_str(text)),
         // SQL Server writes them in capitals.
         ColumnData::Guid(Some(id)) => out.push_text(|s| s.push_str(&id.hyphenated().to_string().to_uppercase())),
-        ColumnData::Binary(Some(bytes)) => out.push_text(|s| push_bytes(bytes, s)),
+        // Always hex: binary that happens to be UTF-8 would show as text.
+        ColumnData::Binary(Some(bytes)) => out.push_text(|s| {
+            s.push_str("\\x");
+            s.push_str(&hex::encode(bytes));
+        }),
         ColumnData::Numeric(Some(n)) => out.push_text(|s| push_numeric(*n, s)),
         ColumnData::Xml(Some(xml)) => out.push_text(|s| s.push_str(xml.as_ref().as_ref())),
         ColumnData::DateTime(Some(dt)) => {
@@ -248,6 +251,12 @@ mod tests {
         assert_eq!(shown(ColumnData::Bit(Some(true))), "true");
         assert_eq!(shown(ColumnData::String(Some(Cow::Borrowed("héllo")))), "héllo");
         assert_eq!(shown(ColumnData::Binary(Some(Cow::Borrowed(&[0xde, 0xad, 0xbe, 0xef])))), "\\xdeadbeef");
+        // A rowversion or varbinary that happens to be UTF-8 is still bytes.
+        assert_eq!(
+            shown(ColumnData::Binary(Some(Cow::Borrowed(&[0, 0, 0, 0, 0, 0, 0x07, 0x41])))),
+            "\\x0000000000000741"
+        );
+        assert_eq!(shown(ColumnData::Binary(Some(Cow::Borrowed(b"hi")))), "\\x6869");
         let id = Uuid::parse_str("6f9619ff-8b86-d011-b42d-00c04fc964ff").unwrap();
         assert_eq!(shown(ColumnData::Guid(Some(id))), "6F9619FF-8B86-D011-B42D-00C04FC964FF");
         assert_eq!(shown(ColumnData::Xml(Some(Cow::Owned(XmlData::new("<a/>"))))), "<a/>");

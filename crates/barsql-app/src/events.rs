@@ -11,13 +11,30 @@ use crate::import::ImportResult;
 // them, so its keys come before its rows.
 #[derive(Debug)]
 pub enum RunEvent {
-    Meta { result_index: usize, columns: Arc<[ColumnMeta]>, statement: String, catalog: Arc<[ColumnInfo]> },
-    Rows { result_index: usize, chunk: Arc<ResultChunk> },
+    // `statement_start` as ScriptEvent::Meta's: a result after its statement's first came from the same text.
+    Meta {
+        result_index: usize,
+        statement_start: usize,
+        columns: Arc<[ColumnMeta]>,
+        statement: String,
+        catalog: Arc<[ColumnInfo]>,
+    },
+    Rows {
+        result_index: usize,
+        chunk: Arc<ResultChunk>,
+    },
     // Before or after the statement's Result. `dropped` counts the ones not kept.
-    Messages { result_index: usize, messages: Vec<ServerMessage>, dropped: usize },
+    Messages {
+        result_index: usize,
+        messages: Vec<ServerMessage>,
+        dropped: usize,
+    },
     Result(Box<RunResult>),
     // Ends the run. `error` is a run-level failure, per-statement errors come in Result.
-    Done { result_count: usize, error: Option<QueryError> },
+    Done {
+        result_count: usize,
+        error: Option<QueryError>,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -52,6 +69,8 @@ pub struct ImportDone {
     pub result: Option<ImportResult>,
     pub error: String,
     pub bug: bool,
+    // Beside an error: what landed before it. None after a bug.
+    pub partial: Option<ImportResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +88,6 @@ pub enum AppEvent {
     // Sent when a connection closes under these tabs and rolls back their transactions.
     TransactionsEnded { tab_ids: Vec<String> },
     OpenSqlite { file_path: String, name: String },
-    UpdateAvailable { version: String },
     // Another launch asked for the window.
     Activate,
     // A write to `what` failed. Sent once until one of its writes gets through again.

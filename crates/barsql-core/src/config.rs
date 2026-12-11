@@ -805,7 +805,7 @@ mod tests {
             ..Default::default()
         };
         let base_fp = base.fingerprint();
-        assert_eq!(base.clone().fingerprint(), base_fp);
+        assert_eq!(base.fingerprint(), base_fp);
         type Mutation = (&'static str, fn(&mut SshConfig));
         let mutations: [Mutation; 10] = [
             ("enabled", |s| s.enabled = false),

@@ -26,6 +26,9 @@ const READ_ONLY_PRAGMAS: &[&str] = &[
     "quick_check",
 ];
 
+// Pragmas that write even without an argument.
+const ACTION_PRAGMAS: &[&str] = &["optimize", "incremental_vacuum", "wal_checkpoint"];
+
 const ALLOWED_FIRST_KEYWORDS: &[&str] = &[
     "SELECT",
     "WITH",
@@ -44,17 +47,10 @@ const ALLOWED_FIRST_KEYWORDS: &[&str] = &[
     "RELEASE",
 ];
 
-const DENIED_FIRST_KEYWORDS: &[&str] = &[
-    "INSERT", "UPDATE", "DELETE", "DROP", "CREATE", "ALTER", "TRUNCATE", "MERGE", "REPLACE", "GRANT", "REVOKE", "CALL",
-    "EXEC", "EXECUTE", "VACUUM", "REINDEX", "ATTACH", "DETACH", "COMMENT", "COPY", "CLUSTER", "DISCARD", "DO", "LOCK",
-    "REFRESH",
-];
-
 // Which statements a read-only connection may run, per dialect.
 #[derive(Debug)]
 pub struct ReadOnlyRules {
     pub allowed_first: &'static [&'static str],
-    pub denied_first: &'static [&'static str],
     // Words that make a statement a write wherever they appear. T-SQL statements need no separator, so
     // `SELECT 1 EXEC p` runs the procedure.
     pub denied_anywhere: &'static [&'static str],
@@ -69,12 +65,8 @@ const WRITE_WORDS: &[&str] = &[
 ];
 const WRITES_AFTER_CTE: &[&str] = &["INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE"];
 
-pub static STANDARD: ReadOnlyRules = ReadOnlyRules {
-    allowed_first: ALLOWED_FIRST_KEYWORDS,
-    denied_first: DENIED_FIRST_KEYWORDS,
-    denied_anywhere: &[],
-    qualifier_names: false,
-};
+pub static STANDARD: ReadOnlyRules =
+    ReadOnlyRules { allowed_first: ALLOWED_FIRST_KEYWORDS, denied_anywhere: &[], qualifier_names: false };
 
 pub static TSQL: ReadOnlyRules = ReadOnlyRules {
     allowed_first: &[
@@ -94,7 +86,6 @@ pub static TSQL: ReadOnlyRules = ReadOnlyRules {
         "SAVE",
         "END",
     ],
-    denied_first: DENIED_FIRST_KEYWORDS,
     denied_anywhere: &[
         "EXEC",
         "EXECUTE",
@@ -125,7 +116,6 @@ pub static TSQL: ReadOnlyRules = ReadOnlyRules {
 // right before a `.` as a keyword, so `system.tables` reads.
 pub static CLICKHOUSE: ReadOnlyRules = ReadOnlyRules {
     allowed_first: &["SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "EXISTS", "SET"],
-    denied_first: DENIED_FIRST_KEYWORDS,
     denied_anywhere: &[
         "RENAME", "OPTIMIZE", "SYSTEM", "KILL", "EXCHANGE", "BACKUP", "RESTORE", "UNDROP", "MOVE", "WATCH", "OUTFILE",
     ],
@@ -157,7 +147,7 @@ pub fn is_read_only(driver: &DriverType, sql: &str) -> bool {
     interpretations(driver).iter().all(|lex| {
         statement_chunks(sql, lex).into_iter().all(|chunk| {
             let masked = mask_exact(chunk, lex, true);
-            read_only_words(&masked, lex, rules)
+            read_only_words(&masked, chunk, lex, rules)
         })
     })
 }
@@ -315,11 +305,11 @@ fn word(tok: Option<&(Tok, bool)>) -> Option<&str> {
     }
 }
 
-fn read_only_words(masked: &str, lex: &LexRules, rules: &ReadOnlyRules) -> bool {
+fn read_only_words(masked: &str, raw: &str, lex: &LexRules, rules: &ReadOnlyRules) -> bool {
     let toks = tokens(masked, lex);
     let Some(first) = toks.iter().find(|(t, _)| *t != Tok::Open) else { return true };
     let Tok::Word(first) = &first.0 else { return false };
-    if rules.denied_first.contains(&first.as_str()) || !rules.allowed_first.contains(&first.as_str()) {
+    if !rules.allowed_first.contains(&first.as_str()) {
         return false;
     }
     // A read-write transaction would undo a session the server keeps read-only.
@@ -334,7 +324,7 @@ fn read_only_words(masked: &str, lex: &LexRules, rules: &ReadOnlyRules) -> bool 
     if first == "WITH" && write_after_cte {
         return false;
     }
-    if first == "PRAGMA" && !is_read_only_pragma(masked) {
+    if first == "PRAGMA" && !is_read_only_pragma(masked, raw) {
         return false;
     }
     !writes(&toks, rules)
@@ -365,7 +355,8 @@ fn writes(toks: &[(Tok, bool)], rules: &ReadOnlyRules) -> bool {
         if w == "REPLACE" && word(toks.get(i + 1)) == Some("INTO") {
             return true;
         }
-        selected |= w == "SELECT";
+        // MySQL's `TABLE t` reads like a SELECT, so it takes INTO OUTFILE too.
+        selected |= w == "SELECT" || w == "TABLE";
     }
     false
 }
@@ -374,43 +365,100 @@ fn writes(toks: &[(Tok, bool)], rules: &ReadOnlyRules) -> bool {
 // subquery doesn't count. After a WITH list the statement's verb is the word after a closing parenthesis.
 pub fn unbounded_writes(driver: &DriverType, sql: &str) -> Vec<&'static str> {
     let lex = Dialect::for_driver(driver).lex;
-    statement_chunks(sql, &lex)
-        .into_iter()
-        .filter_map(|chunk| {
-            let toks = tokens(&mask_exact(chunk, &lex, true), &lex);
-            let mut depth = 0usize;
-            let mut verb: Option<&'static str> = None;
-            let mut first = true;
-            let mut after_close = false;
-            let mut with = false;
-            for (tok, _) in &toks {
-                match tok {
-                    Tok::Open => depth += 1,
-                    Tok::Close => depth = depth.saturating_sub(1),
-                    Tok::Word(w) if depth == 0 => {
-                        let w = w.as_str();
-                        if verb.is_none() && (first || (with && after_close)) {
-                            with |= first && w == "WITH";
-                            verb = match w {
-                                "UPDATE" => Some("UPDATE"),
-                                "DELETE" => Some("DELETE"),
-                                "WITH" => None,
-                                _ if with => None,
-                                _ => return None,
-                            };
-                        } else if verb.is_some() && w == "WHERE" {
-                            return None;
-                        }
-                        first = false;
+    let starts: &[&str] = if driver.dialect() == Some(SqlDialect::TSql) { TSQL_STATEMENT_STARTS } else { &[] };
+    let mut out = Vec::new();
+    for chunk in statement_chunks(sql, &lex) {
+        let toks = tokens(&mask_exact(chunk, &lex, true), &lex);
+        let mut depth = 0usize;
+        let mut verb: Option<&'static str> = None;
+        let mut first = true;
+        let mut after_close = false;
+        let mut with = false;
+        // Past this statement's verb, or it isn't an UPDATE or DELETE.
+        let mut done = false;
+        let mut set = false;
+        let mut cases = 0usize;
+        let mut previous = "";
+        for (tok, _) in &toks {
+            match tok {
+                Tok::Open => depth += 1,
+                Tok::Close => depth = depth.saturating_sub(1),
+                Tok::Word(w) if depth == 0 => {
+                    let w = w.as_str();
+                    let in_case = cases > 0 && matches!(w, "ELSE" | "END");
+                    cases = match w {
+                        "CASE" => cases + 1,
+                        "END" => cases.saturating_sub(1),
+                        _ => cases,
+                    };
+                    let clause = (verb == Some("UPDATE") && w == "SET" && !set)
+                        || (matches!(w, "UPDATE" | "DELETE") && matches!(previous, "FOR" | "THEN"));
+                    set |= verb == Some("UPDATE") && w == "SET";
+                    previous = w;
+                    // T-SQL needs no separator, so its next statement starts at its first keyword.
+                    if !first && !in_case && !clause && starts.contains(&w) && !(with && after_close && verb.is_none())
+                    {
+                        out.extend(verb.take());
+                        (first, with, done, set) = (true, false, false, false);
                     }
-                    _ => {}
+                    if done {
+                        continue;
+                    }
+                    if verb.is_none() && (first || (with && after_close)) {
+                        with |= first && w == "WITH";
+                        verb = match w {
+                            "UPDATE" => Some("UPDATE"),
+                            "DELETE" => Some("DELETE"),
+                            _ => None,
+                        };
+                        done = verb.is_none() && !with;
+                    } else if verb.is_some() && w == "WHERE" {
+                        (verb, done) = (None, true);
+                    }
+                    first = false;
                 }
-                after_close = depth == 0 && *tok == Tok::Close;
+                _ => {}
             }
-            verb
-        })
-        .collect()
+            after_close = depth == 0 && *tok == Tok::Close;
+        }
+        out.extend(verb);
+    }
+    out
 }
+
+// Keywords that begin a T-SQL statement. WITH is left out: it's a table hint inside one, and a CTE needs a `;`.
+const TSQL_STATEMENT_STARTS: &[&str] = &[
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "MERGE",
+    "SET",
+    "IF",
+    "ELSE",
+    "WHILE",
+    "BEGIN",
+    "END",
+    "DECLARE",
+    "PRINT",
+    "EXEC",
+    "EXECUTE",
+    "RETURN",
+    "RAISERROR",
+    "THROW",
+    "WAITFOR",
+    "TRUNCATE",
+    "CREATE",
+    "DROP",
+    "ALTER",
+    "GOTO",
+    "BREAK",
+    "CONTINUE",
+    "USE",
+    "COMMIT",
+    "ROLLBACK",
+    "SAVE",
+];
 
 // Transaction control. MCP mode refuses it: it could commit a preview, or begin read-write on a read-only session.
 pub fn controls_transactions(driver: &DriverType, sql: &str) -> bool {
@@ -455,8 +503,12 @@ fn tsql_controls(words: &[&str]) -> bool {
 }
 
 // With an argument only an inspection pragma reads. A quoted name is masked away, so it counts as a write.
-fn is_read_only_pragma(masked: &str) -> bool {
-    let Some(argument) = masked.find(['=', '(']) else { return true };
+// Without one only an action pragma writes, looked for in `raw` so quoting can't hide it.
+fn is_read_only_pragma(masked: &str, raw: &str) -> bool {
+    let Some(argument) = masked.find(['=', '(']) else {
+        let raw = raw.to_ascii_lowercase();
+        return !ACTION_PRAGMAS.iter().any(|name| raw.contains(name));
+    };
     let name = masked[..argument].trim_end().rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next();
     name.is_some_and(|name| READ_ONLY_PRAGMAS.contains(&name.to_ascii_lowercase().as_str()))
 }
@@ -497,6 +549,39 @@ mod tests {
             ("an upsert", DriverType::Postgres, "INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET a = 2", &[]),
             ("T-SQL top", DriverType::SqlServer, "DELETE TOP (10) FROM t", &["DELETE"]),
             ("ClickHouse mutation", DriverType::ClickHouse, "ALTER TABLE t DELETE WHERE 1", &[]),
+            ("T-SQL after a SET", DriverType::SqlServer, "SET NOCOUNT ON\nDELETE FROM orders", &["DELETE"]),
+            (
+                "T-SQL under an IF",
+                DriverType::SqlServer,
+                "IF EXISTS (SELECT 1 FROM t WHERE a = 1) DELETE FROM t",
+                &["DELETE"],
+            ),
+            (
+                "T-SQL statements in a row",
+                DriverType::SqlServer,
+                "DELETE FROM a WHERE x = 1 UPDATE b SET c = 1 SELECT * FROM d WHERE e = 1",
+                &["UPDATE"],
+            ),
+            (
+                "T-SQL CASE in a SET",
+                DriverType::SqlServer,
+                "UPDATE t SET a = CASE WHEN b = 1 THEN 2 ELSE 3 END WHERE id = 1",
+                &[],
+            ),
+            ("T-SQL table hint", DriverType::SqlServer, "DELETE FROM t WITH (TABLOCK) WHERE id = 1", &[]),
+            (
+                "T-SQL MERGE",
+                DriverType::SqlServer,
+                "MERGE t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = s.a WHEN NOT MATCHED BY SOURCE THEN DELETE",
+                &[],
+            ),
+            ("T-SQL cursor", DriverType::SqlServer, "DECLARE c CURSOR FOR SELECT a FROM t FOR UPDATE OF a", &[]),
+            (
+                "T-SQL block",
+                DriverType::SqlServer,
+                "BEGIN TRY DELETE FROM t END TRY BEGIN CATCH END CATCH",
+                &["DELETE"],
+            ),
         ];
         for (name, driver, sql, want) in cases {
             assert_eq!(unbounded_writes(driver, sql), *want, "{name}");
@@ -578,6 +663,11 @@ mod tests {
             ("PRAGMA incremental_vacuum(10)", false),
             ("PRAGMA main.table_info(users)", true),
             ("PRAGMA main.query_only = 0", false),
+            ("PRAGMA optimize", false),
+            ("PRAGMA main.incremental_vacuum", false),
+            ("PRAGMA WAL_CHECKPOINT", false),
+            (r#"PRAGMA "optimize""#, false),
+            ("PRAGMA integrity_check", true),
         ];
         for (sql, want) in cases {
             assert_eq!(ro(sql), want, "{sql}");
@@ -600,6 +690,14 @@ mod tests {
             }
             assert!(is_read_only(&driver, r#"PRAGMA table_info("users")"#), "{driver:?}");
             assert!(is_read_only(&driver, r#"PRAGMA "query_only""#), "{driver:?}");
+        }
+    }
+
+    #[test]
+    fn sqlite_dollar_parameters_cannot_hide_a_write() {
+        for driver in [DriverType::Sqlite, DriverType::Turso] {
+            assert!(!is_read_only(&driver, "SELECT $a$; DELETE FROM t; SELECT $a$"), "{driver:?}");
+            assert!(is_read_only(&driver, "SELECT * FROM t WHERE id = $id"), "{driver:?}");
         }
     }
 
@@ -651,6 +749,9 @@ mod tests {
             ("SELECT * INTO t2 FROM t1", false),
             ("SELECT a, b INTO t2 FROM t1", false),
             ("SELECT * FROM t INTO OUTFILE '/tmp/x'", false),
+            ("TABLE t INTO OUTFILE '/tmp/x'", false),
+            ("TABLE t INTO DUMPFILE '/tmp/x'", false),
+            ("TABLE t ORDER BY a LIMIT 5", true),
             ("SELECT REPLACE(name, 'a', 'b') FROM t", true),
             ("REPLACE INTO t (a) VALUES (1)", false),
             ("EXPLAIN REPLACE INTO t (a) VALUES (1)", false),

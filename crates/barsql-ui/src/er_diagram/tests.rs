@@ -1,17 +1,20 @@
 // GPUI tests of the diagram view, built from tables in memory.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use barsql_core::{ColumnInfo, ConnectionConfig};
 use gpui_kit::component::Root;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::{
-    AppContext as _, Bounds, Entity, Modifiers, MouseButton, PinchEvent, Pixels, Point, ScrollDelta, ScrollEvent,
-    TestAppContext, TouchPhase, VisualTestContext, point, px, size,
+    App, AppContext as _, Bounds, Context, Entity, InteractiveElement as _, IntoElement, Modifiers, MouseButton,
+    ParentElement as _, PinchEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent, Styled as _, TestAppContext,
+    TouchPhase, VisualTestContext, Window, div, point, px, size,
 };
 
-use super::layout::BODY_PAD;
+use super::layout::{BODY_PAD, BOX_W};
 use super::{ErDiagram, MAX_TABLES, zoom};
+use crate::file_dialogs::Stub;
 use crate::test_support::Env;
 
 type Tables = Vec<(String, Vec<ColumnInfo>)>;
@@ -54,6 +57,17 @@ fn big() -> Tables {
 struct Opened(Rc<RefCell<Vec<String>>>);
 
 fn diagram(cx: &mut TestAppContext, tables: Tables) -> (Entity<ErDiagram>, Opened, &mut VisualTestContext) {
+    let (view, opened, cx) = loading(cx);
+    view.update(cx, |view, cx| view.set_tables(tables.len(), tables, cx));
+    // The first frame measures the viewport, and the next one fits to it.
+    for _ in 0..3 {
+        draw(cx);
+    }
+    (view, opened, cx)
+}
+
+// A diagram whose tables haven't arrived.
+fn loading(cx: &mut TestAppContext) -> (Entity<ErDiagram>, Opened, &mut VisualTestContext) {
     Env::new(cx);
     let opened = Rc::new(RefCell::new(Vec::new()));
     let slot = Rc::new(RefCell::new(None));
@@ -68,11 +82,6 @@ fn diagram(cx: &mut TestAppContext, tables: Tables) -> (Entity<ErDiagram>, Opene
     let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
     cx.simulate_resize(size(px(1200.), px(800.)));
     let view = slot.borrow_mut().take().unwrap();
-    view.update(cx, |view, _| view.set_tables(tables.len(), tables));
-    // The first frame measures the viewport, and the next one fits to it.
-    for _ in 0..3 {
-        draw(cx);
-    }
     (view, Opened(opened), cx)
 }
 
@@ -139,7 +148,7 @@ fn the_toolbar_keeps_its_hint_behind_a_help_button(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_narrow_toolbar_keeps_its_buttons_and_room_to_search(cx: &mut TestAppContext) {
     let (view, _, cx) = diagram(cx, small());
-    view.update(cx, |view, _| view.set_tables(MAX_TABLES + 140, small()));
+    view.update(cx, |view, cx| view.set_tables(MAX_TABLES + 140, small(), cx));
     cx.simulate_resize(size(px(500.), px(600.)));
     let bar = bounds(cx, "er-toolbar");
     for button in ["er-keys-only", "er-zoom-out", "er-zoom-reset", "er-zoom-in", "er-fit", "er-help"] {
@@ -205,14 +214,19 @@ fn a_zoomed_in_diagram_scrolls_up_to_its_top(cx: &mut TestAppContext) {
     let (area, rem) = (bounds(cx, "er-diagram"), cx.update(|window, _| window.rem_size()));
     let content = view.read_with(cx, |view, _| view.viewport.content(rem, view.viewport.zoom));
     assert!(content.height > area.size.height * 1.5, "{content:?} overflows {area:?}");
-    let tables = ["er-table-0", "er-table-1", "er-table-2", "er-table-3"].map(|table| bounds(cx, table));
+    // Boxes far below the view aren't built; tags, the highest, is.
+    draw(cx);
+    let tables: Vec<_> = ["er-table-0", "er-table-1", "er-table-2", "er-table-3"]
+        .iter()
+        .filter_map(|table| cx.debug_bounds(table))
+        .collect();
     let top = tables.iter().map(|table| table.top()).fold(area.bottom(), |a, b| a.min(b));
     assert!(top >= area.top(), "the first tables start at {top:?}, above the view's top {:?}", area.top());
     let expected = view.read_with(cx, |view, _| {
-        let at = view.layout.boxes[0];
+        let at = view.layout.boxes[3];
         view.viewport.in_window((at.x, at.y), rem)
     });
-    let drawn = tables[0].origin;
+    let drawn = bounds(cx, "er-table-3").origin;
     assert!((drawn - expected).x.abs() < px(1.) && (drawn - expected).y.abs() < px(1.), "{drawn:?}, not {expected:?}");
 }
 
@@ -282,6 +296,98 @@ fn a_drag_pans_without_picking_the_table_it_started_on(cx: &mut TestAppContext) 
     assert_eq!(view.read_with(cx, |view, _| view.selected), None);
 }
 
+struct Pair(Entity<ErDiagram>, Entity<ErDiagram>);
+
+impl Render for Pair {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let half = |view: &Entity<ErDiagram>| div().flex_1().min_w_0().h_full().child(view.clone());
+        div().flex().size_full().child(half(&self.0)).child(half(&self.1))
+    }
+}
+
+// Every canvas hears every pan, so one that panned before mustn't follow another's.
+#[gpui_kit::test]
+fn a_pan_moves_only_its_own_canvas(cx: &mut TestAppContext) {
+    Env::new(cx);
+    let slot = Rc::new(RefCell::new(None));
+    let out = slot.clone();
+    let window = cx.add_window(move |window, cx| {
+        let open = |id: &str, window: &mut Window, cx: &mut App| {
+            let on_open: super::OnOpen = Rc::new(|_, _, _| {});
+            let connection = ConnectionConfig { id: "c".into(), ..Default::default() };
+            cx.new(|cx| ErDiagram::new(id.into(), connection, "main".into(), on_open, window, cx))
+        };
+        let (left, right) = (open("left", window, cx), open("right", window, cx));
+        *out.borrow_mut() = Some((left.clone(), right.clone()));
+        let pair = cx.new(|_| Pair(left, right));
+        Root::new(pair, window, cx)
+    });
+    let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+    cx.simulate_resize(size(px(1600.), px(800.)));
+    let (left, right) = slot.borrow_mut().take().unwrap();
+    for view in [&left, &right] {
+        view.update(cx, |view, cx| view.set_tables(big().len(), big(), cx));
+    }
+    for _ in 0..3 {
+        draw(cx);
+    }
+    let pan = |view: &Entity<ErDiagram>, cx: &mut VisualTestContext| {
+        let start = view.read_with(cx, |view, _| view.viewport.scroll.bounds().center());
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        for step in 1..=5 {
+            let at = start - point(px(20. * step as f32), px(10. * step as f32));
+            cx.simulate_mouse_move(at, MouseButton::Left, Modifiers::none());
+        }
+        cx.simulate_mouse_up(start - point(px(100.), px(50.)), MouseButton::Left, Modifiers::none());
+        draw(cx);
+    };
+    let first = offset(&right, cx);
+    pan(&right, cx);
+    let (still, before) = (offset(&right, cx), offset(&left, cx));
+    assert_ne!(still, first, "the right canvas panned");
+    pan(&left, cx);
+    assert_ne!(offset(&left, cx), before, "the left canvas follows the pointer");
+    assert_eq!(offset(&right, cx), still, "the right one stays put");
+}
+
+// A menu or dialog drawn over the bottom right corner.
+struct Covered(Entity<ErDiagram>);
+
+impl Render for Covered {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let cover = div().absolute().right_0().bottom_0().w(px(400.)).h(px(300.)).occlude();
+        div().relative().size_full().child(self.0.clone()).child(cover)
+    }
+}
+
+#[gpui_kit::test]
+fn command_wheel_over_a_menu_on_the_canvas_doesnt_zoom_it(cx: &mut TestAppContext) {
+    Env::new(cx);
+    let slot = Rc::new(RefCell::new(None));
+    let out = slot.clone();
+    let window = cx.add_window(move |window, cx| {
+        let on_open: super::OnOpen = Rc::new(|_, _, _| {});
+        let connection = ConnectionConfig { id: "c".into(), ..Default::default() };
+        let view = cx.new(|cx| ErDiagram::new("er".into(), connection, "main".into(), on_open, window, cx));
+        *out.borrow_mut() = Some(view.clone());
+        let covered = cx.new(|_| Covered(view));
+        Root::new(covered, window, cx)
+    });
+    let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    let view = slot.borrow_mut().take().unwrap();
+    view.update(cx, |view, cx| view.set_tables(small().len(), small(), cx));
+    for _ in 0..3 {
+        draw(cx);
+    }
+    let area = bounds(cx, "er-diagram");
+    let ctrl = Modifiers { control: true, ..Modifiers::none() };
+    wheel(cx, area.bottom_right() - point(px(100.), px(100.)), 120., ctrl);
+    assert_eq!(zoom_of(&view, cx), 1., "the cover takes the wheel");
+    wheel(cx, area.center() - point(px(200.), px(0.)), 120., ctrl);
+    assert!(zoom_of(&view, cx) > 1., "beside it the canvas zooms");
+}
+
 #[gpui_kit::test]
 fn hovering_previews_a_tables_keys_and_a_click_keeps_them(cx: &mut TestAppContext) {
     let (view, opened, cx) = diagram(cx, small());
@@ -348,4 +454,82 @@ fn search_picks_the_best_match_and_enter_steps_through_the_rest(cx: &mut TestApp
     cx.simulate_keystrokes("shift-enter shift-enter");
     draw(cx);
     assert_eq!(picked(cx).0, Some(19), "back past the first wraps to the last");
+}
+
+// Only boxes near the view are built, every box in it is, and one scrolled to comes in.
+#[gpui_kit::test]
+fn only_the_boxes_near_the_view_are_built(cx: &mut TestAppContext) {
+    let (view, _, cx) = diagram(cx, big());
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.viewport.zoom_to(zoom::MAX, None, window.rem_size());
+            view.viewport.scroll.set_offset(point(px(0.), px(0.)));
+            cx.notify();
+        })
+    });
+    let (area, rem) = (bounds(cx, "er-diagram"), cx.update(|window, _| window.rem_size()));
+    let table = |ix: usize| -> &'static str { format!("er-table-{ix}").leak() };
+    let in_view: Vec<bool> = view.read_with(cx, |view, _| {
+        let corner = |x: f32, y: f32| view.viewport.in_window((x, y), rem);
+        let boxes = &view.layout.boxes;
+        boxes
+            .iter()
+            .map(|at| Bounds::from_corners(corner(at.x, at.y), corner(at.x + BOX_W, at.y + at.h)))
+            .map(|b| b.intersects(&area))
+            .collect()
+    });
+    let built: Vec<bool> = (0..in_view.len()).map(|ix| cx.debug_bounds(table(ix)).is_some()).collect();
+    for (ix, (&shown, &built)) in in_view.iter().zip(&built).enumerate() {
+        assert!(!shown || built, "box {ix} is in view but not built");
+    }
+    let count = built.iter().filter(|&&b| b).count();
+    assert!(count > 0 && count * 4 < in_view.len(), "{count} of {} boxes built", in_view.len());
+    let far = (0..in_view.len()).rev().find(|&ix| !built[ix]).unwrap();
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.centre_on(far, window);
+            cx.notify();
+        })
+    });
+    assert!(bounds(cx, table(far)).intersects(&area), "the far box comes into view");
+}
+
+#[gpui_kit::test]
+fn an_svg_is_built_only_once_a_path_is_picked(cx: &mut TestAppContext) {
+    let _env = Env::new(cx);
+    let built = Rc::new(Cell::new(0));
+    let save = |to: Option<PathBuf>, cx: &mut TestAppContext| {
+        let built = built.clone();
+        cx.update(|cx| {
+            cx.set_global(Stub(to));
+            let build = move |_: &App| {
+                built.set(built.get() + 1);
+                Some("<svg/>".to_string())
+            };
+            super::save_svg("main", build, cx);
+        });
+        cx.run_until_parked();
+    };
+    save(None, cx);
+    assert_eq!(built.get(), 0, "cancelled, so nothing is built");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.svg");
+    save(Some(path.clone()), cx);
+    assert_eq!((built.get(), std::fs::read_to_string(&path).unwrap().as_str()), (1, "<svg/>"));
+}
+
+#[gpui_kit::test]
+fn a_search_typed_while_loading_runs_when_the_tables_arrive(cx: &mut TestAppContext) {
+    let (view, _, cx) = loading(cx);
+    click(cx, "er-search");
+    cx.simulate_input("t01");
+    draw(cx);
+    assert!(cx.debug_bounds("er-matches").is_none(), "no \"No matches\" while loading");
+    view.update(cx, |view, cx| view.set_tables(big().len(), big(), cx));
+    draw(cx);
+    let picked = view.read_with(cx, |view, _| (view.selected, view.search.matches.len()));
+    assert_eq!(picked, (Some(10), 10));
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+    assert_eq!(view.read_with(cx, |view, _| view.selected), Some(11), "Enter steps on");
 }
