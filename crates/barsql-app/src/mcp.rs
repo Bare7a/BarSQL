@@ -562,7 +562,9 @@ impl Rows {
             path.strip_prefix("//").filter(|rest| rest.starts_with('/')).unwrap_or(path)
         });
         let name = database_name(cfg);
-        let mut paths: Vec<String> = [std::path::absolute(file).unwrap_or_default(), PathBuf::from(file)]
+        // SQLite names the file with its links resolved, such as macOS's /private/var for /var.
+        let resolved = dunce::canonicalize(file).unwrap_or_default();
+        let mut paths: Vec<String> = [resolved, std::path::absolute(file).unwrap_or_default(), PathBuf::from(file)]
             .iter()
             .map(|path| path.to_string_lossy().into_owned())
             .filter(|path| !path.is_empty() && *path != name)
