@@ -56,7 +56,7 @@ pub(crate) fn referencing_keys(src: &mut dyn LiteSource, table: &str) -> Result<
 pub(crate) fn tables(src: &mut dyn LiteSource) -> Result<Vec<TableInfo>, QueryError> {
     let rows = src.query(
         "SELECT type, name FROM sqlite_master
-        WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%'
+        WHERE type IN ('table','view') AND lower(substr(name, 1, 7)) <> 'sqlite_'
         ORDER BY name",
         &[],
     )?;
@@ -117,13 +117,18 @@ struct IndexEntry {
     origin: String,
     // Expression parts have no name and are left out.
     columns: Vec<String>,
+    partial: bool,
+    expression: bool,
+    sql: String,
 }
 
+// In pragma_index_list order.
 fn index_entries(src: &mut dyn LiteSource, table: &str) -> Result<Vec<IndexEntry>, QueryError> {
     let rows = src.query(
-        "SELECT il.name, il.\"unique\", il.origin, ii.name
+        "SELECT il.name, il.\"unique\", il.origin, il.partial, ii.name, ii.cid, m.sql
         FROM pragma_index_list(?1) il
         LEFT JOIN pragma_index_info(il.name) ii
+        LEFT JOIN sqlite_master m ON m.type = 'index' AND m.name = il.name
         ORDER BY il.seq, ii.seqno",
         &[text(table)],
     )?;
@@ -131,13 +136,59 @@ fn index_entries(src: &mut dyn LiteSource, table: &str) -> Result<Vec<IndexEntry
     for r in &rows.rows {
         let name = r.text(0);
         if out.last().is_none_or(|e| e.name != name) {
-            out.push(IndexEntry { name, unique: r.int(1) == 1, origin: r.text(2), columns: Vec::new() });
+            out.push(IndexEntry {
+                name,
+                unique: r.int(1) == 1,
+                origin: r.text(2),
+                columns: Vec::new(),
+                partial: r.int(3) == 1,
+                expression: false,
+                sql: r.text(6),
+            });
         }
-        if let (Some(entry), Some(column)) = (out.last_mut(), r.opt_text(3)) {
-            entry.columns.push(column);
+        let entry = out.last_mut().expect("pushed");
+        match r.opt_text(4) {
+            Some(column) => entry.columns.push(column),
+            None if r.int(5) == -2 => entry.expression = true,
+            None => {}
         }
     }
     Ok(out)
+}
+
+struct ForeignKeyEntry {
+    ref_table: String,
+    columns: Vec<String>,
+    // Empty when the key references the target's primary key implicitly.
+    ref_columns: Vec<String>,
+    on_update: String,
+    on_delete: String,
+}
+
+fn foreign_key_entries(src: &mut dyn LiteSource, table: &str) -> Result<Vec<ForeignKeyEntry>, QueryError> {
+    let rows = src.query(
+        "SELECT id, \"table\", \"from\", \"to\", on_update, on_delete FROM pragma_foreign_key_list(?1) ORDER BY id, seq",
+        &[text(table)],
+    )?;
+    let mut out: Vec<(i64, ForeignKeyEntry)> = Vec::new();
+    for r in &rows.rows {
+        if out.last().is_none_or(|(id, _)| *id != r.int(0)) {
+            let key = ForeignKeyEntry {
+                ref_table: r.text(1),
+                columns: Vec::new(),
+                ref_columns: Vec::new(),
+                on_update: r.text(4),
+                on_delete: r.text(5),
+            };
+            out.push((r.int(0), key));
+        }
+        let key = &mut out.last_mut().expect("pushed").1;
+        key.columns.push(r.text(2));
+        if let Some(to) = r.opt_text(3) {
+            key.ref_columns.push(to);
+        }
+    }
+    Ok(out.into_iter().map(|(_, key)| key).collect())
 }
 
 fn index_info(entry: IndexEntry, table: &str) -> IndexInfo {
@@ -179,31 +230,15 @@ pub(crate) fn constraints(src: &mut dyn LiteSource, table: &str) -> Result<Vec<C
             ..Default::default()
         });
     }
-    let rows = src.query(
-        "SELECT id, \"table\", \"from\", \"to\" FROM pragma_foreign_key_list(?1) ORDER BY id, seq",
-        &[text(table)],
-    )?;
-    let mut fks: Vec<(i64, ConstraintInfo)> = Vec::new();
-    for r in &rows.rows {
-        let id = r.int(0);
-        if fks.last().is_none_or(|(last, _)| *last != id) {
-            let fk = ConstraintInfo {
-                schema: "main".into(),
-                table: table.to_string(),
-                kind: "FOREIGN KEY".into(),
-                ref_table: r.text(1),
-                ..Default::default()
-            };
-            fks.push((id, fk));
-        }
-        let entry = &mut fks.last_mut().expect("pushed").1;
-        entry.columns.push(r.text(2));
-        // NULL when the key references the target's primary key implicitly.
-        if let Some(to) = r.opt_text(3) {
-            entry.ref_columns.push(to);
-        }
-    }
-    out.extend(fks.into_iter().map(|(_, c)| c));
+    out.extend(foreign_key_entries(src, table)?.into_iter().map(|key| ConstraintInfo {
+        schema: "main".into(),
+        table: table.to_string(),
+        kind: "FOREIGN KEY".into(),
+        columns: key.columns,
+        ref_table: key.ref_table,
+        ref_columns: key.ref_columns,
+        ..Default::default()
+    }));
     Ok(out)
 }
 
@@ -249,56 +284,34 @@ pub(crate) fn structure(src: &mut dyn LiteSource, table: &str) -> Result<TableSt
     let primary_key = (!keys.is_empty())
         .then(|| PrimaryKey { name: String::new(), columns: keys.into_iter().map(|(_, column)| column).collect() });
 
-    let listed = src.query(
-        "SELECT il.name, il.\"unique\", il.origin, il.partial, ii.name, ii.cid, m.sql
-        FROM pragma_index_list(?1) il
-        LEFT JOIN pragma_index_info(il.name) ii
-        LEFT JOIN sqlite_master m ON m.type = 'index' AND m.name = il.name
-        ORDER BY il.name, ii.seqno",
-        &[text(table)],
-    )?;
-    let mut indexes: Vec<StructIndex> = Vec::new();
-    for r in listed.rows.iter().filter(|r| r.text(2) != "pk") {
-        let name = r.text(0);
-        if indexes.last().is_none_or(|index| index.name != name) {
-            indexes.push(StructIndex {
-                name: name.clone(),
-                unique: r.int(1) == 1,
-                constraint: r.text(2) == "u",
-                definition: if r.int(3) == 1 { r.text(6) } else { String::new() },
-                ..Default::default()
-            });
-        }
-        let index = indexes.last_mut().expect("pushed");
-        match r.opt_text(4) {
-            Some(column) => index.columns.push(column),
+    let mut entries = index_entries(src, table)?;
+    // The structure editor lists indexes by name.
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    let indexes: Vec<StructIndex> = entries
+        .into_iter()
+        .filter(|e| e.origin != "pk")
+        .map(|e| StructIndex {
+            constraint: e.origin == "u",
+            unique: e.unique,
             // An expression part has no column, so the index is shown as written.
-            None if r.int(5) == -2 => index.definition = r.text(6),
-            None => {}
-        }
-    }
+            definition: if e.partial || e.expression { e.sql } else { String::new() },
+            name: e.name,
+            columns: e.columns,
+            ..Default::default()
+        })
+        .collect();
 
-    let keyed = src.query(
-        "SELECT id, \"table\", \"from\", \"to\", on_update, on_delete FROM pragma_foreign_key_list(?1) ORDER BY id, seq",
-        &[text(table)],
-    )?;
-    let mut foreign_keys: Vec<(i64, ForeignKey)> = Vec::new();
-    for r in &keyed.rows {
-        if foreign_keys.last().is_none_or(|(id, _)| *id != r.int(0)) {
-            let key = ForeignKey {
-                ref_table: r.text(1),
-                on_update: RefAction::parse(&r.text(4)),
-                on_delete: RefAction::parse(&r.text(5)),
-                ..Default::default()
-            };
-            foreign_keys.push((r.int(0), key));
-        }
-        let key = &mut foreign_keys.last_mut().expect("pushed").1;
-        key.columns.push(r.text(2));
-        if let Some(to) = r.opt_text(3) {
-            key.ref_columns.push(to);
-        }
-    }
+    let foreign_keys: Vec<ForeignKey> = foreign_key_entries(src, table)?
+        .into_iter()
+        .map(|key| ForeignKey {
+            ref_table: key.ref_table,
+            columns: key.columns,
+            ref_columns: key.ref_columns,
+            on_update: RefAction::parse(&key.on_update),
+            on_delete: RefAction::parse(&key.on_delete),
+            ..Default::default()
+        })
+        .collect();
 
     let checks = enum_values::ddl_checks(&create_sql, &LITE)
         .into_iter()
@@ -319,7 +332,7 @@ pub(crate) fn structure(src: &mut dyn LiteSource, table: &str) -> Result<TableSt
         columns,
         primary_key,
         indexes,
-        foreign_keys: foreign_keys.into_iter().map(|(_, key)| key).collect(),
+        foreign_keys,
         checks,
         create_sql,
         dependents,
@@ -486,16 +499,54 @@ pub(crate) fn parse_trigger_head(ddl: &str) -> (String, String) {
     let Some(caps) = TRIGGER_HEAD.captures(ddl) else {
         return (String::new(), String::new());
     };
-    let head = barsql_sql::to_upper(&caps[1].split_whitespace().collect::<Vec<_>>().join(" "));
-    let timing = if head.contains("INSTEAD OF") {
-        "INSTEAD OF"
-    } else if head.contains("AFTER") {
-        "AFTER"
-    } else {
-        "BEFORE"
+    let words: Vec<String> = after_name(&caps[1]).split_whitespace().map(barsql_sql::to_upper).collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let (timing, rest) = match words.as_slice() {
+        ["INSTEAD", "OF", rest @ ..] => ("INSTEAD OF", rest),
+        ["AFTER", rest @ ..] => ("AFTER", rest),
+        ["BEFORE", rest @ ..] => ("BEFORE", rest),
+        rest => ("BEFORE", rest),
     };
-    let event = ["INSERT", "UPDATE", "DELETE"].into_iter().find(|ev| head.contains(ev)).unwrap_or_default();
+    let event = match rest.first() {
+        Some(&ev @ ("INSERT" | "UPDATE" | "DELETE")) => ev,
+        _ => "",
+    };
     (timing.into(), event.into())
+}
+
+// Skips the trigger's possibly quoted, possibly schema-qualified name.
+fn after_name(head: &str) -> &str {
+    let mut rest = head.trim_start();
+    loop {
+        let close = match rest.chars().next() {
+            Some('[') => Some(']'),
+            Some(quote @ ('"' | '`' | '\'')) => Some(quote),
+            _ => None,
+        };
+        let end = match close {
+            Some(close) => {
+                let mut end = rest.len();
+                let mut chars = rest.char_indices().skip(1).peekable();
+                while let Some((ix, c)) = chars.next() {
+                    if c == close {
+                        if close != ']' && chars.peek().is_some_and(|&(_, next)| next == close) {
+                            chars.next();
+                            continue;
+                        }
+                        end = ix + c.len_utf8();
+                        break;
+                    }
+                }
+                end
+            }
+            None => rest.find(|c: char| c.is_whitespace() || c == '.').unwrap_or(rest.len()),
+        };
+        rest = &rest[end..];
+        match rest.trim_start().strip_prefix('.') {
+            Some(next) => rest = next.trim_start(),
+            None => return rest,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -508,6 +559,10 @@ mod tests {
             ("CREATE TRIGGER t AFTER INSERT ON x BEGIN SELECT 1; END", ("AFTER", "INSERT")),
             ("create temp trigger if not exists t instead of update of a on v begin end", ("INSTEAD OF", "UPDATE")),
             ("CREATE TRIGGER t DELETE ON x BEGIN END", ("BEFORE", "DELETE")),
+            ("CREATE TRIGGER insert_audit AFTER DELETE ON x BEGIN END", ("AFTER", "DELETE")),
+            ("CREATE TRIGGER \"after insert\" DELETE ON x BEGIN END", ("BEFORE", "DELETE")),
+            ("CREATE TRIGGER main.[instead of] BEFORE INSERT ON x BEGIN END", ("BEFORE", "INSERT")),
+            ("CREATE TRIGGER `a``b` UPDATE OF deleted_at, after_x ON x BEGIN END", ("BEFORE", "UPDATE")),
             ("not a trigger", ("", "")),
         ];
         for (ddl, (timing, event)) in cases {

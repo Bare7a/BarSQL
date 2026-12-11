@@ -159,6 +159,10 @@ choose_install() {
   if [ "$arch" != amd64 ] || [ -n "$portable" ]; then
     return 0
   fi
+  if [ -f "${XDG_DATA_HOME:-$HOME/.local/share}/barsql/BarSQL" ]; then
+    say "BarSQL is installed in your home folder, so this updates that copy."
+    return 0
+  fi
   if usr_read_only; then
     say "/usr is read-only here, so BarSQL goes in your home folder."
     return 0

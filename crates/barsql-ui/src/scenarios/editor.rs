@@ -496,6 +496,8 @@ fn the_status_bar_names_the_connection_and_its_engine(cx: &mut TestAppContext) {
     let mut app = open(cx);
     // Seeding the test database connected it, and the tree's first load would connect it again.
     app.wait_schema();
+    // The functions and round-trip loads that follow it connect too.
+    app.wait_background();
     app.env.runtime.block_on(app.env.bar.disconnect(&app.connection.id));
     let connection = |app: &mut Driver| {
         let shown = app.status_bar().connection.expect("a connection");
@@ -516,6 +518,7 @@ fn the_status_bar_names_the_server_version(cx: &mut TestAppContext) {
     let connected = shown(&mut app);
     assert!(connected.product.as_deref().is_some_and(|p| p.starts_with("SQLite 3.")), "{:?}", connected.product);
     assert!(connected.details.iter().any(|d| matches!(d, Detail::Address(path) if path.ends_with("ui.db"))));
+    app.wait_background();
     app.env.runtime.block_on(app.env.bar.disconnect(&app.connection.id));
     assert_eq!(shown(&mut app).product, None);
 }
@@ -607,6 +610,7 @@ fn a_tabs_menu_pins_closes_its_neighbours_and_duplicates(cx: &mut TestAppContext
     // Close, Close all.
     app.context_menu("editor-tab-1", 1);
     assert_eq!(app.titles().len(), 1, "the pinned tab stays");
+    let _ = app.env.bar.flush_editor_session();
     let session = app.env.bar.editor_session();
     assert!(session.tabs[0].pinned, "the pin is saved");
     // Close, Reopen closed tab, Unpin tab, then Duplicate.
@@ -654,11 +658,16 @@ fn open_tabs_that_cannot_be_saved_say_so_once(cx: &mut TestAppContext) {
     let mut app = open(cx);
     app.connect();
     app.set_sql("");
-    // Typing saves after a second's pause, and opening a tab saves at once.
+    // Typing saves after a second's pause, and opening a tab saves at once, both off the UI thread.
+    let landed = |app: &mut Driver| {
+        let _ = app.env.bar.flush_editor_session();
+        app.cx.run_until_parked();
+    };
     let edit = |app: &mut Driver, text: &str| {
         app.type_text(text);
         app.cx.executor().advance_clock(Duration::from_secs(1));
         app.cx.run_until_parked();
+        landed(app);
     };
     app.env.block_writes("editor_session.json");
     edit(&mut app, "1");
@@ -666,6 +675,7 @@ fn open_tabs_that_cannot_be_saved_say_so_once(cx: &mut TestAppContext) {
     assert!(shown.len() == 1 && shown[0].starts_with("Open tabs could not be saved"), "{shown:?}");
     edit(&mut app, "2");
     app.click("new-tab");
+    landed(&mut app);
     assert_eq!(app.error_toasts().len(), 1, "once while saving keeps failing");
     app.env.unblock_writes("editor_session.json");
     edit(&mut app, "3");
@@ -673,6 +683,7 @@ fn open_tabs_that_cannot_be_saved_say_so_once(cx: &mut TestAppContext) {
     assert_eq!(saved, ["12", "3"], "the next change saves what failed before");
     app.env.block_writes("editor_session.json");
     app.click("new-tab");
+    landed(&mut app);
     assert_eq!(app.error_toasts().len(), 2, "again once a save got through in between");
 }
 
@@ -998,6 +1009,20 @@ fn the_suggestion_list_takes_the_arrow_keys_and_enter(cx: &mut TestAppContext) {
     suggest(&mut app, "SELECT * FROM ac_", "ac_parent");
     app.click("query-editor");
     assert!(suggestions(&mut app).is_empty(), "a click in the editor closed the list");
+}
+
+// As in VS Code, undoing a suggestion puts the caret back after the word, so the next key doesn't replace it.
+#[gpui_kit::test]
+fn undoing_a_suggestion_leaves_the_typed_word_unselected(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    app.connect();
+    suggest(&mut app, "SEL", "SELECT");
+    app.keys("tab");
+    assert_ne!(app.sql(), "SEL");
+    app.keys("mod-z");
+    assert_eq!(app.sql(), "SEL");
+    let tab = app.tab();
+    assert_eq!(app.cx.update(|_, cx| tab.read(cx).editor().read(cx).selected_range()), 3..3);
 }
 
 // After overlay_scrollbars, the bar shows while the pointer is over the editor, and typing there keeps it.

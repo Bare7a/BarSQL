@@ -145,10 +145,8 @@ impl BarApp {
         req: BackupRequest,
         progress: async_channel::Sender<usize>,
     ) -> Result<BackupOutcome, QueryError> {
-        let (job_id, cancel) = self.inner.jobs.start(job, connection_id);
-        let result = self.write_backup(connection_id, &req, &cancel, &progress).await;
-        self.inner.jobs.end(job, job_id);
-        result
+        let job = self.inner.jobs.start(job, connection_id);
+        self.write_backup(connection_id, &req, &job.cancel, &progress).await
     }
 
     async fn write_backup(

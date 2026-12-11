@@ -3,6 +3,7 @@ use gpui_kit::component::Theme;
 use gpui_kit::{Bounds, Hsla, PathBuilder, Pixels, Window, point, px};
 
 use super::layout::Spot;
+use super::zoom::Rect;
 use crate::theme;
 
 // What a line has where it meets a box. Lit, a One is an arrowhead.
@@ -49,6 +50,18 @@ impl Link {
         let reach = reach(apart(start, end));
         let curve = [start, along(start, a_out, reach), along(end, b_out, reach), end];
         Self { from: a, to: b, curve, out: (a_out, b_out), marks }
+    }
+
+    // Room for it, its marks and its stroke at any zoom: a curve stays inside its control points.
+    pub fn rect(&self) -> Rect {
+        let spots = [self.from, self.to].into_iter().chain(self.curve);
+        let grow = FOOT + 1.;
+        spots.fold(Rect { left: f32::MAX, top: f32::MAX, right: f32::MIN, bottom: f32::MIN }, |r, (x, y)| Rect {
+            left: r.left.min(x - grow),
+            top: r.top.min(y - grow),
+            right: r.right.max(x + grow),
+            bottom: r.bottom.max(y + grow),
+        })
     }
 
     pub fn middle(&self) -> Spot {
@@ -155,6 +168,18 @@ mod tests {
         }
         let bar = Link::new(((0., 0.), (1., 0.)), ((5., 0.), (-1., 0.)), (Mark::None, Mark::One), |_| 1.);
         assert_eq!((bar.ends(false).0.len(), bar.ends(true).1.len()), (1, 1), "a bar, or lit an arrowhead");
+    }
+
+    // Culling by its room never drops a part that draws: the marks and the curve's furthest point lie inside it.
+    #[test]
+    fn a_links_room_holds_its_marks_and_curve() {
+        let link = Link::new(((0., 0.), (1., 0.)), ((10., 5.), (-1., 0.)), (Mark::Many, Mark::One), |d| d * 0.75);
+        let room = link.rect();
+        let (strokes, heads) = link.ends(true);
+        let spots = strokes.iter().flat_map(|(a, b)| [*a, *b]).chain(heads.iter().flatten().copied());
+        for (x, y) in spots.chain([link.middle()]) {
+            assert!(room.left < x && x < room.right && room.top < y && y < room.bottom, "{x}, {y} outside {room:?}");
+        }
     }
 
     // The curve meets a mark where its prongs meet or its head's back is, so the line runs through the middle.

@@ -119,7 +119,7 @@ jobs:
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       # A tag can only use its own caches and master's, so only master saves one.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release
           save-if: ${{ github.ref == 'refs/heads/master' }}
@@ -138,14 +138,19 @@ jobs:
         if: matrix.target == 'linux'
         run: |
           set -euo pipefail
+          case "$(uname -m)" in
+            x86_64) sha256=c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d ;;
+            aarch64) sha256=620095110d693282b8ebeb244a95b5e911cf8f65f76c88b4b47d16ae6346fcff ;;
+          esac
           curl -fsSL -o "$RUNNER_TEMP/linuxdeploy" \
-            "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-$(uname -m).AppImage"
+            "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-$(uname -m).AppImage"
+          echo "$sha256  $RUNNER_TEMP/linuxdeploy" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/linuxdeploy"
           echo "LINUXDEPLOY=$RUNNER_TEMP/linuxdeploy" >> "$GITHUB_ENV"
 
       - name: Install NSIS
         if: matrix.target == 'windows'
-        uses: negrutiu/nsis-install@v3
+        uses: negrutiu/nsis-install@9c575d44c2938a43e38a305caeb403de90303c60 # v3
 
       # The README promises a notarized Mac app, so a release here can't go out without these secrets. A fork or a
       # build-only run without them signs the app ad-hoc and skips notarization.
@@ -307,7 +312,7 @@ jobs:
         with:
           subject-path: dist/*
 
-      - uses: softprops/action-gh-release@v3
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ needs.version.outputs.tag }}
           target_commitish: ${{ github.sha }}
@@ -340,13 +345,19 @@ jobs:
           set -euo pipefail
           sums="$(gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --output -)"
           digest() { awk -v file="$1" '$2 == file { print $1 }' <<<"$sums"; }
-          sed -e "s/@VERSION@/$VERSION/" \
-            -e "s/@SHA256_ARM64@/$(digest BarSQL-darwin-arm64.zip)/" \
-            -e "s/@SHA256_AMD64@/$(digest BarSQL-darwin-amd64.zip)/" \
+          arm64="$(digest BarSQL-darwin-arm64.zip)"
+          amd64="$(digest BarSQL-darwin-amd64.zip)"
+          if [ -z "$arm64" ] || [ -z "$amd64" ]; then
+            echo "::error::SHA256SUMS lacks BarSQL-darwin-arm64.zip or BarSQL-darwin-amd64.zip."
+            exit 1
+          fi
+          mkdir -p tap/Casks
+          sed -e "s/@VERSION@/$VERSION/" -e "s/@SHA256_ARM64@/$arm64/" -e "s/@SHA256_AMD64@/$amd64/" \
             packaging/homebrew/barsql.rb > tap/Casks/barsql.rb
           cd tap
-          git diff --quiet || git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            commit -am "barsql $VERSION"
+          git add Casks/barsql.rb
+          git diff --cached --quiet || git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "barsql $VERSION"
           git push
 
   # github.token can't push to another repository, so the bucket takes a deploy key too.

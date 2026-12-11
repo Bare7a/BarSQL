@@ -187,6 +187,29 @@ fn config_problem(config: &ConnectionConfig, cx: &App) -> Option<SharedString> {
     })
 }
 
+// Fields left over from another engine, secrets among them, aren't saved.
+fn drop_hidden_fields(config: &mut ConnectionConfig) {
+    let caps = config.driver.capabilities();
+    if caps.location != Location::LocalFile {
+        config.file_path.clear();
+    }
+    if caps.location != Location::Url {
+        config.url.clear();
+        config.auth_token.clear();
+    }
+    if caps.location != Location::Network {
+        for field in [&mut config.host, &mut config.database, &mut config.username, &mut config.password] {
+            field.clear();
+        }
+    }
+    if !caps.ssh_tunnel {
+        config.ssh = SshConfig::default();
+    }
+    if !caps.extensions {
+        config.extensions = ExtensionsConfig::default();
+    }
+}
+
 fn input(
     value: String,
     placeholder: SharedString,
@@ -289,7 +312,7 @@ impl ConnectionForm {
                 window,
                 cx,
             ),
-            ssh_known_hosts: input(ssh.known_hosts.clone(), paths.ssh_known_hosts.clone().into(), false, window, cx),
+            ssh_known_hosts: input(ssh.known_hosts.clone(), paths.ssh_known_hosts.into(), false, window, cx),
         };
         Self {
             driver: config.driver.clone(),
@@ -586,6 +609,7 @@ impl ConnectionForm {
             return;
         }
         let mut config = self.config(cx);
+        drop_hidden_fields(&mut config);
         let problem = match config.name.trim().is_empty() {
             true => Some(t(cx, "connection.nameRequired")),
             false => config_problem(&config, cx),
@@ -637,8 +661,8 @@ impl ConnectionForm {
     fn browse(&mut self, target: Browse, window: &mut Window, cx: &mut Context<Self>) {
         let pick = match target {
             Browse::Sqlite => file_dialogs::pick_sqlite_file(cx),
-            Browse::SshKey => file_dialogs::pick_ssh_file("Select SSH private key", cx),
-            Browse::KnownHosts => file_dialogs::pick_ssh_file("Select known_hosts file", cx),
+            Browse::SshKey => file_dialogs::pick_ssh_file(&t(cx, "dialog.pickSshKey"), cx),
+            Browse::KnownHosts => file_dialogs::pick_ssh_file(&t(cx, "dialog.pickKnownHosts"), cx),
         };
         cx.spawn_in(window, async move |this, cx| {
             let Some(path) = pick.await else { return };
@@ -796,22 +820,50 @@ fn labelled(selector: &'static str, input: Input) -> Stateful<Div> {
 
 impl Render for ConnectionForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let f = &self.fields;
-        let driver_copy = copy(&self.driver);
+        let driver_select = self.driver_select(window, cx);
+        let behaviour = self.behaviour_section(cx);
+        let mut body = modal::body()
+            .child(
+                form::group(
+                    t(cx, "connection.name"),
+                    labelled("conn-name", form::input(&self.fields.name, window, cx)),
+                    cx,
+                )
+                .capture_action(cx.listener(Self::paste_into_name)),
+            )
+            .child(form::group(t(cx, "connection.driver"), driver_select, cx));
+        body = match self.driver.capabilities().location {
+            Location::LocalFile => self.file_fields(body, window, cx),
+            Location::Url => self.url_fields(body, window, cx),
+            _ => self.server_fields(body, window, cx),
+        };
+        let body = body
+            .child(behaviour)
+            .child(self.mcp_section(cx))
+            .children(self.error.clone().map(|error| form::error(error, cx)));
+        modal::scroll_content().child(modal::scroll_body(body)).child(self.footer(cx))
+    }
+}
+
+impl ConnectionForm {
+    fn driver_select(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let drivers = DriverType::KNOWN
             .iter()
             .filter(|d| d.is_supported())
             .map(|d| (d.as_str().to_string().into(), t(cx, copy(d).label), Some(engine_icon(d))))
             .collect();
-        let driver_select = self.select(
+        self.select(
             "conn-driver",
             self.driver.to_string().into(),
             drivers,
             |form, value, window, cx| form.set_driver(DriverType::parse(&value), window, cx),
             window,
             cx,
-        );
+        )
+    }
+
+    fn behaviour_section(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme().clone();
         let swatches = h_flex().flex_wrap().gap(rems(0.462)).children(COLORS.iter().map(|color| {
             let selected = self.color == *color;
             let value = color.to_string();
@@ -854,6 +906,105 @@ impl Render for ConnectionForm {
             |form| form.confirm_changes = !form.confirm_changes,
             cx,
         );
+        form::section(cx).child(read_only).child(confirm_changes).child(form::group(
+            t(cx, "connection.tabColor"),
+            swatches,
+            cx,
+        ))
+    }
+
+    fn file_fields(&self, body: Div, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let file_row = self.browse_row(&self.fields.file_path, "browse-sqlite", Browse::Sqlite, window, cx);
+        let body = body.child(form::group(t(cx, "connection.file"), file_row, cx));
+        match self.driver.capabilities().extensions {
+            true => body.child(self.extensions_section(cx)),
+            false => body,
+        }
+    }
+
+    fn url_fields(&self, body: Div, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let f = &self.fields;
+        body.child(form::group(t(cx, "connection.url"), labelled("conn-url", form::input(&f.url, window, cx)), cx))
+            .child(
+                form::group(
+                    t(cx, "connection.authToken"),
+                    labelled("conn-auth-token", form::input(&f.auth_token, window, cx).mask_toggle()),
+                    cx,
+                )
+                .child(form::hint(t(cx, "connection.authTokenHint"), cx)),
+            )
+            .child(form::group(t(cx, "connection.sslMode"), self.ssl_select(window, cx), cx))
+            .child(self.ssh_section(window, cx))
+            .child(form::hint(t(cx, "connection.sshUrlHint"), cx))
+    }
+
+    fn server_fields(&self, body: Div, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let f = &self.fields;
+        let driver_copy = copy(&self.driver);
+        let ssl_select = self.ssl_select(window, cx);
+        let database_hint = driver_copy.database_hint;
+        let all_databases = self.driver.capabilities().all_databases.then(|| {
+            self.toggle(
+                "conn-all-databases",
+                self.show_all_databases,
+                "connection.showAllDatabases",
+                "connection.showAllDatabasesHint",
+                |form| form.show_all_databases = !form.show_all_databases,
+                cx,
+            )
+        });
+        let database_label = match all_databases.is_some() && self.show_all_databases {
+            true => "connection.defaultDatabase",
+            false => "connection.databaseName",
+        };
+        let schema_label = driver_copy.schema_label;
+        body.child(form::row(
+            form::group(t(cx, "connection.host"), labelled("conn-host", form::input(&f.host, window, cx)), cx),
+            form::group(t(cx, "connection.port"), labelled("conn-port", form::input(&f.port, window, cx)), cx),
+        ))
+        .when(self.driver == DriverType::SqlServer, |el| {
+            el.child(
+                form::group(
+                    t(cx, "connection.instance"),
+                    labelled("conn-instance", form::input(&f.instance, window, cx)),
+                    cx,
+                )
+                .child(form::hint(t(cx, "connection.instanceHint"), cx)),
+            )
+        })
+        .child(
+            form::group(
+                t(cx, database_label),
+                h_flex()
+                    .gap(rems(0.615))
+                    .child(labelled("conn-database", form::input(&f.database, window, cx)).flex_1())
+                    .child(self.database_picker(cx)),
+                cx,
+            )
+            .child(form::hint(t(cx, database_hint), cx)),
+        )
+        .children(all_databases)
+        .child(form::row(
+            form::group(
+                t(cx, "connection.username"),
+                labelled("conn-username", form::input(&f.username, window, cx)),
+                cx,
+            ),
+            form::group(
+                t(cx, "connection.password"),
+                labelled("conn-password", form::input(&f.password, window, cx).mask_toggle()),
+                cx,
+            ),
+        ))
+        .child(form::row(
+            form::group(t(cx, "connection.sslMode"), ssl_select, cx),
+            form::group(t(cx, schema_label), form::input(&f.schema, window, cx), cx)
+                .when_some(driver_copy.schema_hint, |el, hint| el.child(form::hint(t(cx, hint), cx))),
+        ))
+        .child(self.ssh_section(window, cx))
+    }
+
+    fn footer(&self, cx: &mut Context<Self>) -> Div {
         let location = self.driver.capabilities().location;
         let url_buttons = h_flex()
             .flex_1()
@@ -871,141 +1022,39 @@ impl Render for ConnectionForm {
                         .on_click(cx.listener(|form, _, _, cx| form.copy_url(cx))),
                 )
             });
-        let mut body = modal::body()
-            .child(
-                form::group(t(cx, "connection.name"), labelled("conn-name", form::input(&f.name, window, cx)), cx)
-                    .capture_action(cx.listener(Self::paste_into_name)),
-            )
-            .child(form::group(t(cx, "connection.driver"), driver_select, cx));
-        let behaviour = form::section(cx).child(read_only).child(confirm_changes).child(form::group(
-            t(cx, "connection.tabColor"),
-            swatches,
-            cx,
-        ));
-        if location == Location::LocalFile {
-            let file_row = self.browse_row(&f.file_path, "browse-sqlite", Browse::Sqlite, window, cx);
-            body = body.child(form::group(t(cx, "connection.file"), file_row, cx));
-            if self.driver.capabilities().extensions {
-                body = body.child(self.extensions_section(cx));
-            }
-        } else if location == Location::Url {
-            body = body
-                .child(form::group(t(cx, "connection.url"), labelled("conn-url", form::input(&f.url, window, cx)), cx))
-                .child(
-                    form::group(
-                        t(cx, "connection.authToken"),
-                        labelled("conn-auth-token", form::input(&f.auth_token, window, cx).mask_toggle()),
-                        cx,
-                    )
-                    .child(form::hint(t(cx, "connection.authTokenHint"), cx)),
-                )
-                .child(form::group(t(cx, "connection.sslMode"), self.ssl_select(window, cx), cx))
-                .child(self.ssh_section(window, cx))
-                .child(form::hint(t(cx, "connection.sshUrlHint"), cx));
-        } else {
-            let ssl_select = self.ssl_select(window, cx);
-            let database_hint = driver_copy.database_hint;
-            let all_databases = self.driver.capabilities().all_databases.then(|| {
-                self.toggle(
-                    "conn-all-databases",
-                    self.show_all_databases,
-                    "connection.showAllDatabases",
-                    "connection.showAllDatabasesHint",
-                    |form| form.show_all_databases = !form.show_all_databases,
-                    cx,
-                )
-            });
-            let database_label = match all_databases.is_some() && self.show_all_databases {
-                true => "connection.defaultDatabase",
-                false => "connection.databaseName",
-            };
-            let schema_label = driver_copy.schema_label;
-            body = body
-                .child(form::row(
-                    form::group(t(cx, "connection.host"), labelled("conn-host", form::input(&f.host, window, cx)), cx),
-                    form::group(t(cx, "connection.port"), labelled("conn-port", form::input(&f.port, window, cx)), cx),
-                ))
-                .when(self.driver == DriverType::SqlServer, |el| {
-                    el.child(
-                        form::group(
-                            t(cx, "connection.instance"),
-                            labelled("conn-instance", form::input(&f.instance, window, cx)),
-                            cx,
-                        )
-                        .child(form::hint(t(cx, "connection.instanceHint"), cx)),
-                    )
-                })
-                .child(
-                    form::group(
-                        t(cx, database_label),
-                        h_flex()
-                            .gap(rems(0.615))
-                            .child(labelled("conn-database", form::input(&f.database, window, cx)).flex_1())
-                            .child(self.database_picker(cx)),
-                        cx,
-                    )
-                    .child(form::hint(t(cx, database_hint), cx)),
-                )
-                .children(all_databases)
-                .child(form::row(
-                    form::group(
-                        t(cx, "connection.username"),
-                        labelled("conn-username", form::input(&f.username, window, cx)),
-                        cx,
-                    ),
-                    form::group(
-                        t(cx, "connection.password"),
-                        labelled("conn-password", form::input(&f.password, window, cx).mask_toggle()),
-                        cx,
-                    ),
-                ))
-                .child(form::row(
-                    form::group(t(cx, "connection.sslMode"), ssl_select, cx),
-                    form::group(t(cx, schema_label), form::input(&f.schema, window, cx), cx)
-                        .when_some(driver_copy.schema_hint, |el, hint| el.child(form::hint(t(cx, hint), cx))),
-                ))
-                .child(self.ssh_section(window, cx));
-        }
-        let body = body
-            .child(behaviour)
-            .child(self.mcp_section(cx))
-            .children(self.error.clone().map(|error| form::error(error, cx)));
         let (testing, busy) = (self.testing, self.busy());
-        modal::scroll_content().child(modal::scroll_body(body)).child(
-            modal::footer(cx)
-                .child(url_buttons)
-                .child(
-                    Button::new("connection-cancel")
-                        .large()
-                        .label(t(cx, "common.cancel"))
-                        .on_click(|_, window, cx| window.close_dialog(cx)),
-                )
-                .child(
-                    Button::new("connection-test")
-                        .debug_selector(|| "connection-test".into())
-                        .map(|button| match testing {
-                            true => button
-                                .large_with_spinner(t(cx, "common.test"))
-                                .accessibility_label(t(cx, "common.testing")),
-                            false => button.large().label(t(cx, "common.test")),
-                        })
-                        .disabled(busy)
-                        .on_click(cx.listener(|form, _, window, cx| form.test(window, cx))),
-                )
-                .child(
-                    Button::new("connection-save")
-                        .large()
-                        .debug_selector(|| "connection-save".into())
-                        .primary()
-                        .label(t(cx, "common.save"))
-                        .disabled(busy)
-                        .on_click(cx.listener(|form, _, window, cx| form.save(window, cx))),
-                ),
-        )
+        modal::footer(cx)
+            .child(url_buttons)
+            .child(
+                Button::new("connection-cancel")
+                    .large()
+                    .label(t(cx, "common.cancel"))
+                    .disabled(self.saving)
+                    .on_click(|_, window, cx| window.close_dialog(cx)),
+            )
+            .child(
+                Button::new("connection-test")
+                    .debug_selector(|| "connection-test".into())
+                    .map(|button| match testing {
+                        true => {
+                            button.large_with_spinner(t(cx, "common.test")).accessibility_label(t(cx, "common.testing"))
+                        }
+                        false => button.large().label(t(cx, "common.test")),
+                    })
+                    .disabled(busy)
+                    .on_click(cx.listener(|form, _, window, cx| form.test(window, cx))),
+            )
+            .child(
+                Button::new("connection-save")
+                    .large()
+                    .debug_selector(|| "connection-save".into())
+                    .primary()
+                    .label(t(cx, "common.save"))
+                    .disabled(busy)
+                    .on_click(cx.listener(|form, _, window, cx| form.save(window, cx))),
+            )
     }
-}
 
-impl ConnectionForm {
     fn ssl_select(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let ssl = self
             .driver
@@ -1222,7 +1271,7 @@ impl ConnectionForm {
         let selector = format!("conn-extension-{ix}");
         h_flex()
             .id(SharedString::from(selector.clone()))
-            .debug_selector(move || selector.clone())
+            .debug_selector(move || selector)
             .h(rems(1.846))
             .px(rems(0.462))
             .gap(rems(0.615))
@@ -1310,12 +1359,18 @@ pub fn open(
     window.open_dialog(cx, move |dialog, window, cx| {
         let title = t(cx, if editing { "connection.editTitle" } else { "connection.newTitle" });
         let entry = form.clone();
-        Modal::new("connection", title).size(modal::Size::Rem(WIDTH)).build(dialog, form.clone(), window, cx).on_ok(
-            move |_, window, cx| {
+        // Closing mid-save would skip the sidebar and schema reloads that follow it.
+        let saving = form.read(cx).saving;
+        Modal::new("connection", title)
+            .size(modal::Size::Rem(WIDTH))
+            .closable(!saving)
+            .build(dialog, form.clone(), window, cx)
+            .keyboard(!saving)
+            .overlay_closable(!saving)
+            .on_ok(move |_, window, cx| {
                 entry.update(cx, |form, cx| form.save(window, cx));
                 false
-            },
-        )
+            })
     });
     window.defer(cx, move |window, cx| name.update(cx, |state, cx| state.focus(window, cx)));
     handle
@@ -1705,7 +1760,7 @@ mod tests {
     #[gpui_kit::test]
     fn editing_keeps_the_id_folder_and_unknown_fields(cx: &mut TestAppContext) {
         let env = Env::new(cx);
-        let mut original = env.connection.clone();
+        let mut original = env.connection;
         original.folder_id = "f1".into();
         original.extra.insert("futureField".into(), serde_json::json!(true));
         let cx = window(cx);
@@ -1788,7 +1843,7 @@ mod tests {
     fn picked_extensions_are_listed_removed_and_saved(cx: &mut TestAppContext) {
         let env = Env::new(cx);
         let cx = window(cx);
-        let (form, saved) = open_form(Some(env.connection.clone()), cx);
+        let (form, saved) = open_form(Some(env.connection), cx);
         form.update(cx, |form, _| form.extensions_enabled = true);
         for path in ["/x/crsqlite.dylib", "/x/vec0.dylib", "/x/crsqlite.dylib"] {
             cx.update(|_, cx| cx.set_global(Stub(Some(path.into()))));
@@ -1831,7 +1886,7 @@ mod tests {
         let cx = window(cx);
         let missing = ExtensionFile { path: "/nowhere/crsqlite.dylib".into(), ..Default::default() };
         let extensions = ExtensionsConfig { enabled: true, files: vec![missing], ..Default::default() };
-        let (form, _) = open_form(Some(ConnectionConfig { extensions, ..env.connection.clone() }), cx);
+        let (form, _) = open_form(Some(ConnectionConfig { extensions, ..env.connection }), cx);
         form.update_in(cx, |form, window, cx| form.test(window, cx));
         settle(cx, |cx| cx.update(|_, cx| !form.read(cx).testing));
         let failed = cx.update(|_, cx| form.read(cx).failed_extension.clone());
@@ -1956,7 +2011,7 @@ mod tests {
     fn sharing_with_ai_assistants_offers_the_setup_and_is_saved(cx: &mut TestAppContext) {
         let env = Env::new(cx);
         let cx = window(cx);
-        let (form, saved) = open_form(Some(env.connection.clone()), cx);
+        let (form, saved) = open_form(Some(env.connection), cx);
         let click = |selector: &'static str, cx: &mut VisualTestContext| {
             cx.update(|window, cx| window.draw(cx).clear(cx));
             let at = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is not drawn")).center();
@@ -1983,6 +2038,64 @@ mod tests {
         form.update_in(cx, |form, window, cx| form.save(window, cx));
         settle(cx, |_| !saved.borrow().is_empty());
         assert!(!saved.borrow()[0].mcp_changes);
+    }
+
+    #[gpui_kit::test]
+    fn fields_the_engine_hides_are_not_saved(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let cx = window(cx);
+        let (form, saved) = open_form(None, cx);
+        fill(&form, |f| &f.name, "Notes", cx);
+        form.update_in(cx, |form, window, cx| form.set_driver(DriverType::Postgres, window, cx));
+        fill(&form, |f| &f.host, "db.prod", cx);
+        fill(&form, |f| &f.database, "shop", cx);
+        fill(&form, |f| &f.password, "secret", cx);
+        fill(&form, |f| &f.ssh_password, "tunnel", cx);
+        form.update_in(cx, |form, window, cx| form.set_driver(DriverType::Turso, window, cx));
+        fill(&form, |f| &f.auth_token, "token", cx);
+        form.update_in(cx, |form, window, cx| form.set_driver(DriverType::Sqlite, window, cx));
+        fill(&form, |f| &f.file_path, "/tmp/notes.db", cx);
+        form.update_in(cx, |form, window, cx| form.save(window, cx));
+        settle(cx, |_| !saved.borrow().is_empty());
+        let stored = saved.borrow()[0].clone();
+        assert_eq!(stored.file_path, "/tmp/notes.db");
+        let hidden = [&stored.host, &stored.database, &stored.username, &stored.password, &stored.auth_token];
+        assert!(hidden.iter().all(|value| value.is_empty()), "{stored:?}");
+        assert_eq!(stored.ssh, barsql_core::SshConfig::default());
+
+        let (form, saved) = open_form(None, cx);
+        fill(&form, |f| &f.name, "Edge", cx);
+        fill(&form, |f| &f.file_path, "/tmp/edge.db", cx);
+        form.update(cx, |form, _| form.extensions_enabled = true);
+        form.update_in(cx, |form, window, cx| form.set_driver(DriverType::Turso, window, cx));
+        fill(&form, |f| &f.url, "libsql://edge.turso.io", cx);
+        fill(&form, |f| &f.auth_token, "token", cx);
+        form.update_in(cx, |form, window, cx| form.save(window, cx));
+        settle(cx, |_| !saved.borrow().is_empty());
+        let stored = saved.borrow()[0].clone();
+        assert_eq!((stored.url.as_str(), stored.auth_token.as_str()), ("libsql://edge.turso.io", "token"));
+        assert!(stored.file_path.is_empty() && stored.host.is_empty() && !stored.extensions.enabled, "{stored:?}");
+    }
+
+    #[gpui_kit::test]
+    fn a_save_in_flight_keeps_the_dialog_open(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let cx = window(cx);
+        let (form, _) = open_form(None, cx);
+        let set_saving = |saving: bool, cx: &mut VisualTestContext| {
+            form.update(cx, |form, cx| {
+                form.saving = saving;
+                cx.notify();
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        set_saving(true, cx);
+        assert!(cx.debug_bounds("modal-close").is_none(), "no close button");
+        cx.simulate_keystrokes("escape");
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)), "Escape waits for the save");
+        set_saving(false, cx);
+        cx.simulate_keystrokes("escape");
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
     }
 
     #[test]

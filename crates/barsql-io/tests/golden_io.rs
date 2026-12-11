@@ -3,7 +3,6 @@ use std::path::PathBuf;
 
 use barsql_core::DriverType;
 use barsql_db::Cell;
-use barsql_io::export::resolve_columns;
 use barsql_io::{CsvOptions, EXPORT_FORMATS, csv_values, export_to_string, new_reader, preview_file};
 use serde_json::{Value as Json, json};
 
@@ -125,7 +124,9 @@ fn export_formats_match_the_fixtures() {
             None => ((0..columns.len()).collect(), (0..rows.len()).collect()),
             Some(subset) => {
                 let wanted: Vec<String> = serde_json::from_value(subset["columns"].clone()).unwrap();
-                (resolve_columns(&columns, &wanted), serde_json::from_value(subset["rowIndices"].clone()).unwrap())
+                // A duplicated name resolves to its first column.
+                let cols = wanted.iter().filter_map(|w| columns.iter().position(|c| c == w)).collect();
+                (cols, serde_json::from_value(subset["rowIndices"].clone()).unwrap())
             }
         };
         let names: Vec<String> = cols.iter().map(|&c| columns[c].clone()).collect();

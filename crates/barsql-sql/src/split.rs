@@ -1,10 +1,10 @@
 use std::ops::Range;
 
-use barsql_core::DriverType;
+use barsql_core::{DriverType, SqlDialect};
 
 use crate::lex::LexRules;
 use crate::lex::boundary::{Boundary, Mode, boundaries};
-use crate::lex::prim::{block_comment_end, dash_comment_at, hash_comment_at, line_comment_end};
+use crate::lex::prim::skip_trivia;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Statement<'a> {
@@ -18,10 +18,11 @@ pub struct Statement<'a> {
 // at the trimmed statement in `sql`. T-SQL splits only at GO lines, since variables live for the whole batch.
 pub fn split_statements<'a>(driver: &DriverType, sql: &'a str) -> Vec<Statement<'a>> {
     let rules = LexRules::for_driver(Some(driver));
+    let trivia = trivia_rules(Some(driver), &rules);
     let mut out = Vec::new();
     let mut push = |start: usize, end: usize, repeat: u32| {
         let chunk = &sql[start..end];
-        if has_code(chunk.as_bytes(), &rules) {
+        if has_code(chunk, &trivia) {
             let lead = chunk.len() - chunk.trim_start().len();
             let text = chunk.trim();
             out.push(Statement { text, range: start + lead..start + lead + text.len(), repeat });
@@ -48,7 +49,7 @@ pub fn split_statements<'a>(driver: &DriverType, sql: &'a str) -> Vec<Statement<
     out
 }
 
-// A batch followed by `GO n` appears n times.
+// A batch followed by `GO n` appears n times. Test harnesses only: runs use `repeat` instead of copies.
 pub fn split_statement_texts(driver: &DriverType, sql: &str) -> Vec<String> {
     split_statements(driver, sql)
         .into_iter()
@@ -56,23 +57,18 @@ pub fn split_statement_texts(driver: &DriverType, sql: &str) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn has_code(s: &[u8], rules: &LexRules) -> bool {
-    let n = s.len();
-    let mut i = 0;
-    while i < n {
-        if matches!(s[i], b' ' | b'\t' | b'\n' | b'\r') {
-            i += 1;
-        } else if dash_comment_at(s, i, rules.dash_needs_space) {
-            i = line_comment_end(s, i + 2).unwrap_or(n);
-        } else if hash_comment_at(s, i, rules.hash_comments) {
-            i = line_comment_end(s, i + 1).unwrap_or(n);
-        } else if s[i] == b'/' && s.get(i + 1) == Some(&b'*') {
-            i = block_comment_end(s, i, rules.nested_block_comments).unwrap_or(n);
-        } else {
-            return true;
-        }
-    }
-    false
+// The shared rules read /*! … */ as code everywhere to be cautious, but only MySQL and MariaDB run it.
+pub(crate) fn runs_exec_comments(driver: Option<&DriverType>, rules: &LexRules) -> bool {
+    rules.exec_comments && driver.and_then(DriverType::dialect).is_none_or(|dialect| dialect == SqlDialect::MySql)
+}
+
+// `rules` with /*! … */ read as code only where the server runs it, for skipping comments.
+pub(crate) fn trivia_rules(driver: Option<&DriverType>, rules: &LexRules) -> LexRules {
+    LexRules { exec_comments: runs_exec_comments(driver, rules), ..*rules }
+}
+
+fn has_code(s: &str, trivia: &LexRules) -> bool {
+    skip_trivia(s, 0, trivia) < s.len()
 }
 
 #[cfg(test)]
@@ -237,6 +233,52 @@ mod tests {
         ];
         for (name, driver, sql, want) in cases {
             assert_eq!(split(driver.clone(), sql), *want, "{name}");
+        }
+    }
+
+    #[test]
+    fn mysql_executable_comments_are_sent() {
+        let dump = [
+            "/*!40014 SET @OLD_FOREIGN_KEY_CHECKS=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */",
+            "/*!40101 SET SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */",
+            "/*!50001 CREATE ALGORITHM=UNDEFINED */\n/*!50001 VIEW `v` AS select 1 AS `a` */",
+            "/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`%`*/ /*!50003 TRIGGER t BEFORE INSERT ON x FOR EACH ROW SET NEW.a = 1 */",
+            "/*M!100100 SET @@session.sql_mode = 'STRICT' */",
+        ];
+        let sql = format!("/* note */;\n{};\n-- done\n", dump.join(";\n"));
+        assert_eq!(split(DriverType::MySql, &sql), dump);
+        assert_eq!(split(DriverType::Postgres, "/*! SET a = 1 */; SELECT 1"), ["SELECT 1"]);
+        assert_eq!(split(DriverType::Sqlite, "/*!40101 SET a = 1 */;"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn unicode_space_chunks_are_not_sent() {
+        assert_eq!(
+            split(DriverType::Postgres, "SELECT 1;\u{a0}\u{feff};\u{3000}-- x\n;SELECT 2"),
+            ["SELECT 1", "SELECT 2"]
+        );
+    }
+
+    #[test]
+    fn huge_go_counts_are_not_expanded() {
+        assert_eq!(split(DriverType::SqlServer, "SELECT 1\nGO 3\n").len(), 3);
+        let stmts = split_statements(&DriverType::SqlServer, "SELECT 1\nGO 100000000\n");
+        assert_eq!(stmts.iter().map(|s| (s.text, s.repeat)).collect::<Vec<_>>(), [("SELECT 1", 100_000_000)]);
+    }
+
+    #[test]
+    fn postgres_keeps_semicolons_inside_parentheses() {
+        let rule = "CREATE RULE r AS ON INSERT TO t DO ALSO (INSERT INTO a VALUES (1); INSERT INTO b VALUES (2));";
+        assert_eq!(split(DriverType::Postgres, &format!("{rule}\nSELECT 1")), [rule.trim_end_matches(';'), "SELECT 1"]);
+        assert_eq!(split(DriverType::Postgres, "SELECT ')'; SELECT 2"), ["SELECT ')'", "SELECT 2"]);
+        assert_eq!(split(DriverType::MySql, "SELECT (1; SELECT 2)").len(), 2);
+    }
+
+    #[test]
+    fn sqlite_dollar_names_are_parameters() {
+        let sql = "SELECT $a$; INSERT INTO t VALUES (1); SELECT $a$";
+        for driver in [DriverType::Sqlite, DriverType::Turso] {
+            assert_eq!(split(driver, sql), ["SELECT $a$", "INSERT INTO t VALUES (1)", "SELECT $a$"]);
         }
     }
 

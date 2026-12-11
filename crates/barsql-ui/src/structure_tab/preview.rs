@@ -64,7 +64,7 @@ fn problems(
             let id = format!("structure:problem:{}:{}", section_id(problem.section), problem.row);
             div()
                 .id(("structure-problem", ix))
-                .debug_selector(move || id.clone())
+                .debug_selector(move || id)
                 .cursor_pointer()
                 .hover(|style| style.underline())
                 .child(line)

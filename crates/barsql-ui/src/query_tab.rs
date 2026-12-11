@@ -2,7 +2,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use barsql_app::{BuilderRef, EditorTab, RunEvent, TablePlace};
+use barsql_app::{BarApp, BuilderRef, EditorTab, RunEvent, TablePlace};
 use barsql_core::{ConnectionConfig, DatabaseInfo, SavedQuery, SchemaFilter, scope};
 use barsql_sql::design;
 use barsql_sql::lang::{self, TxnControl, detect_transaction_control};
@@ -50,6 +50,12 @@ use crate::status_bar::Caret;
 use crate::tokens::{DOT_SM, ICON_XS, RADIUS, STRIP, STRIP_PAD, TEXT_XS, TINT, TINT_BORDER};
 use crate::{params_dialog, shortcuts, state, theme, toast};
 
+mod glyphs;
+mod link;
+
+use glyphs::{run_lines_of, sync_glyph_strip};
+use link::{Disk, Link};
+
 const EDITOR_CONTEXT: &str = "QueryEditor CodeEditor";
 const COMPLETING_CONTEXT: &str = "QueryEditor CodeEditor completing";
 const DIAGNOSTICS_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -58,26 +64,6 @@ const STATUS_TICK: Duration = Duration::from_millis(100);
 const FLASH: Duration = Duration::from_millis(500);
 // Results share in percent (default, min, max); the editor keeps editor_floor.
 const RESULTS_SHARE: (f32, f32, f32) = (40., 15., 100.);
-
-// The run glyphs' column, this far into the gutter, so a hovered glyph's square lines up with the Run button above.
-const GLYPH_INSET: Pixels = px(3.);
-
-// The run glyphs' column width. It grows with the editor's text.
-fn glyph_strip(cx: &App) -> Pixels {
-    px((theme::editor_font_size(cx) * 1.25).round())
-}
-
-// GPUI Kit keeps room for three digits of line numbers, right-aligned, so a shorter count leaves some of it empty.
-// The strip it reserves for the glyphs gives that back, so the numbers start just after the glyphs at any count.
-fn sync_glyph_strip(editor: &Entity<EditorState>, window: &Window, cx: &mut App) {
-    let digits = editor.read(cx).text().lines_len().max(1).ilog10() as usize + 1;
-    let text_system = window.text_system();
-    let font_id = text_system.resolve_font(&font(cx.theme().mono_font_family.clone()));
-    let size = px(theme::editor_font_size(cx));
-    let digit = ('0'..='9').map(|d| text_system.layout_width(font_id, size, d)).fold(px(0.), Pixels::max);
-    let strip = (GLYPH_INSET + glyph_strip(cx) - digit * 3usize.saturating_sub(digits) as f32).max(px(0.));
-    editor.update(cx, |state, cx| state.set_gutter_decorations_width(strip, cx));
-}
 
 // Shared by every query tab and kept for the session only.
 struct ResultsShare(f32);
@@ -177,23 +163,13 @@ pub enum QueryTabEvent {
     OpenSql(String),
 }
 
-#[derive(PartialEq)]
-enum Disk {
-    // The file's new text, while the tab has unsaved edits.
-    Changed(String),
-    Gone,
-}
-
 pub struct QueryTab {
     pub id: String,
     pub title: SharedString,
     pub connection: ConnectionConfig,
     // Round-tripped through the session unchanged.
     color: String,
-    saved_query_id: String,
-    saved_sql_baseline: String,
-    // A shared file that changed or went away under the tab.
-    disk: Option<Disk>,
+    link: Link,
     editor: Entity<EditorState>,
     completion: Entity<Completion<EditorMode>>,
     hover: Entity<HoverCard>,
@@ -205,6 +181,9 @@ pub struct QueryTab {
     marked: Option<usize>,
     graph: Option<(WeakEntity<AlgebraGraph>, [Subscription; 2])>,
     builder: Option<Builder>,
+    // Restored hidden: no schema load or builder until first shown.
+    deferred: bool,
+    pending_builder: Option<BuilderRef>,
     flash_task: Task<()>,
     results: Entity<ResultsPanel>,
     running: Option<Running>,
@@ -213,6 +192,16 @@ pub struct QueryTab {
     // Server error the user jumped to. Squiggled until the next edit or run.
     query_error: Option<(Range<usize>, String)>,
     diagnostics: Task<()>,
+    diagnostics_work: Task<()>,
+    // Set while hidden, so a tab analyses its text once it shows.
+    diagnostics_stale: bool,
+    // The unknown name left unflagged while the caret touched it.
+    withheld: Option<Range<usize>>,
+    #[cfg(test)]
+    analyses: usize,
+    format_work: Task<()>,
+    // Lines with a run glyph, ascending, kept with the text.
+    run_lines: Rc<[usize]>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -241,6 +230,17 @@ pub fn new_tab_id() -> String {
 
 impl QueryTab {
     pub fn new(tab: EditorTab, connection: ConnectionConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::new_deferred(tab, connection, window, cx);
+        this.first_shown(window, cx);
+        this
+    }
+
+    pub(crate) fn new_deferred(
+        tab: EditorTab,
+        connection: ConnectionConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (sql, builder) = (tab.sql, tab.builder);
         let language = Rc::new(SqlLanguage::new(connection.id.clone(), connection.driver.clone()));
         let highlight = crate::syntax::sql_language(&connection.driver);
@@ -281,6 +281,7 @@ impl QueryTab {
             cx.subscribe_in(&editor, window, |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Change) {
                     sync_glyph_strip(&this.editor, window, cx);
+                    this.text_changed(cx);
                     this.query_error = None;
                     if this.marked.is_some() {
                         this.let_go(cx);
@@ -295,6 +296,7 @@ impl QueryTab {
                 if this.marked.is_some_and(|marked| marked != caret) {
                     this.let_go(cx);
                 }
+                this.caret_moved(caret, cx);
             }),
             cx.subscribe_in(&results, window, |this, _, event: &ResultsEvent, window, cx| match event {
                 ResultsEvent::JumpToError { statement, position, message } => {
@@ -316,11 +318,10 @@ impl QueryTab {
                 }
                 ResultsEvent::Stop => this.cancel(cx),
             }),
-            cx.observe_global_in::<Schemas>(window, |this, window, cx| this.schedule_diagnostics(window, cx)),
-            cx.observe_global_in::<I18n>(window, |this, window, cx| this.schedule_diagnostics(window, cx)),
+            cx.observe_global::<Schemas>(|this, cx| this.diagnostics_outdated(cx)),
+            cx.observe_global::<I18n>(|this, cx| this.diagnostics_outdated(cx)),
             cx.observe(&results, |_, _, cx| cx.notify()),
         ];
-        schema::ensure_loaded(&connection.id, connection.driver.clone(), cx);
         let title = dotted_title(&tab.title, &connection.name).unwrap_or(tab.title);
         results.update(cx, |results, _| results.set_title(title.clone().into()));
         let mut this = Self {
@@ -328,9 +329,7 @@ impl QueryTab {
             title: title.into(),
             connection,
             color: tab.color,
-            saved_query_id: tab.saved_query_id,
-            saved_sql_baseline: tab.saved_sql_baseline,
-            disk: None,
+            link: Link::new(tab.saved_query_id, tab.saved_sql_baseline),
             editor,
             completion,
             hover,
@@ -341,6 +340,8 @@ impl QueryTab {
             marked: None,
             graph: None,
             builder: None,
+            deferred: true,
+            pending_builder: builder,
             flash_task: Task::ready(()),
             results,
             running: None,
@@ -348,14 +349,28 @@ impl QueryTab {
             run_origin: None,
             query_error: None,
             diagnostics: Task::ready(()),
+            diagnostics_work: Task::ready(()),
+            diagnostics_stale: true,
+            withheld: None,
+            #[cfg(test)]
+            analyses: 0,
+            format_work: Task::ready(()),
+            run_lines: Rc::from([]),
             _subscriptions: subscriptions,
         };
-        this.schedule_diagnostics(window, cx);
-        if let Some(builder) = builder {
-            let places = builder.tables.into_iter().map(|t| (t.table, Place::new(t.x as f32 / 10., t.y as f32 / 10.)));
-            this.open_builder(places.collect(), builder.sql_view, window, cx);
-        }
+        this.text_changed(cx);
         this
+    }
+
+    pub(crate) fn first_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.deferred) {
+            return;
+        }
+        schema::ensure_loaded(&self.connection.id, self.connection.driver.clone(), cx);
+        if let Some(builder) = self.pending_builder.take() {
+            let places = builder.tables.into_iter().map(|t| (t.table, Place::new(t.x as f32 / 10., t.y as f32 / 10.)));
+            self.open_builder(places.collect(), builder.sql_view, window, cx);
+        }
     }
 
     pub fn focused_row(&self, cx: &App) -> Option<RowRef> {
@@ -391,7 +406,7 @@ impl QueryTab {
     }
 
     pub fn is_builder(&self) -> bool {
-        self.builder.is_some()
+        self.builder.is_some() || self.pending_builder.is_some()
     }
 
     // The SQL in view: a SQL tab's, or a builder tab's in place of its canvas.
@@ -422,17 +437,22 @@ impl QueryTab {
             title: self.title.to_string(),
             sql: self.sql(cx).to_string(),
             color: self.color.clone(),
-            saved_query_id: self.saved_query_id.clone(),
-            saved_sql_baseline: self.saved_sql_baseline.clone(),
+            saved_query_id: self.link.id.clone(),
+            saved_sql_baseline: self.link.baseline.clone(),
             table_view: None,
             diagram: None,
             structure: None,
-            builder: self.builder.as_ref().map(|builder| {
-                let tenths = |at: f32| (at * 10.).round() as i32;
-                let places = builder.view.read(cx).places().into_iter();
-                let tables = places.map(|(table, at)| TablePlace { table, x: tenths(at.x), y: tenths(at.y) }).collect();
-                BuilderRef { tables, sql_view: builder.sql_view }
-            }),
+            builder: self
+                .builder
+                .as_ref()
+                .map(|builder| {
+                    let tenths = |at: f32| (at * 10.).round() as i32;
+                    let places = builder.view.read(cx).places().into_iter();
+                    let tables =
+                        places.map(|(table, at)| TablePlace { table, x: tenths(at.x), y: tenths(at.y) }).collect();
+                    BuilderRef { tables, sql_view: builder.sql_view }
+                })
+                .or_else(|| self.pending_builder.clone()),
             // The workspace knows.
             pinned: false,
         }
@@ -442,8 +462,9 @@ impl QueryTab {
     pub fn caret(&self, cx: &App) -> Caret {
         let state = self.editor.read(cx);
         let (position, range, text) = (state.cursor_position(), state.selected_range(), state.text());
-        let selected = text.offset_to_char_index(range.end) - text.offset_to_char_index(range.start);
-        let selections = occurrences::session(self.editor.entity_id(), &range, cx).map_or(1, |s| s.ranges.len());
+        let chars = |offset: usize| text.byte_to_char_idx(offset.min(text.len()));
+        let selected = if range.is_empty() { 0 } else { chars(range.end) - chars(range.start) };
+        let selections = occurrences::selection_count(self.editor.entity_id(), &range, cx).unwrap_or(1);
         Caret { line: position.line as usize + 1, column: position.character as usize + 1, selected, selections }
     }
 
@@ -452,20 +473,25 @@ impl QueryTab {
     }
 
     pub fn saved_query_id(&self) -> &str {
-        &self.saved_query_id
+        &self.link.id
     }
 
     pub fn color(&self) -> &str {
         &self.color
     }
 
-    pub fn is_dirty(&self, cx: &App) -> bool {
-        !self.saved_query_id.is_empty() && *self.sql(cx) != *self.saved_sql_baseline
+    // Kept by the link as the text changes, so the tab bar reads it every frame for free.
+    pub fn is_dirty(&self, _: &App) -> bool {
+        self.link.is_dirty()
+    }
+
+    fn text_changed(&mut self, cx: &mut Context<Self>) {
+        self.run_lines = run_lines_of(&self.sql(cx), &self.connection.driver);
+        self.link.text_changed(self.editor.read(cx).text());
     }
 
     fn set_disk(&mut self, disk: Option<Disk>, cx: &mut Context<Self>) {
-        if self.disk != disk {
-            self.disk = disk;
+        if self.link.set_disk(disk) {
             cx.notify();
         }
     }
@@ -482,7 +508,9 @@ impl QueryTab {
         if connection.driver == self.connection.driver {
             if connection.id != self.connection.id {
                 self.language.set_connection_id(connection.id.clone());
-                schema::ensure_loaded(&connection.id, connection.driver.clone(), cx);
+                if !self.deferred {
+                    schema::ensure_loaded(&connection.id, connection.driver.clone(), cx);
+                }
             }
             self.connection = connection;
         }
@@ -513,8 +541,7 @@ impl QueryTab {
         }
         let current = self.connection.scoped_database().unwrap_or_else(|| self.connection.default_database());
         let base = scope::base_id(&self.connection.id).to_string();
-        let listed: Option<Vec<DatabaseInfo>> = database_pane::listed(cx, &base).map(<[_]>::to_vec);
-        if listed.is_none() {
+        if database_pane::listed(cx, &base).is_none() {
             database_pane::ensure_listed(&base, cx);
         }
         let movable = self.movable(cx);
@@ -527,6 +554,8 @@ impl QueryTab {
             .tooltip(t(cx, if movable { "editor.moveToDatabase" } else { "editor.databaseBusy" }))
             .disabled(!movable)
             .dropdown_menu(move |mut menu, _, cx| {
+                // Read as the menu builds, so a frame copies nothing.
+                let listed: Option<Vec<DatabaseInfo>> = database_pane::listed(cx, &base).map(<[_]>::to_vec);
                 let Some(listed) = listed.as_ref().filter(|listed| !listed.is_empty()) else {
                     let key = if listed.is_some() { "connection.noDatabases" } else { "connection.loadingDatabases" };
                     return menu.item(PopupMenuItem::new(t(cx, key)).disabled(true));
@@ -574,11 +603,11 @@ impl QueryTab {
     pub fn follow_file(&mut self, saved: Option<&SavedQuery>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(saved) = saved else { return self.set_disk(Some(Disk::Gone), cx) };
         let lf = |text: &str| text.replace("\r\n", "\n");
-        if lf(&self.saved_sql_baseline) == saved.sql {
+        if lf(&self.link.baseline) == saved.sql {
             return self.set_disk(None, cx);
         }
         let text = self.sql(cx).to_string();
-        if text == self.saved_sql_baseline {
+        if text == self.link.baseline {
             self.load_saved(saved, window, cx);
         } else if lf(&text) == saved.sql {
             self.adopt(text, cx);
@@ -589,31 +618,33 @@ impl QueryTab {
 
     // The file now holds `sql`.
     fn adopt(&mut self, sql: String, cx: &mut Context<Self>) {
-        self.saved_sql_baseline = sql;
-        self.disk = None;
+        self.link.adopt(sql, self.editor.read(cx).text());
         cx.emit(QueryTabEvent::Edited);
         cx.notify();
     }
 
     // After a rename or move, which can change the id.
     pub fn relink(&mut self, saved: &SavedQuery, cx: &mut Context<Self>) {
-        self.saved_query_id = saved.id.clone();
-        self.disk = None;
+        self.link.relink(saved.id.clone(), self.editor.read(cx).text());
         self.set_title(saved.name.clone().into(), cx);
     }
 
     fn link(&mut self, saved: &SavedQuery, baseline: String, cx: &mut Context<Self>) {
-        self.saved_sql_baseline = baseline;
-        self.relink(saved, cx);
+        self.link.link(saved.id.clone(), baseline, self.editor.read(cx).text());
+        self.set_title(saved.name.clone().into(), cx);
     }
 
     // A linked tab updates its saved query. Any other tab asks for a name and gets linked.
     pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saved_query_id.is_empty() {
+        if !self.link.is_linked() {
             return self.save_as(window, cx);
         }
-        let sql = self.sql(cx).to_string();
-        self.persist(sql, window, cx);
+        let (sql, this) = (self.sql(cx).to_string(), cx.entity().downgrade());
+        let query = self.saved_query(sql.clone(), cx);
+        let save = move |bar: &BarApp| bar.save_saved_query(query).map_err(|error| error.message);
+        saved_queries::write(window, cx, save, move |saved, window, cx| {
+            let _ = this.update(cx, |tab, cx| tab.persisted(saved, sql, window, cx));
+        });
     }
 
     pub fn save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -624,27 +655,43 @@ impl QueryTab {
         });
     }
 
+    // Waits for the write, for Save before closing; Save itself writes off the UI thread.
     pub fn persist(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let created_at = saved_queries::get(cx, &self.saved_query_id).map(|q| q.created_at.clone()).unwrap_or_default();
-        let query = SavedQuery {
-            id: self.saved_query_id.clone(),
+        let query = self.saved_query(sql.clone(), cx);
+        let saved = state::bar(cx).save_saved_query(query).map_err(|error| error.message);
+        self.persisted(saved, sql, window, cx)
+    }
+
+    fn saved_query(&self, sql: String, cx: &App) -> SavedQuery {
+        let created_at = saved_queries::get(cx, &self.link.id).map(|q| q.created_at.clone()).unwrap_or_default();
+        SavedQuery {
+            id: self.link.id.clone(),
             name: self.title.to_string(),
             connection_id: self.connection.id.clone(),
-            sql: sql.clone(),
+            sql,
             created_at,
             updated_at: String::new(),
-            folder_id: saved_queries::folder_of(&self.saved_query_id).unwrap_or_default().to_string(),
-        };
-        match state::bar(cx).save_saved_query(query) {
+            folder_id: saved_queries::folder_of(&self.link.id).unwrap_or_default().to_string(),
+        }
+    }
+
+    fn persisted(
+        &mut self,
+        saved: Result<SavedQuery, String>,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match saved {
             Ok(saved) => {
-                saved_queries::repin(&self.saved_query_id, &saved.id, cx);
-                self.saved_query_id = saved.id;
+                saved_queries::repin(&self.link.id, &saved.id, cx);
+                self.link.id = saved.id;
                 saved_queries::refresh(cx);
                 self.adopt(sql, cx);
                 true
             }
-            Err(error) => {
-                saved_queries::failed(error.message, "errors.saveQueryFailed", window, cx);
+            Err(message) => {
+                saved_queries::failed(message, "errors.saveQueryFailed", window, cx);
                 false
             }
         }
@@ -652,17 +699,10 @@ impl QueryTab {
 
     // A linked tab renames its saved query. Any other tab just takes a new title.
     pub fn rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.saved_query_id.is_empty() {
+        if self.link.is_linked() {
             return self.rename_saved(window, cx);
         }
-        let prompt = Prompt {
-            title: t(cx, "tabs.renameTitle"),
-            description: None,
-            label: t(cx, "dialog.renameQueryLabel"),
-            placeholder: SharedString::default(),
-            initial: self.title.to_string(),
-            confirm: t(cx, "common.rename"),
-        };
+        let prompt = self.rename_prompt("tabs.renameTitle", cx);
         let this = cx.entity().downgrade();
         dialogs::prompt(prompt, window, cx, move |name, _, cx| {
             let _ = this.update(cx, |tab, cx| tab.set_title(name.into(), cx));
@@ -670,36 +710,42 @@ impl QueryTab {
     }
 
     fn rename_saved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saved_query_id.is_empty() {
+        if !self.link.is_linked() {
             return;
         }
-        let prompt = Prompt {
-            title: t(cx, "dialog.renameQueryTitle"),
-            description: None,
-            label: t(cx, "dialog.renameQueryLabel"),
-            placeholder: SharedString::default(),
-            initial: self.title.to_string(),
-            confirm: t(cx, "common.rename"),
-        };
+        let prompt = self.rename_prompt("dialog.renameQueryTitle", cx);
         let this = cx.entity().downgrade();
         dialogs::prompt(prompt, window, cx, move |name, window, cx| {
             let _ = this.update(cx, |tab, cx| tab.apply_rename(name, window, cx));
         });
     }
 
+    fn rename_prompt(&self, title: &str, cx: &App) -> Prompt {
+        Prompt {
+            title: t(cx, title),
+            description: None,
+            label: t(cx, "dialog.renameQueryLabel"),
+            placeholder: SharedString::default(),
+            initial: self.title.to_string(),
+            confirm: t(cx, "common.rename"),
+        }
+    }
+
     fn apply_rename(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
         if *name == *self.title {
             return;
         }
-        let Some(previous) = saved_queries::get(cx, &self.saved_query_id).cloned() else { return };
-        match state::bar(cx).save_saved_query(SavedQuery { name, ..previous }) {
+        let Some(previous) = saved_queries::get(cx, &self.link.id).cloned() else { return };
+        let (from, this) = (self.link.id.clone(), cx.entity().downgrade());
+        let save = move |bar: &BarApp| bar.save_saved_query(SavedQuery { name, ..previous }).map_err(|e| e.message);
+        saved_queries::write(window, cx, save, move |saved, window, cx| match saved {
             Ok(saved) => {
-                saved_queries::repin(&self.saved_query_id, &saved.id, cx);
+                saved_queries::repin(&from, &saved.id, cx);
                 saved_queries::refresh(cx);
-                self.relink(&saved, cx);
+                let _ = this.update(cx, |tab, cx| tab.relink(&saved, cx));
             }
-            Err(error) => saved_queries::failed(error.message, "errors.renameQueryFailed", window, cx),
-        }
+            Err(message) => saved_queries::failed(message, "errors.renameQueryFailed", window, cx),
+        });
     }
 
     fn suggest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -708,10 +754,23 @@ impl QueryTab {
         }
     }
 
-    // Formats the whole text, undoably.
+    // Formats the whole text, undoably, unless it is already formatted or changes first.
     fn format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let formatted = barsql_io::format_query(&self.sql(cx), &self.connection.driver);
-        self.editor.update(cx, |state, cx| state.replace_all(formatted, window, cx));
+        let (sql, driver) = (self.sql(cx), self.connection.driver.clone());
+        let work = cx.background_spawn(async move {
+            let formatted = barsql_io::format_query(&sql, &driver);
+            (formatted != *sql).then_some((sql, formatted))
+        });
+        self.format_work = cx.spawn_in(window, async move |this, cx| {
+            let Some((sql, formatted)) = work.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.editor.update(cx, |state, cx| {
+                    if *state.text() == sql.as_ref() {
+                        state.replace_all(formatted, window, cx);
+                    }
+                })
+            });
+        });
     }
 
     pub fn set_transaction_ended(&mut self, cx: &mut Context<Self>) {
@@ -720,24 +779,59 @@ impl QueryTab {
     }
 
     fn schedule_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.diagnostics_stale = false;
+        self.withheld = None;
+        self.diagnostics_work = Task::ready(());
         self.diagnostics = cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(DIAGNOSTICS_DEBOUNCE).await;
             let _ = this.update(cx, |this, cx| this.refresh_diagnostics(cx));
         });
     }
 
-    // A schema the text names loads its tables, and no table is flagged until they're in.
+    // A hidden tab waits until it shows.
+    fn diagnostics_outdated(&mut self, cx: &mut Context<Self>) {
+        self.diagnostics_stale = true;
+        cx.notify();
+    }
+
+    fn caret_moved(&mut self, caret: usize, cx: &mut Context<Self>) {
+        if self.withheld.as_ref().is_some_and(|name| caret < name.start || caret > name.end) {
+            self.withheld = None;
+            self.diagnostics_outdated(cx);
+        }
+    }
+
+    // A schema the text names loads its tables, and no table is flagged until they're in. The text is analysed off
+    // the UI thread; an edit meanwhile drops the result, as it schedules another.
     fn refresh_diagnostics(&mut self, cx: &mut Context<Self>) {
-        let named = lang::qualifiers(&self.sql(cx), Some(&self.connection.driver));
+        #[cfg(test)]
+        {
+            self.analyses += 1;
+        }
+        let sql = self.sql(cx);
+        let named = lang::qualifiers(&sql, Some(&self.connection.driver));
         let loading = !schema::load_named_schemas(&self.connection.id, &named, cx).is_empty();
         let catalog = schema::catalog(cx, &self.connection.id).filter(|_| !loading);
         let labels = cx.global::<I18n>().sql_labels();
+        let cursor = self.editor.read(cx).cursor();
+        let work = cx.background_spawn(async move {
+            catalog.map_or_else(Default::default, |catalog| sql_language::diagnostics(&sql, &catalog, &labels, cursor))
+        });
+        self.diagnostics_work = cx.spawn(async move |this, cx| {
+            let (warnings, withheld) = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.show_diagnostics(warnings, cx);
+                this.withheld = withheld;
+                let caret = this.editor.read(cx).cursor();
+                this.caret_moved(caret, cx);
+            });
+        });
+    }
+
+    fn show_diagnostics(&mut self, warnings: Vec<lang::SqlDiagnostic>, cx: &mut Context<Self>) {
         let query_error = self.query_error.clone();
         self.editor.update(cx, |state, cx| {
             let rope = state.text().clone();
-            let warnings = catalog.map_or_else(Vec::new, |catalog| {
-                sql_language::diagnostics(&rope.to_string(), &catalog, &labels, state.cursor())
-            });
             let Some(set) = state.diagnostics_mut() else { return };
             set.clear();
             for d in warnings {
@@ -811,10 +905,7 @@ impl QueryTab {
         let Some(range) = misspelt_range(&self.sql(cx), start, &fix.name) else { return };
         self.query_error = None;
         let meant = fix.meant.clone();
-        self.editor.update(cx, |state, cx| {
-            state.set_selected_range(range, cx);
-            state.replace(meant, window, cx);
-        });
+        self.editor.update(cx, |state, cx| editor_commands::replace_range(state, range, meant, window, cx));
         self.focus_editor(window, cx);
         self.refresh_diagnostics(cx);
     }
@@ -824,16 +915,22 @@ impl QueryTab {
         if self.canvas().is_some() {
             return self.run_all(window, cx);
         }
-        let state = self.editor.read(cx);
-        let (selected, base) = (state.selected_text().to_string(), state.selected_range().start);
-        if !selected.trim().is_empty() {
-            self.run_sql(selected, base, window, cx);
-        } else if let Some((text, base)) = self.statement_at_caret(cx) {
-            if self.running.is_none() {
+        if let Some((text, base, statement)) = self.selection_or_statement(cx) {
+            if statement && self.running.is_none() {
                 self.flash(base..base + text.len(), cx);
             }
             self.run_sql(text, base, window, cx);
         }
+    }
+
+    // A selection that isn't blank, else the statement at the caret; where it starts, and whether it is the statement.
+    fn selection_or_statement(&self, cx: &App) -> Option<(String, usize, bool)> {
+        let state = self.editor.read(cx);
+        let selected = state.selected_text().to_string();
+        if !selected.trim().is_empty() {
+            return Some((selected, state.selected_range().start, false));
+        }
+        self.statement_at_caret(cx).map(|(text, base)| (text, base, true))
     }
 
     // The statement whose region holds the caret, and where its text starts.
@@ -882,92 +979,6 @@ impl QueryTab {
             }
             self.run_sql(text, base, window, cx);
         }
-    }
-
-    // A glyph sits in the gutter's strip before the line numbers, on the line where its statement's code starts. The
-    // editor comes first in the tree, so its prepaint has laid out this frame's lines.
-    fn run_glyphs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let editor = self.editor.clone();
-        let tab = cx.entity().downgrade();
-        let running = self.running.is_some();
-        let driver = self.connection.driver.clone();
-        let accent = cx.theme().primary;
-        let (mono, font_size) = (font(cx.theme().mono_font_family.clone()), px(theme::editor_font_size(cx)));
-        let width = glyph_strip(cx);
-        canvas(
-            move |bounds, window, cx| {
-                let state = editor.read(cx);
-                let line_height = state.line_height()?;
-                // The capitals' height, and their baseline's offset in a row, as GPUI places a line's text.
-                let text_system = window.text_system();
-                let font_id = text_system.resolve_font(&mono);
-                let (ascent, descent) =
-                    (text_system.ascent(font_id, font_size), text_system.descent(font_id, font_size).abs());
-                let caps = ((line_height - ascent - descent) / 2. + ascent, text_system.cap_height(font_id, font_size));
-                let left = state.input_bounds().left() + GLYPH_INSET;
-                let strip = Bounds::from_corners(point(left, bounds.top()), point(left + width, bounds.bottom()));
-                let (sql, text) = (state.value(), state.text());
-                let mut glyphs: Vec<(usize, Bounds<Pixels>)> = Vec::new();
-                for statement in lang::parse_statements(&sql, Some(&driver)) {
-                    if glyphs.last().is_some_and(|(line, _)| *line == statement.run_line) {
-                        continue;
-                    }
-                    let start = text.line_start_offset(statement.run_line - 1);
-                    let Some(at) = state.range_to_bounds(&(start..start)) else { continue };
-                    let row = Bounds::new(point(strip.left(), at.top()), size(width, line_height));
-                    if row.bottom() > bounds.top() && row.top() < bounds.bottom() {
-                        glyphs.push((statement.run_line, row));
-                    }
-                }
-                Some((window.insert_hitbox(strip, HitboxBehavior::Normal), glyphs, caps))
-            },
-            move |bounds, prepaint, window, _| {
-                let Some((hitbox, glyphs, caps)) = prepaint else { return };
-                let hovered = (!running && hitbox.is_hovered(window))
-                    .then(|| glyphs.iter().position(|(_, row)| row.contains(&window.mouse_position())))
-                    .flatten();
-                window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    for (ix, (_, row)) in glyphs.iter().enumerate() {
-                        let hover = hovered == Some(ix);
-                        let opacity = if running {
-                            0.2
-                        } else if hover {
-                            1.
-                        } else {
-                            0.6
-                        };
-                        let hover = hover.then(|| accent.opacity(0.16));
-                        paint_run_glyph(*row, caps, accent.opacity(opacity), hover, window);
-                    }
-                });
-                if hovered.is_some() {
-                    window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
-                }
-                let (lines, move_hitbox) = (glyphs.clone(), hitbox.clone());
-                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
-                    if !phase.bubble() {
-                        return;
-                    }
-                    let now = (!running && move_hitbox.is_hovered(window))
-                        .then(|| lines.iter().position(|(_, rect)| rect.contains(&event.position)))
-                        .flatten();
-                    if now != hovered {
-                        window.refresh();
-                    }
-                });
-                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                    if !phase.bubble() || event.button != MouseButton::Left || running || !hitbox.is_hovered(window) {
-                        return;
-                    }
-                    if let Some(&(line, _)) = glyphs.iter().find(|(_, rect)| rect.contains(&event.position)) {
-                        cx.stop_propagation();
-                        let _ = tab.update(cx, |tab, cx| tab.run_line(line, window, cx));
-                    }
-                });
-            },
-        )
-        .absolute()
-        .inset_0()
     }
 
     fn run_sql(&mut self, sql: String, base: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1218,15 +1229,10 @@ impl QueryTab {
 
     // The text explain takes, and where in the editor it begins.
     fn explain_source(&self, cx: &App) -> (String, usize) {
-        let state = self.editor.read(cx);
-        let selected = state.selected_text().to_string();
-        let (text, base) = match () {
-            _ if self.canvas().is_some() => (state.value().to_string(), 0),
-            _ if !selected.trim().is_empty() => (selected, state.selected_range().start),
-            _ => match self.statement_at_caret(cx) {
-                Some((text, start)) => (text, start),
-                None => (state.value().to_string(), 0),
-            },
+        let whole = || (self.editor.read(cx).value().to_string(), 0);
+        let (text, base) = match self.canvas() {
+            Some(_) => whole(),
+            None => self.selection_or_statement(cx).map_or_else(whole, |(text, base, _)| (text, base)),
         };
         let lead = text.len() - text.trim_start().len();
         (text.trim().to_string(), base + lead)
@@ -1322,11 +1328,7 @@ impl QueryTab {
 
     // For a new builder tab: the selection, else the statement at the caret, or why the builder can't show it.
     pub(crate) fn builder_source(&self, cx: &App) -> Result<String, SharedString> {
-        let selected = self.editor.read(cx).selected_text().to_string();
-        let text = match selected.trim().is_empty() {
-            true => self.statement_at_caret(cx).map(|(text, _)| text).unwrap_or_default(),
-            false => selected,
-        };
+        let text = self.selection_or_statement(cx).map(|(text, ..)| text).unwrap_or_default();
         let sql = code_of(&text);
         match design::import(&sql, &self.connection.driver, &|_| None) {
             Ok(_) => Ok(sql),
@@ -1445,7 +1447,7 @@ impl QueryTab {
     }
 
     fn disk_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let changed = matches!(self.disk.as_ref()?, Disk::Changed(_));
+        let changed = matches!(self.link.disk.as_ref()?, Disk::Changed(_));
         let message = t(cx, if changed { "editor.changedOnDisk" } else { "editor.goneFromDisk" });
         let bar = form::warning_bar(message, cx).debug_selector(|| "disk-changed".into()).when(changed, |bar| {
             bar.child(
@@ -1468,14 +1470,14 @@ impl QueryTab {
     }
 
     fn reload_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Disk::Changed(sql)) = self.disk.take() else { return };
+        let Some(sql) = self.link.take_changed() else { return };
         self.set_sql(sql.clone(), window, cx);
         self.adopt(sql, cx);
     }
 
     // The next save overwrites the file's new version.
     fn keep_mine(&mut self, cx: &mut Context<Self>) {
-        if let Some(Disk::Changed(sql)) = self.disk.take() {
+        if let Some(sql) = self.link.take_changed() {
             self.adopt(sql, cx);
         }
     }
@@ -1483,17 +1485,17 @@ impl QueryTab {
     // Run and Run all lead, then Explain and Builder, then saving. Stop stands in for both runs while one is going.
     // The transaction sits at the far end.
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
+        let (sidebar, border) = (cx.theme().sidebar, cx.theme().border);
         let bar = h_flex()
             .debug_selector(|| "query-toolbar".into())
             .flex_none()
             .h(STRIP)
             .px(STRIP_PAD)
             .gap(rems(0.462))
-            .bg(theme.sidebar)
+            .bg(sidebar)
             .border_b_1()
-            .border_color(theme.border);
-        let divider = || div().flex_none().w(px(1.)).h(rems(1.231)).mx(rems(0.154)).bg(theme.border);
+            .border_color(border);
+        let divider = || div().flex_none().w(px(1.)).h(rems(1.231)).mx(rems(0.154)).bg(border);
         // A builder tab: Run and Explain, the switch between its canvas and its SQL, then that view's tools.
         if self.builder.is_some() {
             // The database and a transaction typed into the SQL view, before the canvas's own tools.
@@ -1514,7 +1516,7 @@ impl QueryTab {
                 .child(tools)
                 .children(lead);
         }
-        let linked = !self.saved_query_id.is_empty();
+        let linked = self.link.is_linked();
         let (save, save_hint) = match linked {
             true => ("editor.update", "tooltip.updateSavedQuery"),
             false => ("editor.save", "tooltip.saveQuery"),
@@ -1634,7 +1636,7 @@ impl QueryTab {
             .tool(Icon::new(Lucide::Bookmark), ICON_XS, t(cx, label))
             .tooltip(hint(tooltip, "saveQuery", cx))
             .on_click(cx.listener(|this, _, window, cx| this.save(window, cx)));
-        if self.saved_query_id.is_empty() {
+        if !self.link.is_linked() {
             return save.into_any_element();
         }
         let items = |menu: PopupMenu, cx: &App| {
@@ -1701,7 +1703,7 @@ impl QueryTab {
 
     // Begin while none is open, else the open transaction's state with Commit and Rollback.
     fn transaction_controls(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme().clone();
+        let (danger, warning) = (cx.theme().danger, cx.theme().warning);
         let el = h_flex().gap(rems(0.462));
         match self.txn {
             TxnState::Idle if !self.can_begin() => el,
@@ -1717,8 +1719,8 @@ impl QueryTab {
             ),
             state => {
                 let (key, color) = match state {
-                    TxnState::Error => ("editor.txnError", theme.danger),
-                    _ => ("editor.txnActive", theme.warning),
+                    TxnState::Error => ("editor.txnError", danger),
+                    _ => ("editor.txnActive", warning),
                 };
                 el.child(
                     h_flex()
@@ -1758,55 +1760,6 @@ impl QueryTab {
 }
 
 impl EventEmitter<QueryTabEvent> for QueryTab {}
-
-// A play triangle with rounded corners, centred in its row of the strip and on the line's capitals, on a faint square
-// while hovered. `caps` is their baseline's offset in the row and their height. It's placed in device pixels, as text
-// is: GPUI rounds a baseline to the nearest one, halves toward zero.
-fn paint_run_glyph(row: Bounds<Pixels>, caps: (Pixels, Pixels), color: Hsla, hover: Option<Hsla>, window: &mut Window) {
-    let scale = window.scale_factor();
-    let (device, logical) = (|value: Pixels| f32::from(value) * scale, |value: f32| px(value / scale));
-    let baseline = (device(row.top() + caps.0) - 0.5).ceil();
-    let height = device(row.size.height * 0.4).round();
-    let width = (height * 0.9).round();
-    let top = (baseline - device(caps.1) / 2. - height / 2.).round();
-    // The square is whole pixels, so its edges stay sharp. Of the room the triangle leaves across it, the odd pixel
-    // goes before the base, as the tip's side looks emptier.
-    let pad = (3. * scale).round();
-    let side = height + 2. * pad;
-    let back_left = (device(row.center().x) - side / 2.).round();
-    let left = back_left + ((side - width) / 2.).ceil();
-    if let Some(hover) = hover {
-        let back = Bounds::new(point(logical(back_left), logical(top - pad)), size(logical(side), logical(side)));
-        window.paint_quad(fill(back, hover).corner_radii(px(4.)));
-    }
-    let (left, right, top, bottom) = (logical(left), logical(left + width), logical(top), logical(top + height));
-    let middle = (top + bottom) / 2.;
-    let corners = [point(left, top), point(right, middle), point(left, bottom)];
-    if let Ok(path) = rounded_triangle(corners, f32::from(bottom - top) * 0.18).build() {
-        window.paint_path(path, color);
-    }
-}
-
-// One fill, so a translucent color stays even where the rounded corners meet the sides.
-fn rounded_triangle(corners: [Point<Pixels>; 3], radius: f32) -> PathBuilder {
-    let at = |p: Point<Pixels>| (f32::from(p.x), f32::from(p.y));
-    let toward = |(x, y): (f32, f32), (to_x, to_y): (f32, f32)| {
-        let t = (radius / (to_x - x).hypot(to_y - y)).min(0.5);
-        point(px(x + (to_x - x) * t), px(y + (to_y - y) * t))
-    };
-    let mut path = PathBuilder::fill();
-    for ix in 0..3 {
-        let (prev, corner, next) = (at(corners[(ix + 2) % 3]), at(corners[ix]), at(corners[(ix + 1) % 3]));
-        if ix == 0 {
-            path.move_to(toward(corner, prev));
-        } else {
-            path.line_to(toward(corner, prev));
-        }
-        path.curve_to(toward(corner, next), corners[ix]);
-    }
-    path.close();
-    path
-}
 
 // A toolbar tooltip with the action's current shortcut.
 fn hint(key: &str, shortcut: &str, cx: &App) -> SharedString {
@@ -1866,6 +1819,9 @@ impl Render for QueryTab {
         // Before the editor lays out this frame, so a new text size moves its text once.
         if !on_canvas {
             sync_glyph_strip(&self.editor, window, cx);
+        }
+        if self.diagnostics_stale {
+            self.schedule_diagnostics(window, cx);
         }
         v_flex()
             .size_full()
@@ -2007,11 +1963,9 @@ fn char_offset(text: &str, position: u32) -> Option<usize> {
 
 // Word at or just before the offset, else the single character there.
 fn word_range(text: &str, offset: usize) -> Range<usize> {
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let start = text[..offset].char_indices().rev().take_while(|(_, c)| is_word(*c)).last().map_or(offset, |(i, _)| i);
-    let end = text[offset..].char_indices().find(|(_, c)| !is_word(*c)).map_or(text.len(), |(i, _)| offset + i);
-    if start < end {
-        return start..end;
+    let word = occurrences::word_at(text, offset);
+    if !word.is_empty() {
+        return word;
     }
     offset..offset + text[offset..].chars().next().map_or(0, char::len_utf8)
 }
@@ -2049,6 +2003,13 @@ impl QueryTab {
 
     pub(crate) fn editor(&self) -> Entity<EditorState> {
         self.editor.clone()
+    }
+
+    // The editor's set_value sends no Change, so the text's caches are brought up here.
+    #[cfg(test)]
+    pub(crate) fn set_value(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |state, cx| state.set_value(sql.to_string(), window, cx));
+        self.text_changed(cx);
     }
 }
 

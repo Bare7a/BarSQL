@@ -23,7 +23,8 @@ use lsp_types::{
 use crate::i18n::I18n;
 use crate::schema::{self, ColumnsLoad};
 
-const WORD_SEPARATORS: &str = "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?";
+// VS Code's default word separators.
+pub const WORD_SEPARATORS: &str = "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?";
 
 #[derive(Clone)]
 pub struct SqlLanguage {
@@ -54,11 +55,15 @@ impl SqlLanguage {
         schema::columns(&self.connection_id(), schema, table, cx)
     }
 
+    // `offset` clamped to the text, and the range of the statement around it.
+    fn statement_around(&self, text: &str, offset: usize) -> (usize, Range<usize>) {
+        let offset = offset.min(text.len());
+        (offset, lang::statement_spans(text, Some(&self.driver)).current_range(offset, text.len()))
+    }
+
     // The span of the name at `offset` and where Go to Definition takes it. A declaration's span is absolute.
     pub fn definition(&self, text: &str, offset: usize, cx: &App) -> Option<(Range<usize>, Definition)> {
-        let offset = offset.min(text.len());
-        let statements = lang::parse_statements(text, Some(&self.driver));
-        let range = lang::current_statement_range(&statements, offset, text.len());
+        let (offset, range) = self.statement_around(text, offset);
         let catalog = self.catalog(cx);
         let stmt = &text[range.clone()];
         let parsed = lang::parse_query(stmt, &catalog);
@@ -74,9 +79,7 @@ impl SqlLanguage {
 
     // The span of the name at `offset`, and what it refers to.
     pub fn hover_subject(&self, text: &str, offset: usize, cx: &App) -> Option<(Range<usize>, HoverSubject)> {
-        let offset = offset.min(text.len());
-        let statements = lang::parse_statements(text, Some(&self.driver));
-        let range = lang::current_statement_range(&statements, offset, text.len());
+        let (offset, range) = self.statement_around(text, offset);
         let catalog = self.catalog(cx);
         let stmt = &text[range.clone()];
         let query = lang::analyze_hover(stmt, offset - range.start, &lang::parse_query(stmt, &catalog), &catalog)?;
@@ -158,9 +161,7 @@ impl CompletionProvider for SqlLanguage {
         cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
         let sql = text.to_string();
-        let offset = offset.min(sql.len());
-        let statements = lang::parse_statements(&sql, Some(&self.driver));
-        let range = lang::current_statement_range(&statements, offset, sql.len());
+        let (offset, range) = self.statement_around(&sql, offset);
         // Quick suggestions stay quiet inside strings and comments.
         if in_string_or_comment(&sql[range.clone()], offset - range.start, &self.driver) {
             return Task::ready(Ok(CompletionResponse::Array(Vec::new())));
@@ -218,7 +219,7 @@ impl SqlLanguage {
         cx.spawn(async move |_| {
             let mut columns = ColumnMap::new();
             for (key, load) in loads {
-                columns.insert(key, load.await.map(|c| c.as_ref().clone()).unwrap_or_default());
+                columns.insert(key, load.await.unwrap_or_default());
             }
             let ctx =
                 CompletionContext { catalog: &catalog, columns_by_table: &columns, columns: &[], labels: &labels };
@@ -296,12 +297,18 @@ impl CompletionProvider for FilterCompletion {
     }
 }
 
-// Unknown-table warnings, minus the reference under the caret so typing doesn't flicker.
-pub fn diagnostics(sql: &str, catalog: &Catalog, labels: &SqlLabels, cursor: usize) -> Vec<SqlDiagnostic> {
-    lang::collect_schema_diagnostics(sql, catalog, labels)
+// Unknown-table warnings, minus the reference under the caret so typing doesn't flicker. Also the withheld span.
+pub fn diagnostics(
+    sql: &str,
+    catalog: &Catalog,
+    labels: &SqlLabels,
+    cursor: usize,
+) -> (Vec<SqlDiagnostic>, Option<Range<usize>>) {
+    let (shown, withheld): (Vec<_>, Vec<_>) = lang::collect_schema_diagnostics(sql, catalog, labels)
         .into_iter()
-        .filter(|d| cursor < d.start || cursor > d.end)
-        .collect()
+        .partition(|d| cursor < d.start || cursor > d.end);
+    let span = withheld.iter().map(|d| d.start).min().zip(withheld.iter().map(|d| d.end).max());
+    (shown, span.map(|(start, end)| start..end))
 }
 
 pub fn lsp_range(rope: &Rope, range: Range<usize>) -> LspRange {

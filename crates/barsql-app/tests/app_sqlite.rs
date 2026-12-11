@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use barsql_app::{
     AppEvent, BackupOutcome, BackupRequest, CsvOptions, ResultEdits, ResultTable, RunEvent, SqlImportRequest,
-    TableFormat, TableImportRequest, Unsaved,
+    TableEdits, TableEditsApplied, TableFormat, TableImportRequest, Unsaved,
 };
 use barsql_core::schema::primary_keys;
 use barsql_core::{DriverType, ObjectKind, Row, RowDelete, RowUpdate, SavedQuery, TableDataRequest, Value};
@@ -68,6 +68,9 @@ async fn execute_query_and_history() {
 async fn read_only_blocks_writes_but_not_reads() {
     let f = Fixture::new();
     let mut cfg = f.sqlite_config();
+    // A read-only session doesn't create the file.
+    let writable = f.app.save_connection(cfg.clone()).await.unwrap().id;
+    f.app.execute_query(&writable, "SELECT 1").await.unwrap();
     cfg.read_only = true;
     let id = f.app.save_connection(cfg).await.unwrap().id;
     assert!(f.app.execute_query(&id, "CREATE TABLE t (id INTEGER)").await.is_err());
@@ -105,6 +108,7 @@ async fn store_writes_that_fail_come_back_as_errors() {
     let prod = f.app.save_folder(folder("Prod")).unwrap();
     let saved = f.app.save_saved_query(SavedQuery { name: "q".into(), ..Default::default() }).unwrap();
     f.exec(&id, "SELECT 1").await;
+    f.app.flush_history().unwrap();
     let entry = f.app.query_history(&id, 1)[0].id.clone();
     for file in ["connections.json", "saved_queries.json", "query_history.json", "settings.json"] {
         f.block_writes(file);
@@ -127,14 +131,22 @@ async fn history_that_cannot_be_saved_is_reported_once_per_run_of_failures() {
     let id = f.sqlite().await;
     let events = f.app.events();
     f.block_writes("query_history.json");
+    // Written behind each run, so each waits for its write.
+    let flush = || {
+        let _ = f.app.flush_history();
+    };
     collect(f.app.execute_query_stream(&id, "tab", "SELECT 1; SELECT 2").await.unwrap()).await;
+    flush();
     f.exec(&id, "SELECT 3").await;
+    flush();
     assert!(matches!(events.try_recv(), Ok(AppEvent::NotSaved { what: Unsaved::History, error }) if !error.is_empty()));
     assert!(events.try_recv().is_err(), "once while history keeps failing");
     std::fs::remove_dir(f.dir.path().join("data").join("query_history.json")).unwrap();
     f.exec(&id, "SELECT 4").await;
+    flush();
     f.block_writes("query_history.json");
     f.exec(&id, "SELECT 5").await;
+    flush();
     assert!(
         matches!(events.try_recv(), Ok(AppEvent::NotSaved { what: Unsaved::History, .. })),
         "again after a query was added"
@@ -201,13 +213,60 @@ async fn row_edits_find_blob_keys_and_say_when_a_key_matches_nothing() {
     assert_eq!(f.app.delete_rows(&id, &delete).await, (1, None));
     assert_eq!(f.query(&id, "SELECT count(*) FROM b").await, [["1"]]);
 
-    // A DATETIME key shows reformatted, so it can't find its row. That's an error, not a silent no-op.
+    // A DATETIME key shows as stored, so it finds its row.
     f.exec(&id, "CREATE TABLE d (at DATETIME PRIMARY KEY, v TEXT)").await;
     f.exec(&id, "INSERT INTO d VALUES ('2024-02-29 13:45:30', 'old')").await;
     let shown = f.app.execute_query(&id, "SELECT at FROM d").await.unwrap().rows[0][0].clone();
     let update = RowUpdate { table: "d".into(), primary_key: row(&[("at", shown)]), ..edit(Row::new(), "new") };
-    assert!(f.app.update_row(&id, &update).await.is_err());
-    assert_eq!(f.query(&id, "SELECT v FROM d").await, [["old"]]);
+    f.app.update_row(&id, &update).await.unwrap();
+    assert_eq!(f.query(&id, "SELECT v FROM d").await, [["new"]]);
+}
+
+#[tokio::test]
+async fn a_table_tabs_edits_land_together_or_not_at_all() {
+    let f = Fixture::new();
+    let id = f.sqlite().await;
+    f.exec(&id, "CREATE TABLE p (id INTEGER PRIMARY KEY, v TEXT UNIQUE)").await;
+    f.exec(&id, "INSERT INTO p VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')").await;
+    let key = |id: i64| row(&[("id", Value::Int(id))]);
+    let edit = |id: i64, v: &str| RowUpdate {
+        schema: "main".into(),
+        table: "p".into(),
+        primary_key: key(id),
+        changes: row(&[("v", v.into())]),
+    };
+    let fingerprint = f.app.connection_fingerprint(&id).unwrap();
+    let edits = |deletes: Vec<i64>, updates: Vec<RowUpdate>| TableEdits {
+        delete: RowDelete {
+            schema: "main".into(),
+            table: "p".into(),
+            primary_keys: deletes.into_iter().map(key).collect(),
+        },
+        updates,
+        fingerprint: fingerprint.clone(),
+    };
+    let all = "SELECT id, v FROM p ORDER BY id";
+    let before = f.query(&id, all).await;
+
+    // The second update breaks the UNIQUE, so the delete and the first update roll back too.
+    let failing = edits(vec![4], vec![edit(1, "x"), edit(2, "c")]);
+    assert!(f.app.apply_table_edits(&id, &failing).await.is_err());
+    assert_eq!(f.query(&id, all).await, before);
+
+    let missing = edits(vec![], vec![edit(1, "x"), edit(9, "y")]);
+    let error = f.app.apply_table_edits(&id, &missing).await.unwrap_err();
+    assert!(error.message.contains("id = 9"), "{}", error.message);
+    assert_eq!(f.query(&id, all).await, before);
+
+    let clean = edits(vec![4, 99], vec![edit(1, "x"), edit(2, "x2"), edit(3, "x2_")]);
+    let applied = f.app.apply_table_edits(&id, &clean).await.unwrap();
+    assert_eq!(applied, TableEditsApplied { deleted: 1, not_found: 1 });
+    assert_eq!(f.query(&id, all).await, [["1", "x"], ["2", "x2"], ["3", "x2_"]]);
+
+    let stale = TableEdits { fingerprint: "old".into(), ..edits(vec![1], vec![]) };
+    let error = f.app.apply_table_edits(&id, &stale).await.unwrap_err();
+    assert!(error.message.contains("connection changed"), "{}", error.message);
+    assert_eq!(f.query(&id, "SELECT count(*) FROM p").await, [["3"]]);
 }
 
 #[tokio::test]
@@ -737,6 +796,8 @@ async fn csv_import_stop_on_error_keeps_committed_batches() {
     };
     let (_, done) = import_outcome(f.app.import_table(&id, "imp", req).await.unwrap()).await;
     assert!(done.result.is_none() && !done.error.is_empty());
+    let partial = done.partial.expect("what landed before the error");
+    assert_eq!((partial.inserted, partial.skipped), (1, 1));
     assert_eq!(f.query(&id, "SELECT COUNT(*) FROM people").await, [["1"]]);
 }
 
@@ -793,6 +854,94 @@ async fn csv_import_truncates_headerless_and_booleans() {
     )
     .await;
     assert_eq!(f.query(&id, "SELECT COUNT(*) FROM flags WHERE active = 1").await, [["2"]]);
+}
+
+#[tokio::test]
+async fn emptying_the_table_first_undoes_itself_when_the_import_fails() {
+    let mut csv = String::from("id,name\n");
+    for i in 1..=50 {
+        csv.push_str(&format!("{i},n{i}\n"));
+    }
+    csv.push_str(",bad\n");
+    let (f, id, path) = import_fixture("people.csv", &csv).await;
+    f.exec(&id, "CREATE TABLE people (id INTEGER NOT NULL, name TEXT)").await;
+    f.exec(&id, "INSERT INTO people VALUES (100, 'old'), (101, 'older')").await;
+    let req = TableImportRequest {
+        path,
+        table: "people".into(),
+        truncate: true,
+        format: TableFormat::Csv(header(true)),
+        mapping: names(&["id", "name"]),
+        batch_size: 10,
+        stop_on_error: true,
+        ..Default::default()
+    };
+    let (_, done) = import_outcome(f.app.import_table(&id, "imp", req.clone()).await.unwrap()).await;
+    assert!(done.result.is_none() && !done.error.is_empty());
+    let partial = done.partial.expect("the counts beside the error");
+    assert_eq!((partial.inserted, partial.skipped), (0, 1), "the batches before the error rolled back");
+    assert_eq!(f.query(&id, "SELECT name FROM people ORDER BY id").await, [["old"], ["older"]]);
+
+    // Skipping the bad row, the rest replace the old rows.
+    let result = run_import(&f, &id, TableImportRequest { stop_on_error: false, ..req }).await;
+    assert_eq!((result.inserted, result.skipped), (50, 1));
+    assert_eq!(f.query(&id, "SELECT count(*), min(id), max(id) FROM people").await, [["50", "1", "50"]]);
+}
+
+#[tokio::test]
+async fn stopping_an_import_that_emptied_the_table_keeps_the_old_rows() {
+    let mut csv = String::from("id\n");
+    for i in 0..100_000 {
+        csv.push_str(&format!("{i}\n"));
+    }
+    let (f, id, path) = import_fixture("many.csv", &csv).await;
+    f.exec(&id, "CREATE TABLE t (id INTEGER)").await;
+    f.exec(&id, "INSERT INTO t VALUES (-1)").await;
+    let req = TableImportRequest {
+        path,
+        table: "t".into(),
+        truncate: true,
+        format: TableFormat::Csv(header(true)),
+        mapping: names(&["id"]),
+        batch_size: 1,
+        ..Default::default()
+    };
+    let handle = f.app.import_table(&id, "imp", req).await.unwrap();
+    loop {
+        match handle.events.recv().await.unwrap() {
+            barsql_app::ImportEvent::Progress(p) if p.inserted > 0 => break,
+            barsql_app::ImportEvent::Progress(_) => {}
+            barsql_app::ImportEvent::Done(done) => panic!("finished before the stop: {done:?}"),
+        }
+    }
+    assert!(f.app.cancel_query("imp"));
+    let (_, done) = import_outcome(handle).await;
+    let result = done.result.expect("a stopped import");
+    assert!(result.cancelled && result.inserted == 0, "{result:?}");
+    assert_eq!(f.query(&id, "SELECT id FROM t").await, [["-1"]]);
+}
+
+// The grid shows bytes that aren't UTF-8 as \x and hex, so they load back as bytes.
+#[tokio::test]
+async fn hex_values_load_into_blob_columns_as_bytes() {
+    let (f, id, path) = import_fixture("bytes.csv", "id,data,note\n1,\\xdeadbeef,\\x41\n").await;
+    f.exec(&id, "CREATE TABLE b (id INTEGER, data BLOB, note TEXT)").await;
+    run_import(
+        &f,
+        &id,
+        TableImportRequest {
+            path,
+            table: "b".into(),
+            format: TableFormat::Csv(header(true)),
+            mapping: names(&["id", "data", "note"]),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        f.query(&id, "SELECT typeof(data), hex(data), typeof(note), note FROM b").await,
+        [["blob", "DEADBEEF", "text", "\\x41"]]
+    );
 }
 
 #[tokio::test]
@@ -1064,6 +1213,8 @@ async fn sql_import_runs_statements_and_reports_failures() {
         import_outcome(f.app.import_sql(&id, "imp", SqlImportRequest { path, stop_on_error: true }).await.unwrap())
             .await;
     assert!(done.result.is_none() && done.error.contains("statement 2"));
+    let partial = done.partial.expect("what ran before the error");
+    assert_eq!((partial.statements, partial.skipped), (1, 0), "the CREATE TABLE ran");
     assert_eq!(f.query(&id, "SELECT COUNT(*) FROM v").await, [["0"]]);
 }
 
@@ -1085,33 +1236,25 @@ async fn imports_validate_the_request_and_the_connection() {
 }
 
 #[tokio::test]
-async fn text_files_are_written_in_chunks_with_owner_only_permissions() {
-    let f = Fixture::new();
-    let path = f.path("export.csv");
-    f.app.append_text_file(&path, "a,b\n", true).unwrap();
-    f.app.append_text_file(&path, "1,2\n", false).unwrap();
-    f.app.append_text_file(&path, "3,4", false).unwrap();
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "a,b\n1,2\n3,4");
-    std::fs::write(&path, "a much longer previous export").unwrap();
-    f.app.append_text_file(&path, "fresh", true).unwrap();
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let fresh = f.path("new.csv");
-        f.app.save_text_file(&fresh, "x").unwrap();
-        assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
-    }
-    assert!(f.app.append_text_file("", "x", true).is_err());
-}
-
-#[tokio::test]
 async fn the_pending_file_is_handed_out_once() {
     let f = Fixture::new();
     let path = f.write("launch.sqlite", "");
     f.app.set_pending_file(&path);
     assert_eq!(f.app.take_pending_file(), Some(barsql_app::sqlite_file_payload(&path)));
     assert_eq!(f.app.take_pending_file(), None);
+}
+
+#[tokio::test]
+async fn a_launch_handed_over_after_the_window_closed_is_refused() {
+    let f = Fixture::new();
+    assert!(f.app.activate(), "queued for a window that has not listened yet");
+    let window = f.app.events();
+    assert_eq!(window.try_recv(), Ok(AppEvent::Activate));
+    assert!(f.app.open_sqlite("/tmp/notes.db"));
+    assert!(matches!(window.try_recv(), Ok(AppEvent::OpenSqlite { .. })));
+    drop(window);
+    assert!(!f.app.activate(), "nothing listens once the window is gone");
+    assert!(!f.app.open_sqlite("/tmp/notes.db"));
 }
 
 #[tokio::test]
@@ -1380,7 +1523,8 @@ async fn read_only_connections_refuse_structure_changes() {
     let mut draft = Draft::from_structure(&original);
     draft.rename_column(1, "b".into());
     let plan = plan_changes(&DriverType::Sqlite, &original, &draft).unwrap();
-    assert!(f.app.apply_structure(&id, "structure", &plan).await.is_err());
+    let refused = f.app.apply_structure(&id, "structure", &plan).await.unwrap_err();
+    assert!(refused.sql.is_empty() && refused.error.message.contains("read-only"), "{refused:?}");
     f.query(&writable, "SELECT a FROM t").await;
 }
 
@@ -1392,7 +1536,8 @@ async fn a_refused_structure_change_keeps_the_table() {
     let steps =
         ["PRAGMA foreign_keys = OFF", "BEGIN", "CREATE INDEX ix ON t (missing)", "COMMIT", "PRAGMA foreign_keys = ON"];
     let plan = ChangePlan { steps: steps.map(Step::sql).into(), warnings: Vec::new() };
-    assert!(f.app.apply_structure(&id, "structure", &plan).await.is_err());
+    let failure = f.app.apply_structure(&id, "structure", &plan).await.unwrap_err();
+    assert_eq!((failure.step, failure.sql.as_str(), failure.completed_kept), (2, steps[2], false));
     assert_eq!(f.query(&id, "PRAGMA foreign_keys").await, [["1"]]);
     f.exec(&id, "INSERT INTO t (a) VALUES ('x')").await;
 }

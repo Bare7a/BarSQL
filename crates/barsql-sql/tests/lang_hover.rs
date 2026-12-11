@@ -40,6 +40,31 @@ fn describes_a_table_or_view_from_the_catalog() {
 }
 
 #[test]
+fn describes_the_table_of_a_schema_qualified_name() {
+    let users = Some(HoverSubject::Table { table: table("users", "table"), alias: None });
+    assert_eq!(subject("SELECT * FROM public.users u", "users", 1), users);
+    assert_eq!(subject("SELECT * FROM \"public\".\"users\"", "users", 1), users);
+    assert_eq!(subject("SELECT * FROM public.ghost", "ghost", 1), None);
+}
+
+#[test]
+fn bracket_quoted_qualifiers_resolve() {
+    let mut dbo_users = table("Users", "table");
+    dbo_users.schema = "dbo".into();
+    let catalog = Catalog::new(DriverType::SqlServer, vec![SchemaInfo { name: "dbo".into() }], vec![dbo_users.clone()]);
+    let at = |sql: &str, needle: &str| {
+        let offset = sql.rfind(needle).expect("needle");
+        analyze_hover(sql, offset, &parse_query(sql, &catalog), &catalog).map(|q| q.subject)
+    };
+    let users = TableBinding { schema: "dbo".into(), table: "Users".into() };
+    assert_eq!(
+        at("SELECT [u].[Name] FROM [dbo].[Users] [u]", "Name"),
+        Some(HoverSubject::Column(ColumnLookup { bindings: vec![users], name: "name".into() }))
+    );
+    assert_eq!(at("SELECT * FROM [dbo].[Users]", "Users"), Some(HoverSubject::Table { table: dbo_users, alias: None }));
+}
+
+#[test]
 fn spans_exactly_the_hovered_token() {
     let sql = "SELECT * FROM users";
     let q = hover_at(sql, "users", 1).unwrap();

@@ -18,7 +18,7 @@ pub mod update;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -30,10 +30,12 @@ pub use backup::{BackupOutcome, BackupRequest};
 pub use barsql_db::tls::install_default_provider;
 pub use barsql_io::{CsvOptions, FileFormat, ImportPreview, JsonShape, detect_format};
 pub use barsql_storage::{
-    BuilderRef, ConnectionFolder, DiagramRef, EditorSession, EditorTab, HISTORY_LIMIT, StructureRef, TablePlace,
-    TableViewRef,
+    BuilderRef, ConnectionFolder, DiagramRef, EditorSession, EditorTab, HISTORY_LIMIT, SetAside, StructureRef,
+    TablePlace, TableViewRef,
 };
-pub use edits::{ApplyError, ResultEdits, ResultTable, traced_beside_run, traced_select};
+pub use edits::{
+    ApplyError, ResultEdits, ResultTable, TableEdits, TableEditsApplied, traced_beside_run, traced_select,
+};
 pub use events::{
     AppEvent, ImportDone, ImportEvent, ImportHandle, ImportProgress, RunEvent, RunHandle, RunResult, Unsaved,
 };
@@ -67,6 +69,7 @@ struct Inner {
     tabs: tabs::Tabs,
     jobs: jobs::Jobs,
     events: (async_channel::Sender<AppEvent>, async_channel::Receiver<AppEvent>),
+    listened: AtomicBool,
     pending_file: Mutex<Option<String>>,
     // Per Unsaved store, set while its writes fail, so a run of failures is reported once.
     unsaved: [AtomicBool; 3],
@@ -102,6 +105,7 @@ impl BarApp {
                 tabs: tabs::Tabs::default(),
                 jobs: jobs::Jobs::default(),
                 events: async_channel::unbounded(),
+                listened: AtomicBool::new(false),
                 pending_file: Mutex::new(None),
                 unsaved: Default::default(),
                 mcp,
@@ -136,11 +140,19 @@ impl BarApp {
     }
 
     pub fn events(&self) -> async_channel::Receiver<AppEvent> {
+        self.inner.listened.store(true, Ordering::Relaxed);
         self.inner.events.1.clone()
     }
 
     pub(crate) fn emit(&self, event: AppEvent) {
         let _ = self.inner.events.0.try_send(event);
+    }
+
+    // Queued until something first listens; false once every listener is gone (Inner holds a receiver of its own).
+    pub(crate) fn deliver(&self, event: AppEvent) -> bool {
+        let sender = &self.inner.events.0;
+        let listening = !self.inner.listened.load(Ordering::Relaxed) || sender.receiver_count() > 1;
+        listening && sender.try_send(event).is_ok()
     }
 
     // Every connect and run goes through here, so MCP mode's limits can't be bypassed. An assistant reaches another

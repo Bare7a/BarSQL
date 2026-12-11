@@ -39,18 +39,36 @@ pub(crate) fn unescape(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+// The opposite of `unescape`, for values the server parses as TSV fields, like query parameters.
+pub(crate) fn escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 // A query that fails after rows went out ends the body with
-// `\r\n__exception__\r\n<tag>\r\n<message>\n<length> <tag>\r\n__exception__\r\n`. TSV never holds a raw `\r`,
-// so a line of just `\r` opens it. `tag` is the response's X-ClickHouse-Exception-Tag.
+// `\r\n__exception__\r\n<tag>\r\n<message>\n<length> <tag>\r\n__exception__\r\n`. A line of just `\r` opens it
+// when the marker line follows, since raw output like CSV with CRLF can hold blank lines.
+// `tag` is the response's X-ClickHouse-Exception-Tag.
 pub(crate) fn opens_exception(line: &[u8]) -> bool {
     line == b"\r"
 }
+
+pub(crate) const EXCEPTION_MARKER: &[u8] = b"__exception__\r";
 
 // The message inside an exception block, from the lines after the one that opened it.
 pub(crate) fn exception_message<'a>(mut lines: impl Iterator<Item = &'a [u8]>) -> String {
     let mut message: Vec<String> = Vec::new();
     let Some(first) = lines.next() else { return String::new() };
-    if first != b"__exception__\r" {
+    if first != EXCEPTION_MARKER {
         message.push(String::from_utf8_lossy(first).trim_end_matches('\r').to_string());
     }
     let tag = lines.next().map(|t| String::from_utf8_lossy(t).trim_end_matches('\r').to_string()).unwrap_or_default();
@@ -80,6 +98,13 @@ mod tests {
         assert_eq!(text_fields(b"\\N\t"), [None, Some(String::new())]);
         assert_eq!(unescape("é\\\\".as_bytes()), "é\\".as_bytes());
         assert_eq!(fields(b"\xde\xad"), [Some(vec![0xde, 0xad])], "bytes stay bytes");
+    }
+
+    #[test]
+    fn escaped_values_read_back_as_one_field() {
+        let value = "a\\b\tc\nd\re";
+        assert_eq!(escape(value), "a\\\\b\\tc\\nd\\re");
+        assert_eq!(text_fields(escape(value).as_bytes()), [Some(value.to_string())]);
     }
 
     #[test]

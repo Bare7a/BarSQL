@@ -69,7 +69,6 @@ pub(super) fn shape(tab: &StructureTab, cx: &App) -> Shape {
     let actions = tab.connection.driver.capabilities().structure.ref_actions;
     let fields = fields(tab);
     let at = |wanted: Field| fields.iter().position(|&field| field == wanted);
-    let cached = schema::get(cx, &tab.connection.id);
     let mut shape = Shape::new(fields.iter().map(|&field| heading(field, cx)).collect());
     for (ix, row) in tab.draft.foreign_keys.iter().enumerate() {
         let fk = &row.value;
@@ -78,19 +77,13 @@ pub(super) fn shape(tab: &StructureTab, cx: &App) -> Shape {
         let shown = fields.iter().map(|&field| value(field, fk, cx)).collect();
         let locked: Vec<usize> = at(Field::RefColumns).filter(|_| fk.ref_table.is_empty()).into_iter().collect();
         shape.row(base, shown, row.dropped, &locked);
-        let targets = cached.and_then(|cached| cached.columns(&tab.target_schema(fk), &fk.ref_table));
+        let targets = tab.from_cache.targets.get(ix).and_then(Option::as_ref);
         if let (Some(column), Some(targets)) = (at(Field::RefColumns), targets) {
             shape.cell_choices.insert((ix, column), listed(targets.iter().map(|c| c.name.clone()).collect()));
         }
     }
     let columns = tab.draft.columns.iter().filter(|row| !row.dropped).map(|row| row.column.name.clone()).collect();
-    let tables = cached
-        .map(|cached| cached.loaded_tables())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(schema, _)| *schema == tab.schema)
-        .flat_map(|(_, tables)| tables.iter().filter(|t| !schema::is_view_kind(&t.kind)).map(|t| t.name.clone()))
-        .collect();
+    let tables = tab.from_cache.tables.clone();
     let labels: Vec<String> = actions.iter().map(|&action| action_label(action, cx).to_string()).collect();
     let lists = [
         (Field::Columns, listed(columns)),
@@ -104,6 +97,24 @@ pub(super) fn shape(tab: &StructureTab, cx: &App) -> Shape {
         }
     }
     shape
+}
+
+// The tables of the tab's schema a key can reference, views left out.
+pub(super) fn tables(tab: &StructureTab, cx: &App) -> Vec<String> {
+    schema::get(cx, &tab.connection.id)
+        .map(|cached| cached.loaded_tables())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(schema, _)| *schema == tab.schema)
+        .flat_map(|(_, tables)| tables.iter().filter(|t| !schema::is_view_kind(&t.kind)).map(|t| t.name.clone()))
+        .collect()
+}
+
+// Each key's referenced columns, once loaded.
+pub(super) fn targets(tab: &StructureTab, cx: &App) -> Vec<Option<schema::Columns>> {
+    let cached = schema::get(cx, &tab.connection.id);
+    let target = |fk: &ForeignKey| cached?.columns(&tab.target_schema(fk), &fk.ref_table).cloned();
+    tab.draft.foreign_keys.iter().map(|row| target(&row.value)).collect()
 }
 
 pub(super) fn problem_columns(tab: &StructureTab, kind: &ProblemKind) -> Vec<usize> {

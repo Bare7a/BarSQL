@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use barsql_core::{ConnectionConfig, DriverType, ObjectKind, ObjectRef, QueryError};
+use barsql_core::{ConnectionConfig, DriverType, ObjectKind, ObjectRef, QueryError, TableInfo};
 use barsql_db::{ColumnMeta, ResultChunk};
+use barsql_sql::{PlanNode, QueryPlan};
 use futures_util::FutureExt as _;
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
@@ -42,6 +43,7 @@ const MAX_CONFIRM_CHARS: usize = 4_000;
 const LOG_LIMIT: u64 = 1 << 20;
 
 const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
@@ -143,15 +145,33 @@ impl Server {
             Ok(msg) => msg,
             Err(err) => return self.error(Value::Null, PARSE_ERROR, &err.to_string()),
         };
-        let method = msg["method"].as_str().unwrap_or_default();
-        // A message without a method answers one of this server's questions.
-        if method.is_empty() {
-            let waiting = msg["id"].as_str().and_then(|id| lock(&self.questions).remove(id));
-            if let Some(waiting) = waiting {
-                let _ = waiting.send(msg);
-            }
-            return;
+        // 2025-03-26 allows batches; each message is answered on its own.
+        match msg {
+            Value::Array(batch) if batch.is_empty() => self.error(Value::Null, INVALID_REQUEST, "empty batch"),
+            Value::Array(batch) => batch.into_iter().for_each(|msg| self.handle(msg)),
+            msg => self.handle(msg),
         }
+    }
+
+    fn handle(self: &Arc<Self>, msg: Value) {
+        let Some(method) = msg.get("method") else {
+            // An answer to one of this server's questions.
+            if msg.get("result").is_some() || msg.get("error").is_some() {
+                let waiting = msg["id"].as_str().and_then(|id| lock(&self.questions).remove(id));
+                if let Some(waiting) = waiting {
+                    let _ = waiting.send(msg);
+                }
+                return;
+            }
+            return self.error(msg.get("id").cloned().unwrap_or_default(), INVALID_REQUEST, "not a JSON-RPC message");
+        };
+        let Some(method) = method.as_str() else {
+            return self.error(
+                msg.get("id").cloned().unwrap_or_default(),
+                INVALID_REQUEST,
+                "`method` must be a string",
+            );
+        };
         let Some(id) = msg.get("id").cloned() else {
             if method == "notifications/cancelled" {
                 self.cancel(&msg["params"]["requestId"]);
@@ -261,14 +281,16 @@ impl Server {
 
     async fn list_tables(&self, cfg: &ConnectionConfig, args: &Value) -> Result<String, String> {
         let schema = optional(args, "schema");
+        let mut budget = MAX_RESULT_BYTES;
         if !schema.is_empty() {
             let tables = self.bar.list_tables(&cfg.id, schema).await.map_err(failed)?;
-            return Ok(json!({ "tables": tables }).to_string());
+            return Ok(listed(json!({}), tables.iter(), &mut budget).to_string());
         }
         let bundle = self.bar.load_schema_data(&cfg.id).await.map_err(failed)?;
         let schemas: Vec<&str> = bundle.schemas.iter().map(|schema| schema.name.as_str()).collect();
-        let tables: Vec<_> = bundle.loaded_tables.iter().flat_map(|loaded| &loaded.tables).collect();
-        Ok(json!({ "schemas": schemas, "tables": tables }).to_string())
+        let (schemas, _) = fit(schemas, &mut budget);
+        let tables = bundle.loaded_tables.iter().flat_map(|loaded| &loaded.tables);
+        Ok(listed(json!({ "schemas": schemas }), tables, &mut budget).to_string())
     }
 
     // Views have no structure on some engines, and their columns still help.
@@ -317,6 +339,10 @@ impl Server {
                         if let Some(error) = result.error {
                             return Err(failed(error));
                         }
+                        // An EXPLAIN comes as a plan, without rows.
+                        if let Some(plan) = &result.plan {
+                            rows = Rows { plan: Some(plan_json(plan)), seen: true, ..Default::default() };
+                        }
                     }
                     RunEvent::Done { error: Some(error), .. } => return Err(failed(error)),
                     _ => {}
@@ -325,24 +351,20 @@ impl Server {
             Ok(())
         };
         tokio::time::timeout(QUERY_TIMEOUT, read).await.map_err(|_| stopped())??;
+        if cfg.driver == DriverType::Sqlite {
+            rows.hide_path(cfg);
+        }
         Ok(rows.to_text())
     }
 
     async fn explain_query(&self, cfg: &ConnectionConfig, args: &Value, tab: &str) -> Result<String, String> {
         let (sql, analyze) = (required(args, "sql")?, args["analyze"].as_bool().unwrap_or(false));
-        let plan = tokio::time::timeout(QUERY_TIMEOUT, self.bar.explain_query(&cfg.id, tab, sql, analyze))
-            .await
-            .map_err(|_| stopped())?
-            .map_err(failed)?;
-        Ok(json!({
-            "explainSql": plan.explain_sql,
-            "analyzed": plan.analyzed,
-            "totalCost": plan.total_cost,
-            "planningMs": plan.planning_ms,
-            "executionMs": plan.execution_ms,
-            "nodes": plan.nodes,
-        })
-        .to_string())
+        let explain = self.bar.explain_query(&cfg.id, tab, sql, analyze);
+        let stop = || {
+            self.bar.cancel_query(tab);
+        };
+        let plan = stop_after(QUERY_TIMEOUT, explain, stop).await.ok_or_else(stopped)?;
+        Ok(plan_json(&plan.map_err(failed)?).to_string())
     }
 
     async fn run_change(
@@ -408,10 +430,17 @@ impl Server {
                 cfg.name
             ));
         }
+        // The user approves only what they're shown.
+        let chars = sql.chars().count();
+        if chars > MAX_CONFIRM_CHARS {
+            return Err(format!(
+                "This change is {chars} characters long, too long to show the user for approval (the limit is \
+                 {MAX_CONFIRM_CHARS}). Split it into smaller changes."
+            ));
+        }
         let id = format!("barsql-{}", self.next_question.fetch_add(1, Ordering::Relaxed));
         let (answer, answered) = oneshot::channel();
         lock(&self.questions).insert(id.clone(), answer);
-        let sql = shorten(sql.to_string(), MAX_CONFIRM_CHARS);
         let message = if preview {
             format!("Try this change on {} and roll it back?\n\n{sql}", cfg.label())
         } else {
@@ -498,6 +527,7 @@ struct Rows {
     bytes: usize,
     truncated: bool,
     seen: bool,
+    plan: Option<Value>,
 }
 
 impl Rows {
@@ -524,9 +554,37 @@ impl Rows {
         true
     }
 
+    // PRAGMA database_list names the file; list_connections shows only its name.
+    fn hide_path(&mut self, cfg: &ConnectionConfig) {
+        let given = barsql_db::sqlite::SqliteConnectOptions::from_config(cfg).path.to_string_lossy().into_owned();
+        let file = given.get(..5).filter(|scheme| scheme.eq_ignore_ascii_case("file:")).map_or(&*given, |_| {
+            let path = &given[5..];
+            path.strip_prefix("//").filter(|rest| rest.starts_with('/')).unwrap_or(path)
+        });
+        let name = database_name(cfg);
+        let mut paths: Vec<String> = [std::path::absolute(file).unwrap_or_default(), PathBuf::from(file)]
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .filter(|path| !path.is_empty() && *path != name)
+            .collect();
+        paths.sort_by_key(|path| std::cmp::Reverse(path.len()));
+        for value in self.rows.iter_mut().flatten() {
+            if let barsql_core::Value::Text(text) = value {
+                for path in &paths {
+                    if text.contains(path.as_str()) {
+                        *text = text.replace(path.as_str(), &name);
+                    }
+                }
+            }
+        }
+    }
+
     fn to_text(&self) -> String {
         if !self.seen {
             return "The statement returned no rows.".into();
+        }
+        if let Some(plan) = &self.plan {
+            return plan.to_string();
         }
         let mut answer = json!({ "columns": self.columns, "types": self.types, "rows": self.rows });
         if self.truncated {
@@ -537,6 +595,95 @@ impl Rows {
         }
         answer.to_string()
     }
+}
+
+fn plan_json(plan: &QueryPlan) -> Value {
+    let (mut nodes, mut budget, mut shown) = (json!(plan.nodes), MAX_RESULT_BYTES, 0);
+    if let Value::Array(nodes) = &mut nodes {
+        prune(nodes, &mut budget, &mut shown);
+    }
+    let mut answer = json!({
+        "explainSql": plan.explain_sql,
+        "analyzed": plan.analyzed,
+        "totalCost": plan.total_cost,
+        "planningMs": plan.planning_ms,
+        "executionMs": plan.execution_ms,
+        "nodes": nodes,
+    });
+    let total = node_count(&plan.nodes);
+    if shown < total {
+        answer["note"] = json!(format!("Only the first {shown} of {total} plan nodes are shown."));
+    }
+    answer
+}
+
+fn node_count(nodes: &[PlanNode]) -> usize {
+    nodes.iter().map(|node| 1 + node_count(&node.children)).sum()
+}
+
+// Keeps plan nodes in pre-order while they fit, so a cut plan keeps its top.
+fn prune(nodes: &mut Vec<Value>, budget: &mut usize, shown: &mut usize) {
+    let mut kept = 0;
+    for node in nodes.iter_mut() {
+        let children = node.as_object_mut().and_then(|node| node.remove("children"));
+        let size = node.to_string().len() + 1;
+        if size > *budget {
+            *budget = 0;
+            break;
+        }
+        (*budget, *shown, kept) = (*budget - size, *shown + 1, kept + 1);
+        if let Some(Value::Array(mut children)) = children {
+            prune(&mut children, budget, shown);
+            if !children.is_empty() {
+                node["children"] = Value::Array(children);
+            }
+        }
+    }
+    nodes.truncate(kept);
+}
+
+// Items in order while they fit the budget, and how many there were.
+fn fit<T: serde::Serialize>(items: impl IntoIterator<Item = T>, budget: &mut usize) -> (Vec<Value>, usize) {
+    let (mut kept, mut total) = (Vec::new(), 0);
+    for item in items {
+        total += 1;
+        if kept.len() + 1 < total {
+            continue;
+        }
+        let value = json!(item);
+        let size = value.to_string().len() + 1;
+        if size > *budget {
+            *budget = 0;
+            continue;
+        }
+        *budget -= size;
+        kept.push(value);
+    }
+    (kept, total)
+}
+
+fn listed<'a>(mut answer: Value, tables: impl IntoIterator<Item = &'a TableInfo>, budget: &mut usize) -> Value {
+    let (tables, total) = fit(tables, budget);
+    let shown = tables.len();
+    answer["tables"] = Value::from(tables);
+    if shown < total {
+        answer["note"] = json!(format!(
+            "Only {shown} of {total} tables are listed. Pass a schema, or query the catalog with run_query, to see \
+             the rest."
+        ));
+    }
+    answer
+}
+
+// None past `limit`. Stopped while still polled, since dropping it would drop its server-side cancel.
+async fn stop_after<F: Future>(limit: Duration, work: F, stop: impl FnOnce()) -> Option<F::Output> {
+    let mut work = std::pin::pin!(work);
+    if let Ok(done) = tokio::time::timeout(limit, &mut work).await {
+        return Some(done);
+    }
+    stop();
+    let _ = tokio::time::timeout(STOP_GRACE, work).await;
+    None
 }
 
 fn clip(value: barsql_core::Value) -> barsql_core::Value {

@@ -13,7 +13,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme, Disableable, Icon, Selectable, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, Selectable, StyledExt, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -185,20 +185,32 @@ fn split_message<'a>(message: &'a str, code: &str) -> (&'a str, Option<&'a str>)
     }
 }
 
+// What a result shows: its rows, a plan, a graph, an error, or else only its summary line.
 #[derive(Default)]
-struct ResultSetView {
-    grid: Option<Entity<Grid>>,
+enum Body {
+    #[default]
+    Outcome,
+    Rows(Rows),
+    Plan(Entity<PlanView>),
+    Algebra(Entity<AlgebraGraph>),
+    Error(ShownError),
+}
+
+struct Rows {
+    grid: Entity<Grid>,
     // Shown in place of the grid while charting. Built on the first toggle and kept, so its picks survive going
     // back to the grid.
     chart: Option<Entity<ChartView>>,
     charting: bool,
     _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Default)]
+struct ResultSetView {
+    body: Body,
     streaming: bool,
     rows_in: bool,
     summary: Option<ResultSummary>,
-    plan: Option<Entity<PlanView>>,
-    algebra: Option<Entity<AlgebraGraph>>,
-    error: Option<ShownError>,
     statement: Option<String>,
     // Set once the rows turn out to be one table's, for its keys.
     table: Option<ResultTable>,
@@ -225,10 +237,38 @@ impl Drop for Lookup {
 
 impl ResultSetView {
     // An error or a plan takes the grid's place, and what was traced of its rows goes with it.
-    fn drop_grid(&mut self) {
-        self.grid = None;
-        self._subscriptions.clear();
+    fn replace_body(&mut self, body: Body) {
+        self.body = body;
         (self.lookup_due, self.resolving, self.table, self.editor) = (false, None, None, None);
+    }
+
+    fn grid(&self) -> Option<&Entity<Grid>> {
+        match &self.body {
+            Body::Rows(rows) => Some(&rows.grid),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn chart(&self) -> Option<&Entity<ChartView>> {
+        match &self.body {
+            Body::Rows(rows) => rows.chart.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn plan(&self) -> Option<&Entity<PlanView>> {
+        match &self.body {
+            Body::Plan(plan) => Some(plan),
+            _ => None,
+        }
+    }
+
+    fn error(&self) -> Option<&ShownError> {
+        match &self.body {
+            Body::Error(error) => Some(error),
+            _ => None,
+        }
     }
 
     fn awaits_keys(&self) -> bool {
@@ -241,23 +281,33 @@ impl ResultSetView {
     }
 
     fn rows(&self, cx: &App) -> usize {
-        self.grid.as_ref().map_or(0, |grid| grid.read(cx).set().rows())
+        self.grid().map_or(0, |grid| grid.read(cx).set().rows())
+    }
+
+    // The grid toolbar's count, without a time until the result ends.
+    fn rows_line(&self, cx: &App) -> SharedString {
+        let loaded = self.rows(cx) as i64;
+        match &self.summary {
+            _ if self.streaming => t_count(cx, "results.metaRowsSoFar", loaded, &[]),
+            Some(summary) => {
+                t_count(cx, "results.metaRows", summary.row_count, &[("ms", &summary.duration_ms.to_string())])
+            }
+            None => t_count(cx, "results.metaRows", loaded, &[("ms", "0")]),
+        }
     }
 
     // Nothing to look at but the summary line.
     fn is_plain(&self) -> bool {
-        self.grid.is_none() && self.plan.is_none() && self.algebra.is_none() && self.error.is_none()
+        matches!(self.body, Body::Outcome)
     }
 
     // Row count for a grid, affected rows for a write, and no badge for errors, plans or DDL.
     fn count(&self, cx: &App) -> Option<i64> {
-        if self.error.is_some() || self.plan.is_some() {
-            return None;
-        }
         let summary = self.summary.as_ref();
-        match self.grid {
-            Some(_) => Some(summary.map_or(self.rows(cx) as i64, |s| s.row_count)),
-            None => {
+        match self.body {
+            Body::Error(_) | Body::Plan(_) => None,
+            Body::Rows(_) => Some(summary.map_or(self.rows(cx) as i64, |s| s.row_count)),
+            Body::Outcome | Body::Algebra(_) => {
                 let affected = summary.map_or(0, |s| s.affected_rows);
                 (affected != 0 || self.statement.as_deref().is_some_and(counts_rows)).then_some(affected)
             }
@@ -265,9 +315,30 @@ impl ResultSetView {
     }
 }
 
+const PREVIEW_CHARS: usize = 120;
+
 fn statement_tooltip(statement: &str) -> SharedString {
-    let line = code_of(statement).split_whitespace().collect::<Vec<_>>().join(" ");
-    line.chars().take(120).collect::<String>().into()
+    preview(code_of(statement).chars()).into()
+}
+
+// Whitespace runs as one space, reading no further than the preview needs, as tabs draw every frame.
+fn preview(text: impl Iterator<Item = char>) -> String {
+    let (mut line, mut chars, mut gap) = (String::new(), 0, false);
+    for c in text {
+        if c.is_whitespace() {
+            gap = chars > 0;
+            continue;
+        }
+        for c in gap.then_some(' ').into_iter().chain([c]) {
+            line.push(c);
+            chars += 1;
+            if chars == PREVIEW_CHARS {
+                return line;
+            }
+        }
+        gap = false;
+    }
+    line
 }
 
 // Leading comments would fill a preview, so it starts at the code unless there's none.
@@ -282,6 +353,29 @@ fn counts_rows(statement: &str) -> bool {
         first_keyword(code_of(statement)).as_str(),
         "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "COPY" | "REPLACE" | "LOAD" | "WITH" | "SELECT"
     )
+}
+
+// A tab of the strip above the results, result or Messages alike.
+fn tab(id: ElementId, selector: impl FnOnce() -> String, color: Hsla, theme: &Theme) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .debug_selector(selector)
+        .relative()
+        .flex_none()
+        .h_full()
+        .gap(rems(0.462))
+        .pb(rems(0.154))
+        .px(rems(0.769))
+        .border_r_1()
+        .border_color(theme.border)
+        .whitespace_nowrap()
+        .text_size(TEXT_SM)
+        .text_color(color)
+        .cursor_pointer()
+}
+
+fn underline(color: Hsla) -> Div {
+    div().absolute().left_0().right_0().bottom_0().h(rems(0.154)).bg(color)
 }
 
 // t_count, with the count grouped as the language writes numbers.
@@ -366,13 +460,17 @@ impl ResultsPanel {
             let shown = self.shown_grid().cloned();
             for set in &mut self.sets {
                 (set.lookup_due, set.resolving, set.editor) = (false, None, None);
-                if let (Some(_), Some(grid)) = (set.table.take(), &set.grid) {
+                if let (Some(_), Some(grid)) = (set.table.take(), set.grid()) {
                     grid.update(cx, |grid, cx| grid.clear_overlay(cx));
                 }
             }
             self.shown_changed(shown, cx);
         }
-        for graph in self.sets.iter().filter_map(|set| set.algebra.as_ref()) {
+        let graphs = self.sets.iter().filter_map(|set| match &set.body {
+            Body::Algebra(graph) => Some(graph),
+            _ => None,
+        });
+        for graph in graphs {
             graph.update(cx, |graph, cx| graph.set_connection(connection.clone(), cx));
         }
         self.connection = Some(connection);
@@ -430,7 +528,7 @@ impl ResultsPanel {
             let meant = meant.to_string();
             let _ = this.update(cx, |this, cx| {
                 let set = this.sets.get_mut(index).filter(|set| set.statement.as_deref() == Some(statement.as_str()));
-                let Some(error) = set.and_then(|set| set.error.as_mut()) else { return };
+                let Some(Body::Error(error)) = set.map(|set| &mut set.body) else { return };
                 let Some(info) = error.info.as_mut().filter(|info| info.hint.is_empty()) else { return };
                 info.hint = t_with(cx, "errors.didYouMean", &[("name", &meant)]).to_string();
                 let position = info.position;
@@ -445,12 +543,12 @@ impl ResultsPanel {
 
     #[cfg(test)]
     pub(crate) fn shown_error(&self) -> Option<QueryError> {
-        self.sets.get(self.active)?.error.as_ref()?.info.clone()
+        self.sets.get(self.active)?.error()?.info.clone()
     }
 
     #[cfg(test)]
     pub(crate) fn shown_fix(&self) -> Option<Fix> {
-        self.sets.get(self.active)?.error.as_ref()?.fix.clone()
+        self.sets.get(self.active)?.error()?.fix.clone()
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
@@ -497,7 +595,7 @@ impl ResultsPanel {
 
     // The active result's grid, unless the Messages tab covers it or its rows wait for their keys.
     pub(crate) fn shown_grid(&self) -> Option<&Entity<Grid>> {
-        self.sets.get(self.active).filter(|set| !self.messages_open && !set.grid_waits())?.grid.as_ref()
+        self.sets.get(self.active).filter(|set| !self.messages_open && !set.grid_waits())?.grid()
     }
 
     fn is_active(&self, grid: &Entity<Grid>) -> bool {
@@ -511,27 +609,24 @@ impl ResultsPanel {
 
     pub fn show_error(&mut self, error: QueryError, cx: &mut Context<Self>) {
         let error = ShownError::new(error, cx);
-        self.show(ResultSetView { error: Some(error), ..Default::default() }, cx);
+        self.show(ResultSetView { body: Body::Error(error), ..Default::default() }, cx);
     }
 
     pub fn show_plan(&mut self, plan: QueryPlan, cx: &mut Context<Self>) {
         let plan = cx.new(|cx| PlanView::new(plan, cx));
-        self.show(ResultSetView { plan: Some(plan), ..Default::default() }, cx);
+        self.show(ResultSetView { body: Body::Plan(plan), ..Default::default() }, cx);
     }
 
     pub fn show_algebra(&mut self, graph: Entity<AlgebraGraph>, cx: &mut Context<Self>) {
-        self.show(ResultSetView { algebra: Some(graph), ..Default::default() }, cx);
+        self.show(ResultSetView { body: Body::Algebra(graph), ..Default::default() }, cx);
     }
 
     #[cfg(any(test, feature = "snapshot"))]
     pub(crate) fn algebra(&self) -> Option<&Entity<AlgebraGraph>> {
-        self.sets.get(self.active)?.algebra.as_ref()
-    }
-
-    // A batch's later results carry its whole text too, and only its first can be traced.
-    fn first_of_statement(&self, index: usize, statement: &str) -> bool {
-        let before = index.checked_sub(1).and_then(|prev| self.sets.get(prev));
-        before.and_then(|set| set.statement.as_deref()) != Some(statement)
+        match &self.sets.get(self.active)?.body {
+            Body::Algebra(graph) => Some(graph),
+            _ => None,
+        }
     }
 
     fn slot(&mut self, index: usize) -> &mut ResultSetView {
@@ -547,7 +642,7 @@ impl ResultsPanel {
         let mut failed = None;
         let before = self.shown_grid().cloned();
         match event {
-            RunEvent::Meta { result_index, columns, statement, .. } => {
+            RunEvent::Meta { result_index, statement_start, columns, statement, .. } => {
                 let dialect = self.dialect;
                 let grid = cx.new(|cx| {
                     let mut grid = Grid::new(columns, cx);
@@ -556,10 +651,10 @@ impl ResultsPanel {
                 });
                 let subscriptions =
                     vec![cx.observe(&grid, |_, _, cx| cx.notify()), cx.subscribe_in(&grid, window, Self::grid_event)];
-                let first = self.first_of_statement(result_index, &statement);
+                // A SQL Server batch's later results carry its whole text too, and only its first can be traced.
+                let first = statement_start == result_index;
                 *self.slot(result_index) = ResultSetView {
-                    grid: Some(grid),
-                    _subscriptions: subscriptions,
+                    body: Body::Rows(Rows { grid, chart: None, charting: false, _subscriptions: subscriptions }),
                     streaming: true,
                     statement: Some(statement),
                     lookup_due: first,
@@ -572,7 +667,7 @@ impl ResultsPanel {
             }
             RunEvent::Rows { result_index, chunk } => {
                 if let Some(set) = self.sets.get_mut(result_index).filter(|s| s.streaming)
-                    && let Some(grid) = set.grid.clone()
+                    && let Some(grid) = set.grid().cloned()
                 {
                     set.rows_in |= chunk.rows() > 0;
                     grid.update(cx, |grid, cx| grid.push(chunk, cx));
@@ -603,13 +698,11 @@ impl ResultsPanel {
                 set.streaming = false;
                 set.statement = Some(result.statement);
                 if let Some(error) = shown {
-                    set.drop_grid();
-                    set.error = Some(error);
+                    set.replace_body(Body::Error(error));
                 } else {
                     failed = Some(false);
                     if let Some(plan) = plan {
-                        set.drop_grid();
-                        set.plan = Some(plan);
+                        set.replace_body(Body::Plan(plan));
                     } else {
                         set.summary = result.summary;
                     }
@@ -626,7 +719,7 @@ impl ResultsPanel {
             // A batch-level failure, like no session, replaces every result.
             RunEvent::Done { error: Some(error), .. } => {
                 let error = ShownError::new(error, cx);
-                self.sets = vec![ResultSetView { error: Some(error), ..Default::default() }];
+                self.sets = vec![ResultSetView { body: Body::Error(error), ..Default::default() }];
                 self.active = 0;
             }
             // A run that only said something opens on what it said, like a DO block's notices. One that starts with
@@ -672,23 +765,19 @@ impl ResultsPanel {
     // Rows streamed so far, while the shown result is still streaming.
     pub fn streamed_rows(&self, cx: &App) -> Option<usize> {
         let set = self.sets.get(self.active)?;
-        (set.streaming && set.error.is_none() && set.plan.is_none()).then(|| set.rows(cx))
+        (set.streaming && !matches!(set.body, Body::Error(_) | Body::Plan(_))).then(|| set.rows(cx))
     }
 
     #[cfg(test)]
     pub fn status(&self, cx: &App) -> ResultStatus {
         let Some(set) = self.sets.get(self.active) else { return ResultStatus::Empty };
-        if let Some(error) = &set.error {
-            return ResultStatus::Error(error.message.clone());
+        match &set.body {
+            Body::Error(error) => ResultStatus::Error(error.message.clone()),
+            Body::Plan(_) | Body::Algebra(_) => ResultStatus::Empty,
+            _ if set.streaming => ResultStatus::Streaming,
+            Body::Rows(_) => ResultStatus::Rows { count: set.count(cx).unwrap_or(0) },
+            Body::Outcome => ResultStatus::Affected { count: set.count(cx).unwrap_or(0) },
         }
-        if set.plan.is_some() || set.algebra.is_some() {
-            return ResultStatus::Empty;
-        }
-        if set.streaming {
-            return ResultStatus::Streaming;
-        }
-        let count = set.count(cx).unwrap_or(0);
-        if set.grid.is_some() { ResultStatus::Rows { count } } else { ResultStatus::Affected { count } }
     }
 
     #[cfg(test)]
@@ -697,7 +786,7 @@ impl ResultsPanel {
     }
 
     pub(crate) fn active_grid(&self) -> Option<Entity<Grid>> {
-        self.sets.get(self.active).filter(|set| !set.grid_waits())?.grid.clone()
+        self.sets.get(self.active).filter(|set| !set.grid_waits())?.grid().cloned()
     }
 
     pub(crate) fn awaits_keys(&self) -> bool {
@@ -706,19 +795,19 @@ impl ResultsPanel {
 
     #[cfg(any(test, feature = "snapshot"))]
     pub(crate) fn active_plan(&self) -> Option<Entity<PlanView>> {
-        self.sets.get(self.active)?.plan.clone()
+        self.sets.get(self.active)?.plan().cloned()
     }
 
     #[cfg(test)]
     pub(crate) fn active_error(&self) -> Option<ShownError> {
-        self.sets.get(self.active)?.error.clone()
+        self.sets.get(self.active)?.error().cloned()
     }
 
     // GPUI scrolls an x-only overflow sideways with the vertical wheel.
     fn tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let lang = cx.global::<I18n>().lang().to_string();
-        let ordinals = ordinals(self.sets.iter().map(|set| set.plan.is_some()));
+        let ordinals = ordinals(self.sets.iter().map(|set| set.plan().is_some()));
         let panel = cx.entity().downgrade();
         let mut tabs: Vec<AnyElement> = self
             .sets
@@ -727,8 +816,8 @@ impl ResultsPanel {
             .enumerate()
             .map(|(ix, (set, n))| {
                 let active = ix == self.active && !self.messages_open;
-                let failed = set.error.is_some();
-                let key = if set.plan.is_some() { "results.planLabel" } else { "results.resultLabel" };
+                let failed = set.error().is_some();
+                let key = if set.plan().is_some() { "results.planLabel" } else { "results.resultLabel" };
                 let color = match (failed, active) {
                     (true, _) => theme.danger,
                     (false, true) => theme.foreground,
@@ -739,30 +828,13 @@ impl ResultsPanel {
                     form::badge(format_number(count as f64, 0, &lang), color)
                 });
                 let tooltip = set.statement.as_deref().map(statement_tooltip).filter(|tip| !tip.is_empty());
-                h_flex()
-                    .id(("result-tab", ix))
-                    .debug_selector(move || format!("result-tab-{ix}"))
-                    .relative()
-                    .flex_none()
-                    .h_full()
-                    .gap(rems(0.462))
-                    .pb(rems(0.154))
-                    .px(rems(0.769))
-                    .border_r_1()
-                    .border_color(theme.border)
-                    .whitespace_nowrap()
-                    .text_size(TEXT_SM)
-                    .text_color(color)
-                    .cursor_pointer()
+                tab(("result-tab", ix).into(), move || format!("result-tab-{ix}"), color, &theme)
                     .when(!failed, |el| el.hover(|style| style.text_color(theme.foreground)))
-                    .when(set.plan.is_some(), |el| el.child(Icon::new(Lucide::Route).size(ICON_XS).opacity(0.75)))
+                    .when(set.plan().is_some(), |el| el.child(Icon::new(Lucide::Route).size(ICON_XS).opacity(0.75)))
                     .child(t_with(cx, key, &[("n", &n.to_string())]))
                     .children(badge)
                     .when(failed, |el| el.child(Icon::new(Lucide::CircleAlert).size(ICON_XS)))
-                    .when(active, |el| {
-                        let underline = if failed { theme.danger } else { theme.primary };
-                        el.child(div().absolute().left_0().right_0().bottom_0().h(rems(0.154)).bg(underline))
-                    })
+                    .when(active, |el| el.child(underline(if failed { theme.danger } else { theme.primary })))
                     .when_some(tooltip, |el, tip| {
                         el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     })
@@ -775,7 +847,7 @@ impl ResultsPanel {
             })
             .collect();
         if !self.messages.is_empty() {
-            let copy = panel.clone();
+            let copy = panel;
             tabs.push(
                 self.messages_tab(&lang, cx)
                     .context_menu(move |menu, _, cx| {
@@ -817,41 +889,27 @@ impl ResultsPanel {
             (false, false) => theme.muted_foreground,
         };
         let hover = theme.foreground;
-        let underline = theme.primary;
-        h_flex()
-            .id("result-tab-messages")
-            .debug_selector(|| "result-tab-messages".into())
-            .relative()
-            .flex_none()
-            .h_full()
-            .gap(rems(0.462))
-            .pb(rems(0.154))
-            .px(rems(0.769))
-            .border_r_1()
-            .border_color(theme.border)
-            .whitespace_nowrap()
-            .text_size(TEXT_SM)
-            .text_color(color)
-            .cursor_pointer()
+        let line = theme.primary;
+        tab("result-tab-messages".into(), || "result-tab-messages".into(), color, theme)
             .hover(move |style| style.text_color(hover))
             .child(Icon::new(Lucide::MessageSquareText).size(ICON_XS).opacity(0.75))
             .child(t(cx, "results.messages"))
             .child(form::badge(format_number(self.messages.total() as f64, 0, lang), badge_color))
-            .when(active, |el| el.child(div().absolute().left_0().right_0().bottom_0().h(rems(0.154)).bg(underline)))
+            .when(active, |el| el.child(underline(line)))
             .on_click(cx.listener(|this, _, _, cx| this.open_messages(cx)))
     }
 
     // The statement and outcome a result's messages are listed under.
     fn heading(&self, index: usize, cx: &App) -> Heading {
         let set = self.sets.get(index);
-        let n = ordinals(self.sets.iter().map(|set| set.plan.is_some())).get(index).copied().unwrap_or(index + 1);
-        let key = if set.is_some_and(|set| set.plan.is_some()) { "results.planLabel" } else { "results.resultLabel" };
+        let n = ordinals(self.sets.iter().map(|set| set.plan().is_some())).get(index).copied().unwrap_or(index + 1);
+        let key = if set.is_some_and(|set| set.plan().is_some()) { "results.planLabel" } else { "results.resultLabel" };
         let outcome = match set {
             None => SharedString::default(),
-            Some(set) if set.error.is_some() => t(cx, "results.outcomeError"),
-            Some(set) if set.plan.is_some() => t(cx, "results.outcomePlan"),
+            Some(set) if set.error().is_some() => t(cx, "results.outcomeError"),
+            Some(set) if set.plan().is_some() => t(cx, "results.outcomePlan"),
             Some(set) if set.streaming => t(cx, "results.outcomeRunning"),
-            Some(set) => match (set.grid.is_some(), set.count(cx)) {
+            Some(set) => match (set.grid().is_some(), set.count(cx)) {
                 (true, Some(count)) => t_count(cx, "results.outcomeRows", count, &[]),
                 (false, Some(count)) => t_count(cx, "results.outcomeAffected", count, &[]),
                 (_, None) => SharedString::default(),
@@ -861,7 +919,7 @@ impl ResultsPanel {
             label: t_with(cx, key, &[("n", &n.to_string())]),
             statement: set.and_then(|set| set.statement.as_deref()).map(statement_tooltip).unwrap_or_default(),
             outcome,
-            failed: set.is_some_and(|set| set.error.is_some()),
+            failed: set.is_some_and(|set| set.error().is_some()),
         }
     }
 
@@ -946,34 +1004,33 @@ impl ResultsPanel {
     ) -> PopupMenu {
         let Some(panel) = this.upgrade() else { return menu };
         let Some(set) = panel.read(cx).sets.get(ix) else { return menu };
-        let (grid, plan) = (set.grid.clone(), set.plan.clone());
-        let error = set.error.as_ref().map(|error| error.message.to_string());
+        // Weak, as the trigger keeps the built menu after it closes.
+        let (grid, plan) = (set.grid().map(Entity::downgrade), set.plan().map(Entity::downgrade));
+        let error = set.error().map(|error| error.message.to_string());
         let statement = set.statement.clone().filter(|statement| !statement.trim().is_empty());
         let mut menu = menu;
         if let Some(grid) = grid {
             let (all, export, formats) = (grid.clone(), grid.clone(), grid);
             menu = menu
                 .item(PopupMenuItem::new(t(cx, "results.copyAllRows")).on_click(move |_, window, cx| {
-                    all.update(cx, |grid, cx| grid.copy_all(grid::copy_format(cx), window, cx));
+                    let _ = all.update(cx, |grid, cx| grid.copy_all(grid::copy_format(cx), window, cx));
                 }))
                 .submenu(t(cx, "grid.copyAs"), window, cx, move |menu, _, cx| {
                     EXPORT_FORMATS.into_iter().fold(menu, |menu, format| {
                         let grid = formats.clone();
                         menu.item(PopupMenuItem::new(grid::format_label(format, cx)).on_click(move |_, window, cx| {
-                            grid.update(cx, |grid, cx| grid.copy_all(format, window, cx));
+                            let _ = grid.update(cx, |grid, cx| grid.copy_all(format, window, cx));
                         }))
                     })
                 })
-                .item(
-                    PopupMenuItem::new(t(cx, "results.contextExportAs"))
-                        .on_click(move |_, _, cx| export.update(cx, |_, cx| cx.emit(GridEvent::Export))),
-                );
+                .item(PopupMenuItem::new(t(cx, "results.contextExportAs")).on_click(move |_, _, cx| {
+                    let _ = export.update(cx, |_, cx| cx.emit(GridEvent::Export));
+                }));
         }
         if let Some(plan) = plan {
-            menu = menu.item(
-                PopupMenuItem::new(t(cx, "results.planCopy"))
-                    .on_click(move |_, _, cx| plan.update(cx, |plan, cx| plan.copy_raw(cx))),
-            );
+            menu = menu.item(PopupMenuItem::new(t(cx, "results.planCopy")).on_click(move |_, _, cx| {
+                let _ = plan.update(cx, |plan, cx| plan.copy_raw(cx));
+            }));
         }
         if let Some(error) = error {
             menu = menu.item(PopupMenuItem::new(t(cx, "results.copyError")).on_click(move |_, _, cx| {
@@ -1253,7 +1310,7 @@ impl ResultsPanel {
 
     // For the snapshot hook.
     pub fn grid_focus(&self, cx: &App) -> Option<FocusHandle> {
-        Some(self.sets.get(self.active)?.grid.as_ref()?.focus_handle(cx))
+        Some(self.sets.get(self.active)?.grid()?.focus_handle(cx))
     }
 
     fn grid_event(&mut self, grid: &Entity<Grid>, event: &GridEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1286,10 +1343,7 @@ impl ResultsPanel {
                 let meta = &state.set().columns[*column];
                 let (name, type_name) = (meta.name.clone(), meta.type_name.clone());
                 let value = state.shown(*row, *column).display().map(str::to_string);
-                let (grid, row, column) = (grid.downgrade(), *row, *column);
-                let on_save: cell_viewer::OnSave = Rc::new(move |value, _, cx| {
-                    grid.update(cx, |_, cx| cx.emit(GridEvent::EditCell { row, column, value })).ok();
-                });
+                let on_save = save_cell(grid, *row, *column, cx);
                 cell_viewer::open_editor(name, type_name, value, on_save, window, cx);
             }
             GridEvent::OpenForeignKey { row, column } => self.open_foreign_key(grid, *row, *column, window, cx),
@@ -1298,7 +1352,7 @@ impl ResultsPanel {
     }
 
     fn index_of(&self, grid: &Entity<Grid>) -> Option<usize> {
-        self.sets.iter().position(|set| set.grid.as_ref() == Some(grid))
+        self.sets.iter().position(|set| set.grid() == Some(grid))
     }
 
     fn editable(&self) -> bool {
@@ -1310,7 +1364,7 @@ impl ResultsPanel {
         let Some(connection) = self.connection.clone() else { return };
         let tab = self.tab_id.clone();
         let Some(set) = self.sets.get_mut(index).filter(|set| set.lookup_due) else { return };
-        let (Some(grid), Some(statement)) = (set.grid.clone(), set.statement.clone()) else { return };
+        let (Some(grid), Some(statement)) = (set.grid().cloned(), set.statement.clone()) else { return };
         set.lookup_due = false;
         if traced_select(&connection.driver, &statement).is_none() {
             return;
@@ -1343,7 +1397,7 @@ impl ResultsPanel {
 
     fn show_rows(&mut self, index: usize, grid: &Entity<Grid>, cx: &mut Context<Self>) {
         let shown = self.shown_grid().cloned();
-        let set = self.sets.get_mut(index).filter(|set| set.grid.as_ref() == Some(grid));
+        let set = self.sets.get_mut(index).filter(|set| set.grid() == Some(grid));
         if set.and_then(|set| set.resolving.as_mut()).and_then(|lookup| lookup.hold.take()).is_some() {
             self.shown_changed(shown, cx);
         }
@@ -1359,7 +1413,7 @@ impl ResultsPanel {
 
     fn install_table(&mut self, index: usize, grid: &Entity<Grid>, table: ResultTable, cx: &mut Context<Self>) {
         let writable = self.editable();
-        let Some(set) = self.sets.get_mut(index).filter(|set| set.grid.as_ref() == Some(grid)) else { return };
+        let Some(set) = self.sets.get_mut(index).filter(|set| set.grid() == Some(grid)) else { return };
         set.editor = writable.then(|| ResultEditor::new(table.clone(), grid.read(cx).set())).flatten();
         // SQL INSERTs name the table only when every column is its own, under the same name.
         let names = grid.read(cx).set().columns.iter().map(|meta| Some(meta.name.as_str()));
@@ -1374,7 +1428,7 @@ impl ResultsPanel {
     fn sync_overlay(&mut self, index: usize, cx: &mut Context<Self>) {
         let editable = self.editable();
         let Some(set) = self.sets.get(index) else { return };
-        let (Some(grid), Some(table)) = (&set.grid, &set.table) else { return };
+        let (Some(grid), Some(table)) = (set.grid(), &set.table) else { return };
         let rows = grid.read(cx).set();
         let overlay = match &set.editor {
             Some(editor) => editor.overlay(rows, editable && !editor.applying && !set.streaming),
@@ -1395,7 +1449,7 @@ impl ResultsPanel {
         let Some(connection) = self.connection.clone() else { return };
         let Some(table) = self.index_of(grid).and_then(|index| self.sets[index].table.as_ref()) else { return };
         let Some(info) = result_edits::column_info(table, column) else { return };
-        let (schema, target) = (table.schema.clone(), info.foreign_table.clone());
+        let (schema, target) = (info.foreign_schema_in(&table.schema).to_string(), info.foreign_table.clone());
         let value = OwnedCell::new(grid.read(cx).shown(row, column));
         let filter = referenced_row(&connection, &schema, &target, &info.foreign_column, value, cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -1458,7 +1512,7 @@ impl ResultsPanel {
         let Some(connection) = self.connection.clone().filter(|connection| !connection.read_only) else { return };
         let tab = self.tab_id.clone();
         let Some(set) = self.sets.get_mut(index) else { return };
-        let (Some(grid), Some(editor)) = (set.grid.clone(), set.editor.as_mut()) else { return };
+        let (Some(grid), Some(editor)) = (set.grid().cloned(), set.editor.as_mut()) else { return };
         if !editor.has_pending() || editor.applying {
             return;
         }
@@ -1484,7 +1538,7 @@ impl ResultsPanel {
         cx: &mut Context<Self>,
     ) {
         let dialect = self.dialect;
-        if let Some(set) = self.sets.get_mut(index).filter(|set| set.grid.as_ref() == Some(grid))
+        if let Some(set) = self.sets.get_mut(index).filter(|set| set.grid() == Some(grid))
             && let Some(editor) = set.editor.as_mut()
         {
             editor.applying = false;
@@ -1561,26 +1615,24 @@ impl ResultsPanel {
             )))
     }
 
-    fn grid(&self, set: &ResultSetView, grid: &Entity<Grid>, cx: &mut Context<Self>) -> AnyElement {
-        let rows =
-            set.summary.as_ref().filter(|_| !set.streaming).map_or(grid.read(cx).set().rows() as i64, |s| s.row_count);
-        let ms = set.summary.as_ref().map_or(0, |s| s.duration_ms);
-        let meta = t_count(cx, "results.metaRows", rows, &[("ms", &ms.to_string())]);
+    fn grid(&self, set: &ResultSetView, rows: &Rows, cx: &mut Context<Self>) -> AnyElement {
+        let grid = &rows.grid;
+        let meta = set.rows_line(cx);
         let toggle = Button::new("chart-toggle")
             .debug_selector(|| "chart-toggle".into())
             .tool(Icon::new(Lucide::ChartColumn), ICON_XS, t(cx, "chart.title"))
-            .selected(set.charting)
+            .selected(rows.charting)
             .tooltip(t(cx, "chart.tooltip"))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_chart(window, cx)))
             .into_any_element();
-        let body = match &set.chart {
-            Some(chart) if set.charting => chart.clone().into_any_element(),
+        let body = match &rows.chart {
+            Some(chart) if rows.charting => chart.clone().into_any_element(),
             _ => grid.clone().into_any_element(),
         };
         let edit_bar = set.editor.as_ref().filter(|editor| editor.has_pending() || editor.applying);
         v_flex()
             .size_full()
-            .child(grid::toolbar(grid, meta, None, Some(toggle), !set.charting, grid::CountAlign::Edge, cx))
+            .child(grid::toolbar(grid, meta, None, Some(toggle), !rows.charting, grid::CountAlign::Edge, cx))
             .child(div().flex_1().min_h_0().child(body))
             .children(edit_bar.map(|editor| self.edit_bar(editor, cx)))
             .into_any_element()
@@ -1588,11 +1640,11 @@ impl ResultsPanel {
 
     // Swaps the active result's grid for a chart of it, and back.
     pub(crate) fn toggle_chart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(set) = self.sets.get_mut(self.active) else { return };
-        let Some(grid) = set.grid.clone() else { return };
-        set.charting = !set.charting;
-        if set.charting && set.chart.is_none() {
-            set.chart = Some(cx.new(|cx| ChartView::new(grid, window, cx)));
+        let Some(ResultSetView { body: Body::Rows(rows), .. }) = self.sets.get_mut(self.active) else { return };
+        rows.charting = !rows.charting;
+        if rows.charting && rows.chart.is_none() {
+            let grid = rows.grid.clone();
+            rows.chart = Some(cx.new(|cx| ChartView::new(grid, window, cx)));
         }
         cx.notify();
     }
@@ -1604,7 +1656,10 @@ impl ResultsPanel {
 
     #[cfg(any(test, feature = "snapshot"))]
     pub(crate) fn chart(&self) -> Option<Entity<ChartView>> {
-        self.sets.get(self.active).filter(|set| set.charting)?.chart.clone()
+        match &self.sets.get(self.active)?.body {
+            Body::Rows(rows) if rows.charting => rows.chart.clone(),
+            _ => None,
+        }
     }
 }
 
@@ -1615,16 +1670,14 @@ impl Render for ResultsPanel {
         let body = match self.sets.get(self.active) {
             _ if self.messages_open => self.messages_view(window, cx),
             None => self.empty(None, cx),
-            Some(set) => match (&set.error, &set.plan, &set.grid) {
-                (Some(error), ..) => self.error(error, set.statement.as_deref(), cx),
-                (None, Some(plan), _) => plan.clone().into_any_element(),
+            Some(set) => match &set.body {
+                Body::Error(error) => self.error(error, set.statement.as_deref(), cx),
+                Body::Plan(plan) => plan.clone().into_any_element(),
                 // As before any result, while the tab's progress line says more is coming.
-                (None, None, Some(_)) if set.grid_waits() => self.empty(None, cx),
-                (None, None, Some(grid)) => self.grid(set, grid, cx),
-                (None, None, None) => match &set.algebra {
-                    Some(graph) => graph.clone().into_any_element(),
-                    None => self.empty(Some(set), cx),
-                },
+                Body::Rows(_) if set.grid_waits() => self.empty(None, cx),
+                Body::Rows(rows) => self.grid(set, rows, cx),
+                Body::Algebra(graph) => graph.clone().into_any_element(),
+                Body::Outcome => self.empty(Some(set), cx),
             },
         };
         // Panel colour behind the tabs, the grid toolbar and everything around the grid.
@@ -1638,7 +1691,22 @@ impl Render for ResultsPanel {
 
 #[cfg(test)]
 mod label_tests {
-    use super::{counts_rows, ordinals, split_message, statement_tooltip};
+    use super::{counts_rows, ordinals, preview, split_message, statement_tooltip};
+
+    // As joining every word and keeping 120 characters did, reading only what it keeps.
+    #[test]
+    fn a_preview_reads_no_further_than_it_shows() {
+        let joined = |text: &str| -> String {
+            text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect()
+        };
+        let long = format!("INSERT INTO t VALUES {}", "(1, 'é  x'),\n".repeat(100_000));
+        for text in ["", "  a\t b  ", &"w".repeat(119), &format!("{} b", "w".repeat(119)), &long] {
+            assert_eq!(preview(text.chars()), joined(text));
+        }
+        let mut read = 0;
+        preview(long.chars().inspect(|_| read += 1));
+        assert!(read <= 130, "read {read} of {} characters", long.chars().count());
+    }
 
     #[test]
     fn previews_start_at_the_code_and_only_writes_count_rows() {
@@ -1890,7 +1958,13 @@ mod messages_tests {
         rows.push_number(|s| s.push('1'));
         rows.end_row();
         let events = vec![
-            RunEvent::Meta { result_index: 0, columns, statement: "SELECT 1".into(), catalog: Default::default() },
+            RunEvent::Meta {
+                result_index: 0,
+                statement_start: 0,
+                columns,
+                statement: "SELECT 1".into(),
+                catalog: Default::default(),
+            },
             RunEvent::Rows { result_index: 0, chunk: Arc::new(rows.finish()) },
             done(0, "SELECT 1", 1),
             messages(0, vec![ServerMessage::new(MessageLevel::Warning, "1292: truncated")]),
@@ -1936,7 +2010,7 @@ mod editor_tests {
     use barsql_core::{ColumnInfo, ConnectionConfig, DriverType, QueryError};
     use barsql_db::{ChunkBuilder, ColumnMeta};
     use gpui_kit::assets::IconName as Lucide;
-    use gpui_kit::{TestAppContext, VisualTestContext};
+    use gpui_kit::{Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext, VisualTestContext};
 
     use super::messages_tests::{apply, done, panel};
     use super::{ResultsEvent, ResultsPanel, ShownError};
@@ -1958,6 +2032,11 @@ mod editor_tests {
 
     // Result `index`: one row of (id, name).
     fn people(index: usize, statement: &str) -> Vec<RunEvent> {
+        batch_people(index, index, statement)
+    }
+
+    // A result of the statement or SQL Server batch whose first result is `start`.
+    fn batch_people(index: usize, start: usize, statement: &str) -> Vec<RunEvent> {
         let columns: Arc<[ColumnMeta]> = [("id", "int4"), ("name", "text")]
             .map(|(name, type_name)| ColumnMeta {
                 name: name.into(),
@@ -1971,7 +2050,13 @@ mod editor_tests {
         rows.push_text(|s| s.push_str("ann"));
         rows.end_row();
         vec![
-            RunEvent::Meta { result_index: index, columns, statement: statement.into(), catalog: Default::default() },
+            RunEvent::Meta {
+                result_index: index,
+                statement_start: start,
+                columns,
+                statement: statement.into(),
+                catalog: Default::default(),
+            },
             RunEvent::Rows { result_index: index, chunk: Arc::new(rows.finish()) },
             done(index, statement, 1),
         ]
@@ -2040,7 +2125,7 @@ mod editor_tests {
         let connection = ConnectionConfig { driver: DriverType::SqlServer, ..Default::default() };
         panel.update(cx, |panel, cx| panel.set_connection(connection.clone(), cx));
         let batch = "SELECT id, name FROM a WHERE id = 1\nUPDATE b SET name = name OUTPUT inserted.id, inserted.name";
-        let runs = [people(0, batch), people(1, batch), people(2, "SELECT id, name FROM c")];
+        let runs = [batch_people(0, 0, batch), batch_people(1, 0, batch), people(2, "SELECT id, name FROM c")];
         apply(&panel, runs.into_iter().flatten().collect(), cx);
         assert_eq!(panel.read_with(cx, |panel, _| looked_up(panel)), [true, false, false]);
         panel.update(cx, |panel, cx| {
@@ -2048,6 +2133,26 @@ mod editor_tests {
             panel.select_result(2, cx);
         });
         assert_eq!(panel.read_with(cx, |panel, _| looked_up(panel)), [true, false, true]);
+
+        // The same batch twice, as two GO batches, is two batches.
+        panel.update(cx, |panel, cx| panel.clear(cx));
+        let again = [batch_people(0, 0, batch), batch_people(1, 0, batch), batch_people(2, 2, batch)];
+        apply(&panel, again.into_iter().flatten().collect(), cx);
+        panel.update(cx, |panel, cx| {
+            panel.select_result(1, cx);
+            panel.select_result(2, cx);
+        });
+        assert_eq!(panel.read_with(cx, |panel, _| looked_up(panel)), [true, false, true]);
+
+        // Elsewhere a statement gives one result, so the same one twice is looked up twice.
+        panel.update(cx, |panel, cx| {
+            panel.clear(cx);
+            panel.set_connection(ConnectionConfig { driver: DriverType::Postgres, ..Default::default() }, cx);
+        });
+        let twice = [people(0, "SELECT id, name FROM c"), people(1, "SELECT id, name FROM c")];
+        apply(&panel, twice.into_iter().flatten().collect(), cx);
+        panel.update(cx, |panel, cx| panel.select_result(1, cx));
+        assert_eq!(panel.read_with(cx, |panel, _| looked_up(panel)), [true, true]);
 
         // A read-only connection's rows get their keys too, and as they stream.
         panel.update(cx, |panel, cx| {
@@ -2175,6 +2280,100 @@ mod editor_tests {
         assert!(cx.debug_bounds("run-progress").is_none());
     }
 
+    // While rows stream there's no time to show yet.
+    #[gpui_kit::test]
+    fn a_streaming_grid_counts_its_rows_so_far(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let (panel, cx) = panel(cx);
+        let mut events = people(0, "SELECT id, name FROM people");
+        let end = events.pop().expect("its result");
+        apply(&panel, events, cx);
+        let line = |cx: &mut VisualTestContext| panel.read_with(cx, |panel, cx| panel.sets[0].rows_line(cx));
+        assert_eq!(line(cx), "1 row so far");
+        apply(&panel, vec![end], cx);
+        assert_eq!(line(cx), "1 row · 0 ms");
+    }
+
+    // A cell viewer opened before the rows were swapped out saves nothing, as its row may be another record now.
+    #[gpui_kit::test]
+    fn a_cell_saved_after_a_reload_is_dropped(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let (panel, cx) = panel(cx);
+        apply(&panel, people(0, "SELECT id, name FROM people"), cx);
+        let grid = panel.read_with(cx, |panel, _| panel.sets[0].grid().cloned()).expect("a grid");
+        let saved = Rc::new(RefCell::new(0));
+        let sink = saved.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&grid, move |_, event: &GridEvent, _| {
+                if matches!(event, GridEvent::EditCell { .. }) {
+                    *sink.borrow_mut() += 1;
+                }
+            })
+            .detach()
+        });
+        let save = |cx: &mut VisualTestContext| cx.update(|_, cx| super::save_cell(&grid, 0, 1, cx));
+        let fresh = save(cx);
+        cx.update(|window, cx| fresh(Some("anna".into()), window, cx));
+        cx.run_until_parked();
+        assert_eq!(*saved.borrow(), 1);
+        let stale = save(cx);
+        grid.update(cx, |grid, cx| {
+            let columns = grid.set().columns.clone();
+            grid.reset(columns, cx);
+        });
+        cx.update(|window, cx| stale(Some("bob".into()), window, cx));
+        cx.run_until_parked();
+        assert_eq!(*saved.borrow(), 1);
+    }
+
+    // An error in place of charted rows lets go of them.
+    #[gpui_kit::test]
+    fn an_error_drops_the_chart_and_its_rows(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let (panel, cx) = panel(cx);
+        let mut events = people(0, "SELECT id, name FROM people");
+        events.pop();
+        apply(&panel, events, cx);
+        panel.update_in(cx, |panel, window, cx| panel.toggle_chart(window, cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let grid = panel.read_with(cx, |panel, _| panel.sets[0].grid().map(Entity::downgrade)).expect("rows");
+        let failed = RunResult {
+            statement: "SELECT id, name FROM people".into(),
+            error: Some(QueryError::message("lost")),
+            ..Default::default()
+        };
+        apply(&panel, vec![RunEvent::Result(Box::new(failed))], cx);
+        assert!(panel.read_with(cx, |panel, _| panel.sets[0].chart().is_none()));
+        assert!(grid.upgrade().is_none(), "the rows are freed");
+    }
+
+    // The tab's menu stays built after it closes, without keeping the rows it was opened on.
+    #[gpui_kit::test]
+    fn a_closed_result_menu_lets_go_of_its_rows(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let (panel, cx) = panel(cx);
+        let two = || [people(0, "SELECT id, name FROM a"), people(1, "SELECT id, name FROM b")].into_iter().flatten();
+        apply(&panel, two().collect(), cx);
+        let grid = panel.read_with(cx, |panel, _| panel.sets[0].grid().map(Entity::downgrade)).expect("rows");
+        let at = cx.debug_bounds("result-tab-0").expect("its tab").center();
+        let (button, modifiers) = (MouseButton::Right, Modifiers::default());
+        cx.simulate_event(MouseDownEvent { button, position: at, modifiers, click_count: 1, first_mouse: false });
+        cx.simulate_event(MouseUpEvent { button, position: at, modifiers, click_count: 1 });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_keystrokes("escape");
+        // A quick run's results come before the next frame, so the tab strip never goes away.
+        panel.update_in(cx, |panel, window, cx| {
+            panel.clear(cx);
+            for event in two() {
+                panel.apply(event, window, cx);
+            }
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(grid.upgrade().is_none(), "the old run's rows are freed");
+    }
+
     // Edits staged against one server don't follow the tab to another, though a rename keeps them.
     #[gpui_kit::test]
     fn a_connection_pointed_elsewhere_drops_staged_edits(cx: &mut TestAppContext) {
@@ -2184,7 +2383,7 @@ mod editor_tests {
         panel.update(cx, |panel, cx| panel.set_connection(staging.clone(), cx));
         apply(&panel, people(0, "SELECT id, name FROM people"), cx);
         panel.update(cx, |panel, cx| {
-            let grid = panel.sets[0].grid.clone().expect("a grid");
+            let grid = panel.sets[0].grid().cloned().expect("a grid");
             let catalog = ["id", "name"]
                 .map(|name| ColumnInfo { name: name.into(), is_primary: name == "id", ..Default::default() })
                 .to_vec();
@@ -2204,6 +2403,18 @@ mod editor_tests {
         panel.update(cx, |panel, cx| panel.set_connection(prod, cx));
         assert!(panel.read_with(cx, |panel, _| panel.sets[0].editor.is_none() && panel.pending_edits() == 0));
     }
+}
+
+// Saves nothing once the rows were swapped out, as the indexes may name another record.
+fn save_cell(grid: &Entity<Grid>, row: usize, column: usize, cx: &App) -> cell_viewer::OnSave {
+    let (generation, grid) = (grid.read(cx).generation(), grid.downgrade());
+    Rc::new(move |value, _, cx| {
+        let _ = grid.update(cx, |grid, cx| {
+            if grid.generation() == generation {
+                cx.emit(GridEvent::EditCell { row, column, value });
+            }
+        });
+    })
 }
 
 fn changed(changed: bool) -> Outcome {

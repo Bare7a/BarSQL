@@ -1,10 +1,8 @@
 use barsql_core::DriverType;
 
-use super::text::{
-    block_comment_end, char_at, dollar_tag, is_escape_string_prefix, is_space, line_comment_end, quote_end,
-};
+use super::text::{char_at, dollar_tag, is_escape_string_prefix, is_space, quote_end};
 use crate::lex::LexRules;
-use crate::lex::prim::{bracket_end, dash_comment_at, hash_comment_at};
+use crate::lex::prim::{bracket_end, comment_at};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenKind {
@@ -86,6 +84,26 @@ fn is_ident_char(c: u8, rules: &LexRules) -> bool {
     c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || (rules.at_hash_words && matches!(c, b'@' | b'#'))
 }
 
+// Non-ASCII characters other than spaces are word characters, like the splitter's.
+fn ident_end(text: &str, from: usize, rules: &LexRules) -> usize {
+    let b = text.as_bytes();
+    let mut j = from;
+    while j < b.len() {
+        if b[j] >= 0x80 {
+            let ch = char_at(text, j).unwrap_or('\u{fffd}');
+            if is_space(ch) {
+                break;
+            }
+            j += ch.len_utf8();
+        } else if is_ident_char(b[j], rules) {
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    j
+}
+
 // $tag$ delimiters are ops, so dollar-quoted bodies stay tokenized and completion works inside them.
 pub fn tokenize<'a>(text: &'a str, driver: Option<&DriverType>) -> Vec<Token<'a>> {
     tokenize_with(text, LexRules::for_driver(driver))
@@ -101,16 +119,20 @@ pub fn tokenize_with(text: &str, rules: LexRules) -> Vec<Token<'_>> {
         tokens.push(Token { kind, text: raw, lower, start, end, unterminated });
     };
 
+    // Highlighted as comments, /*! … */ included.
+    let comments = LexRules { exec_comments: false, ..rules };
     let mut i = 0;
     while i < len {
         let c = b[i];
         if c >= 0x80 {
             let ch = char_at(text, i).unwrap_or('\u{fffd}');
-            let width = ch.len_utf8();
-            if !is_space(ch) {
-                push(TokenKind::Op, i, i + width, false);
+            if is_space(ch) {
+                i += ch.len_utf8();
+                continue;
             }
-            i += width;
+            let j = ident_end(text, i, &rules);
+            push(TokenKind::Ident, i, j, false);
+            i = j;
             continue;
         }
         if is_space(c as char) {
@@ -119,18 +141,9 @@ pub fn tokenize_with(text: &str, rules: LexRules) -> Vec<Token<'_>> {
         }
         let next = b.get(i + 1).copied();
 
-        let dash = dash_comment_at(b, i, rules.dash_needs_space);
-        if dash || hash_comment_at(b, i, rules.hash_comments) {
-            let nl = line_comment_end(text, if dash { i + 2 } else { i + 1 });
-            let end = nl.unwrap_or(len);
-            push(TokenKind::Comment, i, end, nl.is_none());
+        if let Some((end, closed)) = comment_at(text, i, &comments) {
+            push(TokenKind::Comment, i, end, !closed);
             i = end;
-            continue;
-        }
-        if c == b'/' && next == Some(b'*') {
-            let close = block_comment_end(text, i, rules.nested_block_comments);
-            push(TokenKind::Comment, i, close.unwrap_or(len), close.is_none());
-            i = close.unwrap_or(len);
             continue;
         }
         if c == b'\'' || (c == b'"' && rules.double_quote_strings) {
@@ -181,10 +194,7 @@ pub fn tokenize_with(text: &str, rules: LexRules) -> Vec<Token<'_>> {
             continue;
         }
         if is_ident_start(c, &rules) {
-            let mut j = i + 1;
-            while j < len && is_ident_char(b[j], &rules) {
-                j += 1;
-            }
+            let j = ident_end(text, i + 1, &rules);
             push(TokenKind::Ident, i, j, false);
             i = j;
             continue;

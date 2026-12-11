@@ -12,6 +12,7 @@ use crate::actions::os_binding;
 use crate::dialogs::{self, Prompt};
 use crate::i18n::t;
 use crate::occurrences::{self, Query, Session, find_all, find_next, overlaps, word_at};
+use crate::sql_language::WORD_SEPARATORS;
 
 // Line and multi-cursor commands from VS Code and Zed that GPUI Kit's editor lacks. GPUI Kit doesn't list the extra
 // cursors, so the line commands act on the main selection.
@@ -276,8 +277,28 @@ fn line_start(text: &str, at: usize) -> usize {
     text[..at].rfind('\n').map_or(0, |ix| ix + 1)
 }
 
+// Before the line's \r\n or \n.
 fn line_end(text: &str, at: usize) -> usize {
-    text[at..].find('\n').map_or(text.len(), |ix| at + ix)
+    let end = text[at..].find('\n').map_or(text.len(), |ix| at + ix);
+    if end < text.len() && text[..end].ends_with('\r') { end - 1 } else { end }
+}
+
+// Length of the line break at `at`, 0 at the end.
+fn break_after(text: &str, at: usize) -> usize {
+    if text[at..].starts_with("\r\n") { 2 } else { usize::from(text[at..].starts_with('\n')) }
+}
+
+fn break_before(text: &str, at: usize) -> usize {
+    if text[..at].ends_with("\r\n") { 2 } else { usize::from(text[..at].ends_with('\n')) }
+}
+
+// The break that ends or precedes the block, so lines it moves or copies keep the document's endings.
+fn line_break(text: &str, block: &Range<usize>) -> &'static str {
+    let crlf = match break_after(text, block.end) {
+        0 => break_before(text, block.start) == 2,
+        len => len == 2,
+    };
+    if crlf { "\r\n" } else { "\n" }
 }
 
 // Whole lines the selection touches, minus the last newline. Like VS Code, a selection ending at a line start
@@ -289,7 +310,8 @@ fn line_block(text: &str, sel: Range<usize>) -> Range<usize> {
 }
 
 fn line_text(text: &str, at: usize) -> String {
-    format!("{}\n", &text[line_block(text, at..at)])
+    let block = line_block(text, at..at);
+    format!("{}{}", &text[block.clone()], line_break(text, &block))
 }
 
 fn shift(range: &Range<usize>, by: isize) -> Range<usize> {
@@ -301,13 +323,15 @@ fn move_lines(text: &str, sel: Range<usize>, up: bool) -> Option<Change> {
     let block = line_block(text, sel.clone());
     let lines = &text[block.clone()];
     if up {
-        let above = line_start(text, block.start.checked_sub(1)?)..block.start - 1;
-        let new = format!("{lines}\n{}", &text[above.clone()]);
-        Some((above.start..block.end, new, shift(&sel, -(above.len() as isize + 1))))
+        let gap = block.start.checked_sub(break_before(text, block.start)).filter(|&end| end < block.start)?;
+        let above = line_start(text, gap)..gap;
+        let new = format!("{lines}{}{}", &text[gap..block.start], &text[above.clone()]);
+        Some((above.start..block.end, new, shift(&sel, -((block.start - above.start) as isize))))
     } else {
-        let below = (block.end < text.len()).then(|| block.end + 1..line_end(text, block.end + 1))?;
-        let new = format!("{}\n{lines}", &text[below.clone()]);
-        Some((block.start..below.end, new, shift(&sel, below.len() as isize + 1)))
+        let gap = block.end + break_after(text, block.end);
+        let below = (gap > block.end).then(|| gap..line_end(text, gap))?;
+        let new = format!("{}{}{lines}", &text[below.clone()], &text[block.end..gap]);
+        Some((block.start..below.end, new, shift(&sel, (below.end - block.end) as isize)))
     }
 }
 
@@ -315,18 +339,17 @@ fn move_lines(text: &str, sel: Range<usize>, up: bool) -> Option<Change> {
 fn duplicate_lines(text: &str, sel: Range<usize>, down: bool) -> Change {
     let block = line_block(text, sel.clone());
     let lines = &text[block.clone()];
-    let select = if down { shift(&sel, lines.len() as isize + 1) } else { sel };
-    (block, format!("{lines}\n{lines}"), select)
+    let eol = line_break(text, &block);
+    let select = if down { shift(&sel, (lines.len() + eol.len()) as isize) } else { sel };
+    (block, format!("{lines}{eol}{lines}"), select)
 }
 
 fn delete_lines(text: &str, sel: Range<usize>) -> Change {
     let block = line_block(text, sel);
-    let range = if block.end < text.len() {
-        block.start..block.end + 1
-    } else if block.start > 0 {
-        block.start - 1..block.end
-    } else {
-        block.clone()
+    let range = match (break_after(text, block.end), break_before(text, block.start)) {
+        (0, 0) => block.clone(),
+        (0, before) => block.start - before..block.end,
+        (after, _) => block.start..block.end + after,
     };
     let caret = if range.start < block.start { line_start(text, range.start) } else { range.start };
     (range, String::new(), caret..caret)
@@ -339,7 +362,9 @@ fn toggle_comment(text: &str, sel: Range<usize>, prefix: &str) -> Change {
     let filled = || lines.iter().copied().filter(|line| !line.trim().is_empty());
     let indent = |line: &str| line.len() - line.trim_start().len();
     let commented = filled().all(|line| line.trim_start().starts_with(marker));
-    let column = filled().map(indent).min().unwrap_or(0);
+    let chars = |line: &str| line[..indent(line)].chars().count();
+    let shallowest = filled().map(chars).min().unwrap_or(0);
+    let column = |line: &str| line.char_indices().nth(shallowest).map_or(line.len(), |(at, _)| at);
     let new = lines
         .iter()
         .copied()
@@ -349,7 +374,7 @@ fn toggle_comment(text: &str, sel: Range<usize>, prefix: &str) -> Change {
                 let rest = &line[indent(line) + marker.len()..];
                 format!("{}{}", &line[..indent(line)], rest.strip_prefix(' ').unwrap_or(rest))
             }
-            false => format!("{}{prefix}{}", &line[..column], &line[column..]),
+            false => format!("{}{prefix}{}", &line[..column(line)], &line[column(line)..]),
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -425,11 +450,18 @@ fn select_next_occurrence(editor: &Entity<EditorState>, cx: &mut App) {
 fn select_all_occurrences(editor: &Entity<EditorState>, cx: &mut App) {
     let (text, main, _) = read(editor, cx);
     let Some(mut session) = current_or_new(editor, &text, main, cx) else { return };
-    let main = session.ranges[0].clone();
-    let others = find_all(&text, &session.query).into_iter().filter(|found| !overlaps(found, &main));
-    session.ranges = std::iter::once(main.clone()).chain(others).collect();
+    session.ranges = all_occurrences(&text, &session.query, session.ranges[0].clone());
     show(editor, &session.ranges, true, cx);
     occurrences::set_session(session, cx);
+}
+
+// VS Code's cap, since GPUI Kit adds selections one at a time, each costing as many as are already there.
+const MAX_SELECTIONS: usize = 10_000;
+
+// `main` first, then the other matches in order.
+fn all_occurrences(text: &str, query: &Query, main: Range<usize>) -> Vec<Range<usize>> {
+    let others = find_all(text, query).into_iter().filter(|found| !overlaps(found, &main));
+    std::iter::once(main.clone()).chain(others).take(MAX_SELECTIONS).collect()
 }
 
 // VS Code's Move Last Selection to Next Find Match: the last occurrence added is swapped for the one after it.
@@ -466,9 +498,10 @@ fn unselect_last_occurrence(editor: &Entity<EditorState>, cx: &mut App) {
 // Selects the line with its newline. Repeating extends to the next line.
 fn select_line(text: &str, sel: Range<usize>) -> Option<Range<usize>> {
     let block = line_block(text, sel.clone());
-    let whole = block.start..(block.end + 1).min(text.len());
+    let whole = block.start..block.end + break_after(text, block.end);
     if sel == whole && whole.end < text.len() {
-        return Some(whole.start..(line_end(text, whole.end) + 1).min(text.len()));
+        let end = line_end(text, whole.end);
+        return Some(whole.start..end + break_after(text, end));
     }
     Some(whole)
 }
@@ -510,11 +543,11 @@ enum CharClass {
     Word,
 }
 
-// VS Code's default word separators. Anything else but a space or tab is part of a word.
+// Anything else but a space or tab is part of a word.
 fn char_class(c: char) -> CharClass {
     match c {
         ' ' | '\t' => CharClass::Blank,
-        _ if "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?".contains(c) => CharClass::Separator,
+        _ if WORD_SEPARATORS.contains(c) => CharClass::Separator,
         _ => CharClass::Word,
     }
 }
@@ -556,8 +589,8 @@ fn word_right(rest: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        Change, delete_lines, duplicate_lines, line_block, line_text, move_lines, parse_line, query_at, select_line,
-        toggle_comment, word_left, word_right,
+        Change, MAX_SELECTIONS, all_occurrences, delete_lines, duplicate_lines, line_block, line_text, move_lines,
+        parse_line, query_at, select_line, toggle_comment, word_left, word_right,
     };
     use crate::occurrences::Query;
 
@@ -611,6 +644,38 @@ mod tests {
     }
 
     #[test]
+    fn line_commands_keep_crlf_endings() {
+        let text = "one\r\ntwo\r\nthree";
+        assert_eq!(apply(text, move_lines(text, 12..12, true).unwrap()), "one\r\nthree\r\ntwo");
+        assert_eq!(move_lines(text, 12..12, true).unwrap().2, 7..7);
+        assert_eq!(apply(text, move_lines(text, 6..6, false).unwrap()), "one\r\nthree\r\ntwo");
+        assert_eq!(move_lines(text, 6..6, false).unwrap().2, 13..13);
+        assert!(move_lines(text, 0..0, true).is_none());
+        assert!(move_lines(text, 12..12, false).is_none());
+        let copy = duplicate_lines(text, 12..12, true);
+        assert_eq!(copy.2, 19..19);
+        assert_eq!(apply(text, copy), "one\r\ntwo\r\nthree\r\nthree");
+        assert_eq!(apply(text, duplicate_lines(text, 6..6, false)), "one\r\ntwo\r\ntwo\r\nthree");
+        assert_eq!(apply(text, delete_lines(text, 12..12)), "one\r\ntwo");
+        assert_eq!(delete_lines(text, 12..12).2, 5..5);
+        assert_eq!(apply(text, delete_lines(text, 6..6)), "one\r\nthree");
+        assert_eq!(line_text(text, 12), "three\r\n");
+        assert_eq!(line_text(text, 0), "one\r\n");
+        assert_eq!(select_line(text, 6..6), Some(5..10));
+        assert_eq!(select_line(text, 5..10), Some(5..15));
+        assert_eq!(apply(text, toggle_comment(text, 0..text.len(), "-- ")), "-- one\r\n-- two\r\n-- three");
+    }
+
+    #[test]
+    fn select_all_occurrences_stops_at_vs_codes_cap() {
+        let text = "a ".repeat(MAX_SELECTIONS + 50);
+        let found = all_occurrences(&text, &Query::word("a"), 4..5);
+        assert_eq!(found.len(), MAX_SELECTIONS);
+        assert_eq!(found[..3], [4..5, 0..1, 2..3]);
+        assert_eq!(all_occurrences("a b a", &Query::word("a"), 4..5), [4..5, 0..1]);
+    }
+
+    #[test]
     fn comments_toggle_at_the_shallowest_indent() {
         let text = "SELECT 1\n  FROM t\n\nWHERE x";
         let on = apply(text, toggle_comment(text, 0..text.len(), "-- "));
@@ -619,6 +684,17 @@ mod tests {
         let indented = "  a\n    b";
         assert_eq!(apply(indented, toggle_comment(indented, 0..9, "-- ")), "  -- a\n  --   b");
         assert_eq!(toggle_comment("abc", 1..1, "-- ").2, 4..4);
+    }
+
+    #[test]
+    fn comments_toggle_beside_multi_byte_indents() {
+        for text in [" a\n\u{a0}\u{a0}b", " a\n\u{3000}b", "\u{3000}a\n  b"] {
+            let on = apply(text, toggle_comment(text, 0..text.len(), "-- "));
+            assert_eq!(on.lines().filter(|line| line.trim_start().starts_with("--")).count(), 2, "{on:?}");
+            assert_eq!(apply(&on, toggle_comment(&on, 0..on.len(), "-- ")), text);
+        }
+        let text = " a\n\u{a0}\u{a0}b";
+        assert_eq!(apply(text, toggle_comment(text, 0..text.len(), "-- ")), " -- a\n\u{a0}-- \u{a0}b");
     }
 
     #[test]

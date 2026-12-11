@@ -7,7 +7,7 @@ use gpui_kit::*;
 use super::super::copy::{self, Staged};
 use super::super::sort::RowOrder;
 use super::picker::Picker;
-use super::{Editing, Grid, GridEvent, SortState, TableOverlay, Width};
+use super::{Editing, Grid, GridEvent, Press, SortState, TableOverlay, Width};
 use crate::table_edits::{paste_cells, text_cells};
 
 // Rows this close to the bottom ask for the next page.
@@ -133,15 +133,14 @@ impl Grid {
         let same = columns.len() == self.set.columns.len()
             && columns.iter().zip(self.set.columns.iter()).all(|(a, b)| a.name == b.name);
         let count = columns.len();
-        self.set = ResultSet::new(columns);
-        self.replaced += 1;
+        self.swap_rows(ResultSet::new(columns));
         self.order = RowOrder::identity(0);
-        self.ordered_for = (SortState::default(), 0);
-        self.sorting = None;
         self.selection.clear();
-        self.editing = None;
         self.numbered = 0;
+        let x = if same { self.scroll.position().x } else { px(0.) };
+        self.scroll.scroll_to(x, 0.);
         if !same {
+            self.press = None;
             self.hidden.clear();
             self.columns = (0..count).collect();
             self.widths = vec![Width::Ch(0); count];
@@ -165,13 +164,7 @@ impl Grid {
             self.order = RowOrder::sorted(order.collect());
         }
         let (focus, col) = (self.selection.focus_row.and_then(moved), self.selection.focus_col);
-        self.set = set;
-        self.replaced += 1;
-        // No row count matches it, so the order is worked out again for the new values.
-        self.ordered_for = (SortState::default(), usize::MAX);
-        self.sorting = None;
-        self.editing = None;
-        *self.aggregate.borrow_mut() = None;
+        self.swap_rows(set);
         self.sync_order(cx);
         self.selection.clear();
         if let Some(row) = focus.filter(|&row| row < self.set.rows()).or_else(|| self.order.global_at(0)) {
@@ -196,10 +189,29 @@ impl Grid {
     // Back to a plain result, as when its connection now points elsewhere.
     pub fn clear_overlay(&mut self, cx: &mut Context<Self>) {
         self.overlay = None;
-        self.editing = None;
-        self.forget_aggregate();
+        self.forget_data_state();
         cx.emit(GridEvent::FocusedRowChanged);
         cx.notify();
+    }
+
+    // What the pointer, the editor and the totals held about the cells. Scroll, widths and the load latch are the
+    // callers' call, and `col_x` is rebuilt by every layout.
+    fn forget_data_state(&mut self) {
+        self.editing = None;
+        // A column edge being dragged stays put.
+        self.press = self.press.filter(|press| matches!(press, Press::Resize { .. }));
+        self.hover = None;
+        self.menu_target = None;
+        self.forget_aggregate();
+    }
+
+    fn swap_rows(&mut self, set: ResultSet) {
+        self.forget_data_state();
+        self.set = set;
+        self.replaced += 1;
+        // No row count matches it, so the order is worked out again for the new values.
+        self.ordered_for = (SortState::default(), usize::MAX);
+        self.sorting = None;
     }
 
     // Once loading ends, scrolling near the bottom can ask for more again.
@@ -216,22 +228,21 @@ impl Grid {
     pub fn set_hidden_names(&mut self, names: &[String], cx: &mut Context<Self>) {
         self.hidden = (0..self.set.columns.len()).filter(|&c| names.contains(&self.set.columns[c].name)).collect();
         self.columns = (0..self.set.columns.len()).filter(|c| !self.hidden.contains(c)).collect();
+        self.sync_selection();
         cx.notify();
     }
 
-    // Asks for the next page when the last rows scroll into view. The pane decides whether there is one.
+    // Asks for the next page while the last rows are in view, once until the view leaves them or a fetch ends. The
+    // pane decides whether there is one.
     pub(super) fn check_load_more(&mut self, cx: &mut Context<Self>) {
-        if !self.server_sorted() {
+        if !self.server_sorted() || self.order.len() == 0 {
             return;
         }
-        let position = self.scroll.position().y;
-        if position == self.scrolled_to {
-            return;
-        }
-        self.scrolled_to = position;
         let content = self.metrics.row_height * self.order.len() as f32;
-        let bottom = position + self.scroll.viewport().size.height;
-        if self.load_armed && bottom >= content - self.metrics.row_height * LOAD_MORE_ROWS {
+        let bottom = self.scroll.position().y + self.scroll.viewport().size.height;
+        if bottom < content - self.metrics.row_height * LOAD_MORE_ROWS {
+            self.load_armed = true;
+        } else if self.load_armed {
             self.load_armed = false;
             let grid = cx.entity();
             cx.defer(move |cx| grid.update(cx, |_, cx| cx.emit(GridEvent::LoadMore)));
@@ -315,7 +326,7 @@ impl Grid {
             cx.propagate();
             return;
         }
-        let anchor = match self.selection.range {
+        let anchor = match self.selection.range() {
             Some(range) => Some((range.r0, range.c0)),
             None => self.focused_data_cell().map(|(display, ..)| (display, self.selection.focus_col as usize)),
         };
@@ -337,8 +348,12 @@ impl Grid {
 
     pub(super) fn start_edit(&mut self, row: usize, column: usize, window: &mut Window, cx: &mut Context<Self>) {
         let held = self.shown(row, column).display().map(str::to_string);
-        // GPUI Kit's one-line input drops line breaks and tabs, so text holding one is edited in the viewer.
-        if held.as_deref().is_some_and(|text| text.contains(['\n', '\r', '\t'])) {
+        // GPUI Kit's one-line input drops line breaks and tabs and reshapes the whole line per key, so text holding
+        // one, or longer than the cell shows, is edited in the viewer.
+        if held
+            .as_deref()
+            .is_some_and(|text| text.contains(['\n', '\r', '\t']) || text.chars().nth(super::MAX_CELL_CHARS).is_some())
+        {
             return cx.emit(GridEvent::EditInViewer { row, column });
         }
         let picker = self
@@ -366,7 +381,12 @@ impl Grid {
             let col = self.columns.iter().position(|&c| c == column).map_or(0, |p| p as isize);
             self.reveal(display, col);
         }
-        self.editing = Some(Editing { row, column, input, picker, _subscription: subscription });
+        let opened = (
+            input.read(cx).value().to_string(),
+            picker.as_ref().is_some_and(Picker::takes_text),
+            picker.as_ref().and_then(Picker::highlighted),
+        );
+        self.editing = Some(Editing { row, column, input, picker, opened, _subscription: subscription });
         cx.notify();
     }
 
@@ -387,9 +407,16 @@ impl Grid {
         }
     }
 
-    // Enter: a picker takes its highlighted value, and a blank editor stages NULL. The owner drops unchanged values.
-    fn commit_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    // Enter: a picker takes its highlighted value, and a blank editor stages NULL. An untouched editor stages nothing.
+    pub(super) fn commit_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editing) = &self.editing else { return };
+        // An open list stops taking text once the arrows pick from it.
+        let (_, took_text, highlighted) = &editing.opened;
+        let kept =
+            editing.picker.as_ref().is_none_or(|p| p.takes_text() || (!took_text && p.highlighted() == *highlighted));
+        if kept && editing.input.read(cx).value().as_ref() == editing.opened.0 {
+            return self.finish_edit(None, window, cx);
+        }
         let value = match editing.picker.as_ref().filter(|picker| !picker.takes_text()).and_then(Picker::highlighted) {
             Some(value) => value,
             None => Some(editing.input.read(cx).value().to_string()).filter(|text| !text.is_empty()),
@@ -416,10 +443,15 @@ impl Grid {
         self.finish_edit(None, window, cx);
     }
 
-    // Stages `value`, if there is one, and gives the grid its focus back.
+    // Stages `value`, if there is one, and gives the grid its focus back unless a click took it elsewhere.
     fn finish_edit(&mut self, value: Option<Option<String>>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editing) = self.editing.take() else { return };
-        window.focus(&self.focus_handle, cx);
+        let elsewhere = window.focused(cx).is_some_and(|focused| {
+            focused != editing.input.read(cx).focus_handle(cx) && !self.focus_handle.contains(&focused, window)
+        });
+        if !elsewhere {
+            window.focus(&self.focus_handle, cx);
+        }
         if let Some(value) = value {
             cx.emit(GridEvent::EditCell { row: editing.row, column: editing.column, value });
         }

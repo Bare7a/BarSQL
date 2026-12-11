@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use barsql_core::{ConnectionConfig, DriverType, Value};
 
-use super::{ChEngine, ChOptions, ch_error, inline_params, literal, output_format};
+use super::{ChEngine, ChOptions, ch_error, credentials, inline_params, literal, output_format};
 use crate::event::ScriptEvent;
 use crate::http::fake::{Reply, fake, response};
 use crate::{Cancel, Engine};
@@ -165,7 +165,106 @@ async fn a_session_starts_in_the_connections_database_and_keeps_its_own_after() 
         // A database here would undo the tab's own USE.
         assert_eq!(param(request, "database"), None, "{request}");
     }
-    assert!(requests.iter().all(|r| r.contains("X-ClickHouse-User: u") && r.contains("X-ClickHouse-Key: p")));
+    // Basic of "u:p".
+    assert!(requests.iter().all(|r| r.contains("Authorization: Basic dTpw") && !r.contains("X-ClickHouse-")));
+}
+
+#[test]
+fn credentials_keep_a_passwords_edge_spaces() {
+    assert_eq!(credentials("u", " p "), [("Authorization", "Basic dTogcCA=".to_string())]);
+    assert_eq!(
+        credentials("a:b", "p"),
+        [("X-ClickHouse-User", "a:b".to_string()), ("X-ClickHouse-Key", "p".to_string())],
+        "Basic can't carry a colon in the user name"
+    );
+}
+
+// Every row's first value, across chunks.
+fn all_values(events: &[ScriptEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            ScriptEvent::Rows { chunk, .. } => {
+                Some((0..chunk.rows()).map(|r| chunk.display(r, 0).unwrap_or_default().to_string()).collect::<Vec<_>>())
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+fn statement_error(events: &[ScriptEvent]) -> Option<barsql_core::QueryError> {
+    events.iter().find_map(|e| match e {
+        ScriptEvent::Result(r) => r.error.clone(),
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn a_blank_crlf_line_in_raw_output_is_a_row() {
+    let server = fake(vec![writable(), ok(""), ok("a\r\n\r\nb\r\n")]).await;
+    let engine = ChEngine::connect(options(server.addr.port())).await.unwrap();
+    let events = run(&engine, &["SELECT * FROM t FORMAT CSV SETTINGS output_format_csv_crlf_end_of_line = 1"]).await;
+    assert_eq!(all_values(&events), ["a\r", "\r", "b\r"]);
+    assert_eq!(statement_error(&events), None);
+}
+
+#[tokio::test]
+async fn an_error_after_raw_rows_still_ends_the_statement() {
+    let body = "a\n\r\n__exception__\r\nTAG\r\nCode: 395. DB::Exception: boom. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)\n\
+                70 TAG\r\n__exception__\r\n";
+    let server = fake(vec![writable(), ok(""), ok(body)]).await;
+    let engine = ChEngine::connect(options(server.addr.port())).await.unwrap();
+    let events = run(&engine, &["SELECT 1 FORMAT CSV"]).await;
+    assert_eq!(all_values(&events), ["a"]);
+    assert_eq!(statement_error(&events).map(|e| e.code), Some("395".into()));
+}
+
+#[tokio::test]
+async fn an_old_servers_error_in_a_one_column_result_fails_the_statement() {
+    let body = "x\nString\nfoo\nCode: 395. DB::Exception: Value passed to 'throwIf' function is non-zero. \
+                (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO) (version 22.3.1.1 (official build))\n";
+    let server = fake(vec![writable(), ok(""), ok(body)]).await;
+    let engine = ChEngine::connect(options(server.addr.port())).await.unwrap();
+    let events = run(&engine, &["SELECT throwIf(number = 1) FROM numbers(2)"]).await;
+    assert_eq!(all_values(&events), ["foo"]);
+    let error = statement_error(&events).expect("an error");
+    assert_eq!((error.code.as_str(), error.detail.as_str()), ("395", "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO"));
+}
+
+#[tokio::test]
+async fn a_row_that_only_starts_like_an_error_stays_a_row() {
+    let body = "x\nString\nCode: 1. DB::Exception: quoted (version 1)\nbar\n";
+    let server = fake(vec![writable(), ok(""), ok(body)]).await;
+    let engine = ChEngine::connect(options(server.addr.port())).await.unwrap();
+    let events = run(&engine, &["SELECT x FROM t"]).await;
+    assert_eq!(all_values(&events), ["Code: 1. DB::Exception: quoted (version 1)", "bar"]);
+    assert_eq!(statement_error(&events), None);
+}
+
+#[tokio::test]
+async fn catalog_parameters_are_tsv_escaped_and_low_cardinality_nullable_is_nullable() {
+    let columns = "name\ttype\tdefault_kind\tdefault_expression\tddl\nString\tString\tString\tString\tString\n\
+                   a\tLowCardinality(Nullable(String))\t\t\t\nb\tUInt8\t\t\t\n";
+    let server = fake(vec![writable(), ok(columns)]).await;
+    let engine = ChEngine::connect(options(server.addr.port())).await.unwrap();
+    let listed = engine.list_columns("shop", "odd\\name\tx").await.unwrap();
+    assert_eq!(listed.iter().map(|c| c.is_nullable).collect::<Vec<_>>(), [true, false]);
+    let request = &server.requests()[1];
+    assert_eq!(param(request, "param_t"), Some("odd%5C%5Cname%5Ctx"), "{request}");
+}
+
+#[tokio::test]
+async fn skipping_indexes_keep_their_type_arguments() {
+    let columns = "name\ttype\tdefault_kind\tdefault_expression\tcomment\nString\tString\tString\tString\tString\n\
+                   a\tString\t\t\t\n";
+    let sorting = "sorting_key\nString\na\n";
+    let skipping = "name\texpr\ttype_full\tgranularity\nString\tString\tString\tUInt64\nix\ta\tbloom_filter(0.01)\t4\n";
+    let server = fake(vec![writable(), ok(columns), ok(sorting), ok(skipping)]).await;
+    let engine = ChEngine::connect(options(server.addr.port())).await.unwrap();
+    let structure = engine.table_structure("shop", "t").await.unwrap();
+    assert_eq!(structure.indexes[0].definition, "INDEX ix a TYPE bloom_filter(0.01) GRANULARITY 4");
+    assert!(server.requests()[3].contains("type_full"), "type alone drops the arguments");
 }
 
 #[tokio::test]
@@ -192,6 +291,21 @@ async fn a_session_that_held_nothing_is_replaced_quietly() {
     let events = run(&engine, &["SELECT 1", "SELECT 2"]).await;
     assert_eq!(values(&events), ["1", "2"]);
     assert!(notes(&events).is_empty());
+}
+
+#[tokio::test]
+async fn a_session_lost_twice_in_a_row_fails_the_statement() {
+    let lost = || refused(372, "SESSION_NOT_FOUND");
+    let server = fake(vec![writable(), ok(""), lost(), ok(""), lost(), ok(""), value(9)]).await;
+    let engine = ChEngine::connect(options(server.addr.port())).await.unwrap();
+    let events = run(&engine, &["SELECT 9"]).await;
+    assert!(values(&events).is_empty());
+    let error = events.iter().find_map(|e| match e {
+        ScriptEvent::Result(r) => r.error.clone(),
+        _ => None,
+    });
+    assert_eq!(error.map(|e| e.code), Some("372".into()));
+    assert_eq!(server.requests().len(), 5, "one new session, not a loop");
 }
 
 #[tokio::test]

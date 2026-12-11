@@ -10,6 +10,9 @@ pub struct ColumnInfo {
     pub is_nullable: bool,
     pub is_primary: bool,
     pub is_foreign: bool,
+    // Empty when the referenced table is in the column's own schema.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub foreign_schema: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub foreign_table: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -28,6 +31,24 @@ pub struct ColumnInfo {
     // The values it takes from a fixed list: an enum's labels, or the ones a CHECK on it lists.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enum_values: Vec<String>,
+}
+
+impl ColumnInfo {
+    // What a loader stores for the referenced schema: nothing when it is the column's own.
+    pub fn other_schema(own: &str, referenced: String) -> String {
+        if referenced == own { String::new() } else { referenced }
+    }
+
+    pub fn foreign_schema_in<'a>(&'a self, own: &'a str) -> &'a str {
+        if self.foreign_schema.is_empty() { own } else { &self.foreign_schema }
+    }
+
+    // Whether this column's key points at `schema.table`, the column living in `own`.
+    pub fn references(&self, own: &str, schema: &str, table: &str) -> bool {
+        self.is_foreign
+            && self.foreign_table.eq_ignore_ascii_case(table)
+            && self.foreign_schema_in(own).eq_ignore_ascii_case(schema)
+    }
 }
 
 fn is_false(v: &bool) -> bool {
@@ -324,5 +345,21 @@ mod tests {
         );
         assert!(primary_keys(&[column("x", false)]).is_empty());
         assert!(primary_keys(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_key_into_another_schema_references_that_schemas_table() {
+        let local = ColumnInfo { is_foreign: true, foreign_table: "users".into(), ..column("user_id", false) };
+        let remote = ColumnInfo { foreign_schema: "auth".into(), ..local.clone() };
+        assert!(local.references("public", "public", "Users"));
+        assert!(!local.references("public", "auth", "users"));
+        assert!(remote.references("public", "auth", "users"));
+        assert!(!remote.references("public", "public", "users"));
+        assert_eq!(remote.foreign_schema_in("public"), "auth");
+        assert_eq!(ColumnInfo::other_schema("public", "public".into()), "");
+        assert_eq!(ColumnInfo::other_schema("public", "auth".into()), "auth");
+        let json = serde_json::to_value(&remote).unwrap();
+        assert_eq!(json["foreignSchema"], "auth");
+        assert!(serde_json::to_value(&local).unwrap().get("foreignSchema").is_none());
     }
 }

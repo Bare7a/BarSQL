@@ -61,14 +61,69 @@ fn to_ranges(indices: &[usize]) -> Vec<Range<usize>> {
     ranges
 }
 
+#[cfg(test)]
+thread_local! {
+    pub static PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// A query lowered once, to match against many texts.
+pub struct Pattern(Vec<char>);
+
+impl Pattern {
+    pub fn new(query: &str) -> Self {
+        #[cfg(test)]
+        PREPARED.with(|count| count.set(count.get() + 1));
+        Self(query.chars().map(lower).collect())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn matches(&self, text: &str) -> Option<FuzzyResult> {
+        match_chars(&self.0, text)
+    }
+
+    // Only the primary label is highlighted. Secondary fields just rank, always below a direct substring hit.
+    pub fn rank(&self, primary: &str, secondary: &[&str]) -> Option<FuzzyResult> {
+        if self.is_empty() {
+            return Some(FuzzyResult::empty());
+        }
+        let primary_match = self.matches(primary);
+        let mut score = primary_match.as_ref().map_or(f64::NEG_INFINITY, |m| m.score);
+        for field in secondary.iter().filter(|field| !field.is_empty()) {
+            if let Some(m) = self.matches(field) {
+                score = score.max(m.score.min(SECONDARY_CAP));
+            }
+        }
+        score.is_finite().then(|| FuzzyResult { score, ranges: primary_match.map(|m| m.ranges).unwrap_or_default() })
+    }
+}
+
+#[cfg(test)]
 pub fn fuzzy_match(query: &str, text: &str) -> Option<FuzzyResult> {
-    if query.is_empty() {
+    Pattern::new(query).matches(text)
+}
+
+fn is_subsequence(q: &[char], text: &str) -> bool {
+    let mut rest = q.iter().peekable();
+    for c in text.chars() {
+        if rest.peek().is_none() {
+            break;
+        }
+        rest.next_if(|&&want| want == lower(c));
+    }
+    rest.peek().is_none()
+}
+
+fn match_chars(q: &[char], text: &str) -> Option<FuzzyResult> {
+    if q.is_empty() {
         return Some(FuzzyResult::empty());
     }
-    if text.is_empty() {
+    // Every kind of hit is a subsequence, so a miss allocates nothing.
+    if text.is_empty() || !is_subsequence(q, text) {
         return None;
     }
-    let q: Vec<char> = query.chars().map(lower).collect();
     let chars: Vec<char> = text.chars().collect();
     let lowered: Vec<char> = chars.iter().copied().map(lower).collect();
     let len_adj = -(chars.len().min(80) as f64) * 0.05;
@@ -76,7 +131,7 @@ pub fn fuzzy_match(query: &str, text: &str) -> Option<FuzzyResult> {
     if lowered == q {
         return Some(FuzzyResult::span(SCORE_EXACT + len_adj, 0..chars.len()));
     }
-    if let Some(at) = lowered.windows(q.len()).position(|window| window == q.as_slice()) {
+    if let Some(at) = lowered.windows(q.len()).position(|window| window == q) {
         if at == 0 {
             return Some(FuzzyResult::span(SCORE_PREFIX + len_adj, 0..q.len()));
         }
@@ -113,19 +168,8 @@ pub fn fuzzy_match(query: &str, text: &str) -> Option<FuzzyResult> {
     Some(FuzzyResult { score: raw.min(SUBSEQUENCE_CAP) + len_adj, ranges: to_ranges(&matched) })
 }
 
-// Only the primary label is highlighted. Secondary fields just rank, always below a direct substring hit.
 pub fn rank_candidate(query: &str, primary: &str, secondary: &[&str]) -> Option<FuzzyResult> {
-    if query.is_empty() {
-        return Some(FuzzyResult::empty());
-    }
-    let primary_match = fuzzy_match(query, primary);
-    let mut score = primary_match.as_ref().map_or(f64::NEG_INFINITY, |m| m.score);
-    for field in secondary.iter().filter(|field| !field.is_empty()) {
-        if let Some(m) = fuzzy_match(query, field) {
-            score = score.max(m.score.min(SECONDARY_CAP));
-        }
-    }
-    score.is_finite().then(|| FuzzyResult { score, ranges: primary_match.map(|m| m.ranges).unwrap_or_default() })
+    Pattern::new(query).rank(primary, secondary)
 }
 
 // A plain search's rank, ignoring case: 0 for the whole text, 1 for its start, 2 anywhere. `query` is lowercase.

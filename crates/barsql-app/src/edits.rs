@@ -33,6 +33,22 @@ pub struct ResultEdits {
     pub fingerprint: String,
 }
 
+// A table tab's staged edits. `delete` names the table, also for updates alone.
+#[derive(Debug, Clone, Default)]
+pub struct TableEdits {
+    pub delete: RowDelete,
+    pub updates: Vec<RowUpdate>,
+    // connection_fingerprint's as the tab loaded its rows.
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TableEditsApplied {
+    pub deleted: i64,
+    // Keys to delete that matched no row. An update's key that matches none fails the whole apply.
+    pub not_found: i64,
+}
+
 #[derive(Debug)]
 pub struct ApplyError {
     pub error: QueryError,
@@ -73,6 +89,27 @@ impl BarApp {
             Ok(engine) => engine.delete_rows(delete).await,
             Err(err) => (0, Some(err)),
         }
+    }
+
+    // What a table tab keeps beside its rows, for apply_table_edits to check.
+    pub fn connection_fingerprint(&self, connection_id: &str) -> Result<String, QueryError> {
+        Ok(self.config(connection_id)?.fingerprint())
+    }
+
+    // On a session of its own, in one transaction: a failure lands none of the edits.
+    pub(crate) async fn apply_table_edits_inner(
+        &self,
+        connection_id: &str,
+        edits: &TableEdits,
+    ) -> Result<TableEditsApplied, QueryError> {
+        self.require_writable(connection_id)?;
+        let engine = self.engine(connection_id).await?;
+        // An edited connection may point elsewhere now, under the same name and driver or not.
+        if self.config(connection_id)?.fingerprint() != edits.fingerprint {
+            return Err(QueryError::message("the connection changed since the rows loaded; reload them"));
+        }
+        let not_found = engine.apply_table_edits(&edits.delete, &edits.updates).await?;
+        Ok(TableEditsApplied { deleted: edits.delete.primary_keys.len() as i64 - not_found, not_found })
     }
 
     pub(crate) async fn insert_row_inner(

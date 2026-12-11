@@ -5,15 +5,19 @@ use std::rc::Rc;
 
 use barsql_core::SqlDialect;
 
+use crate::lang::tokens::TokenKind;
+use crate::lex::LexRules;
 use crate::select::{
     Alias, Cte, Expr, ExprKind, FromItem, Ident, JoinKind, ParseError, Query, Select, SelectItem, SetExpr, SetOp,
-    TableFactor, Top, parse_query,
+    TableFactor, Top, code_tokens, parse_query,
 };
 
 // One operator of a query in relational algebra, with what it works on below it. A table has no symbol and no
 // children.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlgebraNode {
+    pub op: Operator,
+    // The op's sign as drawn.
     pub symbol: &'static str,
     pub detail: String,
     pub children: Vec<AlgebraNode>,
@@ -27,6 +31,62 @@ pub struct AlgebraNode {
     pub rows: Option<usize>,
     // A leaf's alias, which ends its detail.
     pub alias: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Operator {
+    Table,
+    Select,
+    Project,
+    // `condition` is ON's text, USING (…), NATURAL or empty.
+    Join { kind: JoinKind, condition: String },
+    Product,
+    Group,
+    Sort,
+    Limit,
+    Distinct,
+    Union,
+    Intersect,
+    Except,
+    Rename,
+}
+
+impl Operator {
+    pub fn symbol(&self) -> &'static str {
+        match self {
+            Self::Table => "",
+            Self::Select => "σ",
+            Self::Project => "π",
+            Self::Join { .. } => "⋈",
+            Self::Product => "×",
+            Self::Group => "γ",
+            Self::Sort => "τ",
+            Self::Limit => "limit",
+            Self::Distinct => "δ",
+            Self::Union => "∪",
+            Self::Intersect => "∩",
+            Self::Except => "−",
+            Self::Rename => "ρ",
+        }
+    }
+
+    // A join's kind as written, none for an inner one.
+    pub fn join_tag(&self) -> Option<&'static str> {
+        let Self::Join { kind, .. } = self else { return None };
+        match kind {
+            JoinKind::Inner => None,
+            JoinKind::Left => Some("LEFT"),
+            JoinKind::Right => Some("RIGHT"),
+            JoinKind::Full => Some("FULL"),
+            JoinKind::Cross => Some("CROSS"),
+            JoinKind::Semi => Some("SEMI"),
+            JoinKind::Anti => Some("ANTI"),
+            JoinKind::CrossApply => Some("CROSS APPLY"),
+            JoinKind::OuterApply => Some("OUTER APPLY"),
+            JoinKind::Array => Some("ARRAY"),
+            JoinKind::LeftArray => Some("LEFT ARRAY"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,9 +139,9 @@ type Ctes = HashMap<String, Named>;
 const MAX_INLINED: usize = 4000;
 
 impl AlgebraNode {
-    fn new(symbol: &'static str, detail: impl Into<String>, children: Vec<AlgebraNode>) -> Self {
-        let detail = detail.into();
-        Self { symbol, detail, children, items: vec![], span: None, table: None, rows: None, alias: None }
+    fn new(op: Operator, detail: impl Into<String>, children: Vec<AlgebraNode>) -> Self {
+        let (detail, symbol) = (detail.into(), op.symbol());
+        Self { op, symbol, detail, children, items: vec![], span: None, table: None, rows: None, alias: None }
     }
 
     fn items(mut self, items: Vec<Item>) -> Self {
@@ -118,11 +178,12 @@ pub fn algebra(sql: &str, dialect: SqlDialect) -> Result<AlgebraNode, AlgebraErr
         ParseError::NotQuery => AlgebraError::NotQuery,
         ParseError::Syntax { at, .. } => AlgebraError::Syntax(at),
     })?;
-    Ok(Builder { sql, inlined: Cell::new(0) }.query(&query, &Ctes::new()))
+    Ok(Builder { sql, dialect, inlined: Cell::new(0) }.query(&query, &Ctes::new()))
 }
 
 struct Builder<'a> {
     sql: &'a str,
+    dialect: SqlDialect,
     inlined: Cell<usize>,
 }
 
@@ -152,19 +213,31 @@ impl Builder<'_> {
         };
         if !query.order_by.is_empty() {
             let keys = &query.order_by;
-            let items = keys
-                .iter()
-                .map(|key| Item { label: key.text.clone(), ..item_of(&key.expr, key.text.clone()) })
-                .collect();
-            root = AlgebraNode::new("τ", list(keys.iter().map(|key| key.text.as_str())), vec![root])
-                .items(items)
-                .span(spans(keys.iter().map(|key| key.span.clone())));
+            let sort = |input| {
+                let items = keys
+                    .iter()
+                    .map(|key| Item { label: key.text.clone(), ..item_of(&key.expr, key.text.clone()) })
+                    .collect();
+                AlgebraNode::new(Operator::Sort, list(keys.iter().map(|key| key.text.as_str())), vec![input])
+                    .items(items)
+                    .span(spans(keys.iter().map(|key| key.span.clone())))
+            };
+            // DISTINCT ON keeps each group's first row in this order, so it sorts first.
+            let distinct_on = match &query.body {
+                SetExpr::Select(select) => select.distinct.as_ref().is_some_and(|distinct| !distinct.on.is_empty()),
+                _ => false,
+            };
+            if distinct_on && let Some(input) = root.children.pop() {
+                root.children.push(sort(input));
+            } else {
+                root = sort(root);
+            }
         }
         if let Some(by) = &query.limit_by {
             let offset = by.offset.as_ref().map_or(String::new(), |offset| format!(" OFFSET {}", offset.text));
             let detail = format!("{}{offset} BY {}", by.count.text, list(by.by.iter().map(|e| e.text.as_str())));
             let span = spans([&by.count].into_iter().chain(&by.offset).chain(&by.by).map(|e| e.span.clone()));
-            root = AlgebraNode::new("limit", detail, vec![root]).span(span);
+            root = AlgebraNode::new(Operator::Limit, detail, vec![root]).span(span);
         }
         if let Some(top) = top {
             root = top_node(top, root);
@@ -181,7 +254,7 @@ impl Builder<'_> {
             }
             if !parts.is_empty() {
                 let span = spans(limit.count.iter().chain(&limit.offset).map(|e| e.span.clone()));
-                root = AlgebraNode::new("limit", parts.join(" "), vec![root]).span(span);
+                root = AlgebraNode::new(Operator::Limit, parts.join(" "), vec![root]).span(span);
             }
         }
         root
@@ -198,17 +271,17 @@ impl Builder<'_> {
             }
             SetExpr::Query(query) => self.query(query, ctes),
             SetExpr::SetOp { op, all, left, right, span } => {
-                let symbol = match op {
-                    SetOp::Union => "∪",
-                    SetOp::Intersect => "∩",
-                    SetOp::Except => "−",
+                let op = match op {
+                    SetOp::Union => Operator::Union,
+                    SetOp::Intersect => Operator::Intersect,
+                    SetOp::Except => Operator::Except,
                 };
                 let detail = if *all { "ALL" } else { "" };
                 let children = vec![self.set_expr(left, ctes), self.set_expr(right, ctes)];
-                AlgebraNode::new(symbol, detail, children).span(Some(span.clone()))
+                AlgebraNode::new(op, detail, children).span(Some(span.clone()))
             }
             SetExpr::Values { rows, span } => {
-                let mut leaf = AlgebraNode::new("", "VALUES", vec![]).span(Some(span.clone()));
+                let mut leaf = AlgebraNode::new(Operator::Table, "VALUES", vec![]).span(Some(span.clone()));
                 leaf.rows = Some(rows.len());
                 leaf
             }
@@ -219,9 +292,9 @@ impl Builder<'_> {
         let mut root = match select.from.split_first() {
             Some((first, rest)) => rest.iter().fold(self.joins(first, ctes), |left, item| {
                 let span = first.span.start..item.span.end;
-                AlgebraNode::new("×", "", vec![left, self.joins(item, ctes)]).span(Some(span))
+                AlgebraNode::new(Operator::Product, "", vec![left, self.joins(item, ctes)]).span(Some(span))
             }),
-            None => AlgebraNode::new("", "()", vec![]).span(Some(select.span.clone())),
+            None => AlgebraNode::new(Operator::Table, "()", vec![]).span(Some(select.span.clone())),
         };
         for filter in [&select.prewhere, &select.filter].into_iter().flatten() {
             root = selection(filter, root);
@@ -233,16 +306,20 @@ impl Builder<'_> {
                 detail += &format!(" WITH {modifier}");
             }
             let items = group.keys.iter().map(|key| item_of(key, key.text.clone())).collect();
-            root = AlgebraNode::new("γ", detail, vec![root]).items(items).span(Some(group.span.clone()));
+            root = AlgebraNode::new(Operator::Group, detail, vec![root]).items(items).span(Some(group.span.clone()));
+        } else if select.having.is_some() || select.items.iter().any(|item| aggregates(&item.expr, self.dialect)) {
+            // One group of every row.
+            root = AlgebraNode::new(Operator::Group, "", vec![root]);
         }
         if let Some(having) = &select.having {
             root = selection(having, root);
         }
         let items = select.items.iter().map(select_item).collect();
         let span = spans(select.items.iter().map(|item| item.span.clone()));
-        root = AlgebraNode::new("π", list(select.items.iter().map(|item| item.text.as_str())), vec![root])
-            .items(items)
-            .span(span);
+        root =
+            AlgebraNode::new(Operator::Project, list(select.items.iter().map(|item| item.text.as_str())), vec![root])
+                .items(items)
+                .span(span);
         if let Some(qualify) = &select.qualify {
             root = selection(qualify, root);
         }
@@ -251,35 +328,31 @@ impl Builder<'_> {
                 true => String::new(),
                 false => format!("ON ({})", list(distinct.on.iter().map(|e| e.text.as_str()))),
             };
-            root = AlgebraNode::new("δ", detail, vec![root]).span(Some(distinct.span.clone()));
+            root = AlgebraNode::new(Operator::Distinct, detail, vec![root]).span(Some(distinct.span.clone()));
         }
         root
     }
 
     fn joins(&self, item: &FromItem, ctes: &Ctes) -> AlgebraNode {
         item.joins.iter().fold(self.factor(&item.factor, ctes), |left, join| {
-            let kind = match join.kind {
-                JoinKind::Inner => "",
-                JoinKind::Left => "LEFT",
-                JoinKind::Right => "RIGHT",
-                JoinKind::Full => "FULL",
-                JoinKind::Cross => "CROSS",
-                JoinKind::Semi => "SEMI",
-                JoinKind::Anti => "ANTI",
-                JoinKind::CrossApply => "CROSS APPLY",
-                JoinKind::OuterApply => "OUTER APPLY",
-                JoinKind::Array => "ARRAY",
-                JoinKind::LeftArray => "LEFT ARRAY",
+            let (on, condition) = match (&join.on, join.using.is_empty()) {
+                (Some(on), _) => (format!("ON {}", on.text), on.text.clone()),
+                (None, false) => {
+                    let using = format!("USING ({})", list(join.using.iter().map(|c| c.value.as_str())));
+                    (using.clone(), using)
+                }
+                (None, true) if join.natural => ("NATURAL".into(), "NATURAL".into()),
+                (None, true) => (String::new(), String::new()),
             };
-            let on = match (&join.on, join.using.is_empty()) {
-                (Some(on), _) => format!("ON {}", on.text),
-                (None, false) => format!("USING ({})", list(join.using.iter().map(|c| c.value.as_str()))),
-                (None, true) if join.natural => "NATURAL".into(),
-                (None, true) => String::new(),
-            };
-            let detail = [kind, on.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
+            let op = Operator::Join { kind: join.kind, condition };
+            let detail = [op.join_tag().unwrap_or(""), on.as_str()]
+                .iter()
+                .filter(|s| !s.is_empty())
+                .copied()
+                .collect::<Vec<_>>()
+                .join(" ");
             let right = self.factor(&join.factor, ctes);
-            AlgebraNode::new("⋈", detail, vec![left, right]).span(Some(join.span.clone()))
+            AlgebraNode::new(op, detail, vec![left, right]).span(Some(join.span.clone()))
         })
     }
 
@@ -305,7 +378,7 @@ impl Builder<'_> {
             TableFactor::Derived { query, alias, .. } => renamed(self.query(query, ctes), alias.as_ref(), span),
             TableFactor::Nested { item, alias, .. } => renamed(self.joins(item, ctes), alias.as_ref(), span),
             TableFactor::Function { call, alias, .. } => leaf(&call.text, alias.as_ref(), span),
-            TableFactor::Arrays { text, .. } => AlgebraNode::new("", text.clone(), vec![]).span(span),
+            TableFactor::Arrays { text, .. } => AlgebraNode::new(Operator::Table, text.clone(), vec![]).span(span),
         }
     }
 
@@ -331,7 +404,7 @@ fn leaf(text: &str, alias: Option<&Alias>, span: Option<Range<usize>>) -> Algebr
         Some(alias) => format!("{text} {alias}"),
         None => text.to_string(),
     };
-    AlgebraNode { alias, ..AlgebraNode::new("", detail, vec![]).span(span) }
+    AlgebraNode { alias, ..AlgebraNode::new(Operator::Table, detail, vec![]).span(span) }
 }
 
 fn top_node(top: &Top, input: AlgebraNode) -> AlgebraNode {
@@ -342,18 +415,20 @@ fn top_node(top: &Top, input: AlgebraNode) -> AlgebraNode {
     if top.with_ties {
         detail += " WITH TIES";
     }
-    AlgebraNode::new("limit", detail, vec![input]).span(Some(top.span.clone()))
+    AlgebraNode::new(Operator::Limit, detail, vec![input]).span(Some(top.span.clone()))
 }
 
 fn selection(filter: &Expr, input: AlgebraNode) -> AlgebraNode {
-    AlgebraNode::new("σ", filter.text.clone(), vec![input]).items(conjuncts(filter)).span(Some(filter.span.clone()))
+    AlgebraNode::new(Operator::Select, filter.text.clone(), vec![input])
+        .items(conjuncts(filter))
+        .span(Some(filter.span.clone()))
 }
 
 // ρ names a subquery or CTE, and its columns.
 fn rename(inner: AlgebraNode, name: String, columns: Vec<String>, span: Option<Range<usize>>) -> AlgebraNode {
     let items =
         columns.into_iter().map(|column| Item { label: column.clone(), expr: column, source: Source::Expr }).collect();
-    AlgebraNode::new("ρ", name, vec![inner]).items(items).span(span)
+    AlgebraNode::new(Operator::Rename, name, vec![inner]).items(items).span(span)
 }
 
 fn renamed(inner: AlgebraNode, alias: Option<&Alias>, span: Option<Range<usize>>) -> AlgebraNode {
@@ -383,6 +458,81 @@ fn source_of(expr: &Expr) -> Source {
         }
         _ => Source::Expr,
     }
+}
+
+const AGGREGATES: &[&str] = &[
+    "any_value",
+    "array_agg",
+    "avg",
+    "bit_and",
+    "bit_or",
+    "bool_and",
+    "bool_or",
+    "count",
+    "count_big",
+    "every",
+    "group_concat",
+    "json_agg",
+    "json_arrayagg",
+    "json_group_array",
+    "json_objectagg",
+    "jsonb_agg",
+    "listagg",
+    "max",
+    "min",
+    "percentile_cont",
+    "percentile_disc",
+    "stddev",
+    "stddev_pop",
+    "stddev_samp",
+    "string_agg",
+    "sum",
+    "uniq",
+    "var_pop",
+    "var_samp",
+    "variance",
+];
+
+// Whether `expr` calls an aggregate outside a window and a subquery, as `count(*) + 1` does.
+fn aggregates(expr: &Expr, dialect: SqlDialect) -> bool {
+    let tokens = code_tokens(&expr.text, LexRules::of(dialect));
+    let close = |open: usize| {
+        let mut depth = 0usize;
+        (open..tokens.len())
+            .find(|&ix| {
+                depth = match &tokens[ix] {
+                    t if t.is_punct("(") => depth + 1,
+                    t if t.is_punct(")") => depth.saturating_sub(1),
+                    _ => depth,
+                };
+                depth == 0
+            })
+            .unwrap_or(tokens.len())
+    };
+    let opens = |ix: usize| tokens.get(ix).is_some_and(|t| t.is_punct("("));
+    let mut ix = 0;
+    while ix < tokens.len() {
+        let token = &tokens[ix];
+        if token.is_punct("(") && tokens.get(ix + 1).is_some_and(|t| t.is_keyword("select") || t.is_keyword("with")) {
+            ix = close(ix) + 1;
+            continue;
+        }
+        if token.kind == TokenKind::Ident && AGGREGATES.contains(&token.lower.as_str()) && opens(ix + 1) {
+            let mut end = close(ix + 1) + 1;
+            loop {
+                match tokens.get(end) {
+                    Some(t) if t.is_keyword("filter") && opens(end + 1) => end = close(end + 1) + 1,
+                    Some(t) if t.is_keyword("within") && opens(end + 2) => end = close(end + 2) + 1,
+                    _ => break,
+                }
+            }
+            if !tokens.get(end).is_some_and(|t| t.is_keyword("over")) {
+                return true;
+            }
+        }
+        ix += 1;
+    }
+    false
 }
 
 // The conditions a predicate requires together: `a AND b AND c` as three.
@@ -419,8 +569,8 @@ pub struct Column {
 // The columns `node` puts out; `lookup` gives a table's (name, type) pairs.
 pub fn columns(node: &AlgebraNode, lookup: &dyn Fn(&TableRef) -> Option<TableColumns>) -> Vec<Column> {
     let child = |ix: usize| node.children.get(ix).map(|child| columns(child, lookup)).unwrap_or_default();
-    match node.symbol {
-        "" => {
+    match node.op {
+        Operator::Table => {
             let Some(table) = &node.table else { return vec![] };
             let shown = table.alias.clone().or_else(|| table.parts.last().cloned()).unwrap_or_default();
             lookup(table)
@@ -429,7 +579,7 @@ pub fn columns(node: &AlgebraNode, lookup: &dyn Fn(&TableRef) -> Option<TableCol
                 .map(|(name, data_type)| Column { table: shown.clone(), name, data_type })
                 .collect()
         }
-        "ρ" => child(0)
+        Operator::Rename => child(0)
             .into_iter()
             .enumerate()
             .map(|(ix, column)| Column {
@@ -438,8 +588,10 @@ pub fn columns(node: &AlgebraNode, lookup: &dyn Fn(&TableRef) -> Option<TableCol
                 data_type: column.data_type,
             })
             .collect(),
-        "π" | "γ" => project(&node.items, &child(0)),
-        "⋈" | "×" => {
+        // A group of every row still shows where SQLite's and MySQL's bare columns come from.
+        Operator::Group if node.items.is_empty() && node.detail.is_empty() => child(0),
+        Operator::Project | Operator::Group => project(&node.items, &child(0)),
+        Operator::Join { .. } | Operator::Product => {
             let mut out = child(0);
             out.extend(child(1));
             out

@@ -1,7 +1,7 @@
 use jiff::tz::TimeZone;
 
 use crate::ChunkBuilder;
-use crate::display::{push_bytes, push_float};
+use crate::display::{MAX_SAFE_INTEGER, push_bytes, push_float, push_float_f32};
 use crate::result::CellKind;
 use crate::temporal::parse_timestamp;
 
@@ -18,8 +18,6 @@ pub enum Decoder {
     Timestamp,
     Timestamptz,
 }
-
-pub(crate) const MAX_SAFE_INTEGER: i128 = (1 << 53) - 1;
 
 impl Decoder {
     pub fn for_oid(oid: u32) -> Self {
@@ -71,7 +69,7 @@ impl Decoder {
                 None => out.push_str(text),
             },
             Self::Float4 => match text.parse::<f32>() {
-                Ok(value) => push_float(f64::from(value), out),
+                Ok(value) => push_float_f32(value, out),
                 Err(_) => out.push_str(text),
             },
             Self::Float8 => match text.parse::<f64>() {
@@ -108,7 +106,9 @@ mod tests {
         assert_eq!(show(Decoder::Bool, "t", &utc), "true");
         assert_eq!(show(Decoder::Bytea, "\\x68656c6c6f", &utc), "hello");
         assert_eq!(show(Decoder::Bytea, "\\xdeadbeef", &utc), "\\xdeadbeef");
-        assert_eq!(show(Decoder::Float4, "1.1", &utc), "1.100000023841858");
+        assert_eq!(show(Decoder::Float4, "1.1", &utc), "1.1");
+        assert_eq!(show(Decoder::Float4, "-3.4028235e+38", &utc), "-3.4028235e+38");
+        assert_eq!(show(Decoder::Float4, "NaN", &utc), "NaN");
         assert_eq!(show(Decoder::Float8, "1e+21", &utc), "1e+21");
         assert_eq!(show(Decoder::Date, "2024-02-29", &utc), "2024-02-29T00:00:00Z");
         assert_eq!(show(Decoder::Date, "0044-03-15 BC", &utc), "-0043-03-15T00:00:00Z");

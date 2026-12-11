@@ -25,6 +25,24 @@ const MAX_LABEL: f32 = 120.;
 const LABEL_GAP: f32 = 8.;
 // A label's width per character, as a share of the font size, to thin them out without shaping every one.
 const CHAR_WIDTH: f32 = 0.62;
+// The narrowest glyph, as a share of the font size: past MAX_LABEL / this many characters no label fits.
+const MIN_GLYPH: f32 = 0.1;
+
+// The characters a label can show, so a long cell value isn't shaped whole. Some(cut) when the label is longer.
+fn clip(label: &str, font: f32) -> Option<&str> {
+    let cap = (MAX_LABEL / (font * MIN_GLYPH)).ceil() as usize;
+    label.char_indices().nth(cap).map(|(end, _)| &label[..end])
+}
+
+fn fitted(label: &SharedString, font: Pixels, room: f32, window: &mut Window) -> SharedString {
+    match clip(label, font.as_f32()) {
+        Some(cut) if room > 0. => {
+            let text = truncate_text_to_width(&SharedString::from(cut.to_string()), font, room, window);
+            if text.len() == cut.len() { format!("{text}…").into() } else { text }
+        }
+        _ => truncate_text_to_width(label, font, room, window),
+    }
+}
 
 // Where values sit, top to bottom: half a label clear at the top, the labels' gutter at the bottom.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -160,14 +178,15 @@ impl ResultPlot {
     // would touch the one before it, as one pushed in from an edge can, is left out.
     fn paint_labels(&self, frame: &Frame, step: f32, bounds: &Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         let font = self.font.as_f32();
-        let longest = self.labels.iter().map(|label| label.chars().count()).max().unwrap_or(0);
+        let enough = (MAX_LABEL / (font * CHAR_WIDTH)).ceil() as usize + 1;
+        let longest = self.labels.iter().map(|label| label.chars().take(enough).count()).max().unwrap_or(0);
         let stride = label_stride(step, (longest as f32 * font * CHAR_WIDTH).min(MAX_LABEL));
         let room = (step * stride as f32 - LABEL_GAP).min(MAX_LABEL);
         let (width, color) = (bounds.size.width.as_f32(), cx.theme().muted_foreground);
         let mut end = f32::NEG_INFINITY;
         let mut texts = Vec::new();
         for group in (0..self.labels.len()).step_by(stride) {
-            let text = truncate_text_to_width(&self.labels[group], self.font, room, window);
+            let text = fitted(&self.labels[group], self.font, room, window);
             let half = measure_text_width(&text, self.font, window) / 2.;
             let x = (step * (group as f32 + 0.5)).clamp(half, (width - half).max(half));
             if x - half < end + LABEL_GAP {
@@ -242,7 +261,7 @@ impl Plot for ResultPlot {
                 let y = frame.y(series.values[group]?);
                 Some(Dot::new(point(state.cross_line.x, px(y))).size(px(8.)).stroke(*color).fill(background))
             });
-            tooltip = tooltip.dots(dots.collect::<Vec<_>>());
+            tooltip = tooltip.dots(dots);
         }
         for ((series, name), color) in self.data.series.iter().zip(self.names.iter()).zip(self.colors.iter()) {
             let value = series.values[group].map_or_else(|| "NULL".to_string(), |value| number(cx, value, 2));
@@ -281,8 +300,17 @@ impl Plot for ValueAxis {
 
 #[cfg(test)]
 mod tests {
-    use super::{Frame, bar_layout, label_stride, min_width, nearest};
+    use super::{Frame, MAX_LABEL, MIN_GLYPH, bar_layout, clip, label_stride, min_width, nearest};
     use crate::chart_view::data::Kind;
+
+    #[test]
+    fn long_labels_are_cut_before_measuring() {
+        let long = "é".repeat(5_000);
+        let cut = clip(&long, 10.).expect("cut");
+        assert_eq!(cut.chars().count(), 120);
+        assert!(cut.chars().count() as f32 * 10. * MIN_GLYPH >= MAX_LABEL, "the cut never fits");
+        assert_eq!(clip("North", 10.), None);
+    }
 
     #[test]
     fn bars_cap_their_width_and_share_a_group() {

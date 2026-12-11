@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use barsql_app::BarApp;
 use barsql_core::{ConnectionConfig, SavedQuery, SharedFolder};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::ElementExt as _;
@@ -30,7 +31,7 @@ use crate::list_nav::{
 use crate::relative_time::{format_relative_time, one_line_preview};
 use crate::saved_queries::{self, Listed, PERSONAL, SORT_KEY, SavedQueries, SavedSort};
 use crate::scrollbars::HoverScrollbar as _;
-use crate::state::{self, set_setting, set_setting_json, setting, setting_json};
+use crate::state::{set_setting, set_setting_json, setting, setting_json};
 use crate::toast;
 use crate::tokens::{ICON_2XS, RADIUS, TEXT_2XS, TEXT_SM, TEXT_XS};
 
@@ -48,7 +49,7 @@ pub enum SavedEvent {
 }
 
 #[derive(Clone)]
-struct SavedDrag(SavedQuery);
+struct SavedDrag(Rc<SavedQuery>);
 
 impl Render for SavedDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -69,7 +70,7 @@ struct Group {
 enum Row {
     Group(Group),
     // `ordinal` counts query rows only, for the test selectors.
-    Query { query: SavedQuery, ordinal: usize },
+    Query { query: Rc<SavedQuery>, ordinal: usize },
 }
 
 impl Row {
@@ -102,8 +103,11 @@ pub struct SavedPanel {
     filter: Entity<InputState>,
     needle: String,
     collapsed: BTreeSet<String>,
-    // The rows of the last frame, which the keys move through.
+    // Built again only once `stale`; the keys move through them.
     rows: Rc<[Row]>,
+    stale: bool,
+    #[cfg(test)]
+    builds: usize,
     // The list builds only the rows on screen.
     nav: ListNav<VirtualListScrollHandle>,
     picking: Task<()>,
@@ -120,14 +124,15 @@ impl SavedPanel {
             cx.subscribe(&filter, |this, filter, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.needle = filter.read(cx).value().to_string();
-                    cx.notify();
+                    this.relist(cx);
                 }
             }),
             cx.observe_global::<SavedQueries>(|this, cx| {
                 this.forget_groups(cx);
-                cx.notify();
+                this.relist(cx);
             }),
             cx.observe_global_in::<I18n>(window, |this, window, cx| {
+                this.stale = true;
                 let placeholder = t(cx, "sidebar.filterSaved");
                 this.filter.update(cx, |filter, cx| filter.set_placeholder(placeholder, window, cx));
             }),
@@ -141,6 +146,9 @@ impl SavedPanel {
             needle: String::new(),
             collapsed: setting_json(cx, COLLAPSED_KEY),
             rows: Vec::new().into(),
+            stale: true,
+            #[cfg(test)]
+            builds: 0,
             nav: ListNav::with_scroll(VirtualListScrollHandle::new(), cx),
             picking: Task::ready(()),
             _subscriptions: subscriptions,
@@ -150,7 +158,16 @@ impl SavedPanel {
     pub fn set_connection(&mut self, id: Option<String>, connections: Vec<ConnectionConfig>, cx: &mut Context<Self>) {
         self.connection_id = id;
         self.connections = connections;
+        self.relist(cx);
+    }
+
+    fn relist(&mut self, cx: &mut Context<Self>) {
+        self.stale = true;
         cx.notify();
+    }
+
+    fn filtering(&self) -> bool {
+        !self.needle.trim().is_empty()
     }
 
     fn scope_id(&self) -> Option<&str> {
@@ -172,11 +189,11 @@ impl SavedPanel {
     // Grouped once a shared folder shows in the scope.
     fn build_rows(&self, cx: &App) -> Vec<Row> {
         let visible = self.visible(cx);
-        let filtering = !self.needle.trim().is_empty();
+        let filtering = self.filtering();
         let Some(sections) = saved_queries::sections(&visible, saved_queries::folders(cx), self.scope_id(), filtering)
         else {
             let rows = visible.into_iter().enumerate();
-            return rows.map(|(ordinal, query)| Row::Query { query: query.clone(), ordinal }).collect();
+            return rows.map(|(ordinal, query)| Row::Query { query: Rc::new(query.clone()), ordinal }).collect();
         };
         let (mut rows, mut ordinal) = (Vec::new(), 0);
         for section in sections {
@@ -189,7 +206,7 @@ impl SavedPanel {
             rows.push(Row::Group(Group { key: section.key, label, folder: section.folder.cloned(), count, collapsed }));
             if !collapsed {
                 for query in section.queries {
-                    rows.push(Row::Query { query: query.clone(), ordinal });
+                    rows.push(Row::Query { query: Rc::new(query.clone()), ordinal });
                     ordinal += 1;
                 }
             }
@@ -200,7 +217,7 @@ impl SavedPanel {
     fn set_sort(&mut self, sort: SavedSort, cx: &mut Context<Self>) {
         self.sort = sort;
         set_setting(cx, SORT_KEY, sort.key());
-        cx.notify();
+        self.relist(cx);
     }
 
     // A forgotten folder's group leaves no collapsed state behind.
@@ -213,11 +230,15 @@ impl SavedPanel {
         }
     }
 
+    // While filtering every group shows open, so a toggle would change nothing on screen.
     fn set_collapsed(&mut self, key: &str, collapse: bool, cx: &mut Context<Self>) {
+        if self.filtering() {
+            return;
+        }
         let changed = if collapse { self.collapsed.insert(key.to_string()) } else { self.collapsed.remove(key) };
         if changed {
             set_setting_json(cx, COLLAPSED_KEY, &self.collapsed);
-            cx.notify();
+            self.relist(cx);
         }
     }
 
@@ -235,15 +256,17 @@ impl SavedPanel {
             if name == query.name {
                 return;
             }
-            match state::bar(cx).save_saved_query(SavedQuery { name: name.clone(), ..query.clone() }) {
+            let (renamed, from, this) = (SavedQuery { name, ..query.clone() }, query.id.clone(), this.clone());
+            let save = move |bar: &BarApp| bar.save_saved_query(renamed).map_err(|error| error.message);
+            saved_queries::write(window, cx, save, move |saved, window, cx| match saved {
                 Ok(saved) => {
-                    saved_queries::repin(&query.id, &saved.id, cx);
+                    saved_queries::repin(&from, &saved.id, cx);
                     saved_queries::refresh(cx);
-                    let event = SavedEvent::Renamed { from: query.id.clone(), saved };
+                    let event = SavedEvent::Renamed { from, saved };
                     let _ = this.update(cx, |_, cx| cx.emit(event));
                 }
-                Err(error) => saved_queries::failed(error.message, "errors.renameQueryFailed", window, cx),
-            }
+                Err(message) => saved_queries::failed(message, "errors.renameQueryFailed", window, cx),
+            });
         });
     }
 
@@ -260,17 +283,22 @@ impl SavedPanel {
             danger: true,
         };
         dialogs::confirm(confirm, window, cx, move |window, cx| {
-            let detail = match state::bar(cx).delete_saved_query(&query.id) {
-                Ok(existed) => {
-                    saved_queries::unpin(&query.id, cx);
-                    (!existed).then(|| t(cx, "errors.deleteQueryFailedDetail").to_string())
+            let id = query.id.clone();
+            let delete = move |bar: &BarApp| bar.delete_saved_query(&id).map_err(|error| error.message);
+            let id = query.id.clone();
+            saved_queries::write(window, cx, delete, move |deleted, window, cx| {
+                let detail = match deleted {
+                    Ok(existed) => {
+                        saved_queries::unpin(&id, cx);
+                        (!existed).then(|| t(cx, "errors.deleteQueryFailedDetail").to_string())
+                    }
+                    Err(message) => Some(message),
+                };
+                if let Some(detail) = detail {
+                    saved_queries::failed(detail, "errors.deleteQueryFailed", window, cx);
                 }
-                Err(error) => Some(error.message),
-            };
-            if let Some(detail) = detail {
-                saved_queries::failed(detail, "errors.deleteQueryFailed", window, cx);
-            }
-            saved_queries::refresh(cx);
+                saved_queries::refresh(cx);
+            });
         });
     }
 
@@ -282,10 +310,15 @@ impl SavedPanel {
             folder_id: query.folder_id.clone(),
             ..Default::default()
         };
-        match state::bar(cx).save_saved_query(copy) {
-            Ok(_) => saved_queries::refresh(cx),
-            Err(error) => saved_queries::failed(error.message, "errors.generic", window, cx),
-        }
+        saved_queries::write(
+            window,
+            cx,
+            move |bar| bar.save_saved_query(copy).map_err(|error| error.message),
+            |saved, window, cx| match saved {
+                Ok(_) => saved_queries::refresh(cx),
+                Err(message) => saved_queries::failed(message, "errors.generic", window, cx),
+            },
+        );
     }
 
     // An empty `folder_id` is the library.
@@ -294,9 +327,10 @@ impl SavedPanel {
             return;
         }
         let connection_id = self.connection_id.clone().unwrap_or_default();
-        if let Some(saved) = saved_queries::move_to(&query, &folder_id, &connection_id, window, cx) {
-            cx.emit(SavedEvent::Renamed { from: query.id, saved });
-        }
+        let (this, from) = (cx.entity().downgrade(), query.id.clone());
+        saved_queries::move_to(query, folder_id, connection_id, window, cx, move |saved, _, cx| {
+            let _ = this.update(cx, |_, cx| cx.emit(SavedEvent::Renamed { from, saved }));
+        });
     }
 
     fn add_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -304,14 +338,16 @@ impl SavedPanel {
         let picked = file_dialogs::pick_folder(&t(cx, "sidebar.pickSharedFolder"), cx);
         self.picking = cx.spawn_in(window, async move |this, cx| {
             let Some(path) = picked.await else { return };
-            let added =
-                this.update_in(cx, |_, window, cx| match state::bar(cx).add_shared_folder(&path, &connection_id) {
+            let add = move |bar: &BarApp| bar.add_shared_folder(&path, &connection_id).map_err(|error| error.message);
+            let added = this.update_in(cx, |_, window, cx| {
+                saved_queries::write(window, cx, add, |added, window, cx| match added {
                     Ok(_) => {
                         saved_queries::refresh(cx);
                         saved_queries::rescan(cx);
                     }
-                    Err(error) => saved_queries::failed(error.message, "errors.addFolderFailed", window, cx),
-                });
+                    Err(message) => saved_queries::failed(message, "errors.addFolderFailed", window, cx),
+                })
+            });
             added.ok();
         });
     }
@@ -325,7 +361,7 @@ impl SavedPanel {
                 move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                     let _ = this.update(cx, |this, cx| {
                         this.scope = target;
-                        cx.notify();
+                        this.relist(cx);
                     });
                 }
             };
@@ -392,7 +428,7 @@ impl SavedPanel {
 
     fn row_menu(
         &self,
-        query: &SavedQuery,
+        query: &Rc<SavedQuery>,
         pinned: bool,
         cx: &mut Context<Self>,
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
@@ -402,10 +438,10 @@ impl SavedPanel {
             let with = |f: fn(&mut SavedPanel, SavedQuery, &mut Window, &mut Context<SavedPanel>)| {
                 let (this, query) = (this.clone(), query.clone());
                 move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                    let _ = this.update(cx, |this, cx| f(this, query.clone(), window, cx));
+                    let _ = this.update(cx, |this, cx| f(this, (*query).clone(), window, cx));
                 }
             };
-            let (pin_id, copy_sql, duplicate) = (query.id.clone(), query.sql.clone(), query.clone());
+            let (pin_id, copy_sql, duplicate) = (query.id.clone(), query.clone(), query.clone());
             let open = this.clone();
             let open_query = query.clone();
             // The library, if the query isn't in it, then every other folder.
@@ -418,7 +454,7 @@ impl SavedPanel {
             places.extend(others.map(|folder| (folder.id.clone(), folder.label(folders).into())));
             let (mover, moved) = (this.clone(), query.clone());
             menu.item(PopupMenuItem::new(t(cx, "sidebar.openQuery")).on_click(move |_, _, cx| {
-                let event = SavedEvent::Open(open_query.clone());
+                let event = SavedEvent::Open((*open_query).clone());
                 let _ = open.update(cx, |_, cx| cx.emit(event));
             }))
             .item(
@@ -436,14 +472,15 @@ impl SavedPanel {
                         let (mover, moved) = (mover.clone(), moved.clone());
                         menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
                             let folder_id = folder_id.clone();
-                            let _ = mover.update(cx, |this, cx| this.move_query(moved.clone(), folder_id, window, cx));
+                            let _ =
+                                mover.update(cx, |this, cx| this.move_query((*moved).clone(), folder_id, window, cx));
                         }));
                     }
                     menu
                 })
             })
             .item(PopupMenuItem::new(t(cx, "sidebar.copySql")).on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy_sql.clone()));
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_sql.sql.clone()));
                 toast::success(t(cx, "toast.copiedClipboard"), cx);
             }))
             .separator()
@@ -511,7 +548,7 @@ impl SavedPanel {
 
     fn nav_query(&self) -> Option<SavedQuery> {
         match self.nav_row()? {
-            Row::Query { query, .. } => Some(query),
+            Row::Query { query, .. } => Some((*query).clone()),
             Row::Group(_) => None,
         }
     }
@@ -557,7 +594,7 @@ impl SavedPanel {
                 .on_click(cx.listener(move |this, _, _, cx| this.set_collapsed(&toggle, !collapsed, cx)))
                 .drag_over::<SavedDrag>(|style, _, _, cx| list_nav::drop_ring(style, cx))
                 .on_drop(cx.listener(move |this, drag: &SavedDrag, window, cx| {
-                    this.move_query(drag.0.clone(), target.clone(), window, cx)
+                    this.move_query((*drag.0).clone(), target.clone(), window, cx)
                 }))
                 .when_some(path, |el, path| el.tooltip(move |window, cx| Tooltip::new(path.clone()).build(window, cx)))
                 .when(ring, |el| list_nav::ring(el, cx));
@@ -570,7 +607,7 @@ impl SavedPanel {
     fn render_row(
         &self,
         ix: usize,
-        query: &SavedQuery,
+        query: &Rc<SavedQuery>,
         now_ms: i64,
         draggable: bool,
         window: &Window,
@@ -653,7 +690,7 @@ impl SavedPanel {
                             .tooltip(t(cx, "tooltip.renameSavedQueryBtn"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.rename(rename.clone(), window, cx);
+                                this.rename((*rename).clone(), window, cx);
                             })),
                     )
                     .child(
@@ -664,7 +701,7 @@ impl SavedPanel {
                             .tooltip(t(cx, "tooltip.deleteSavedQuery"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.delete(delete.clone(), window, cx);
+                                this.delete((*delete).clone(), window, cx);
                             })),
                     ),
             )
@@ -687,7 +724,7 @@ impl SavedPanel {
             )
             .when(ring, |el| list_nav::ring(el, cx))
             .when(draggable, |el| el.on_drag(SavedDrag(query.clone()), |drag, _, _, cx| cx.new(|_| drag.clone())))
-            .on_click(cx.listener(move |_, _, _, cx| cx.emit(SavedEvent::Open(open.clone()))))
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(SavedEvent::Open((*open).clone()))))
             .context_menu(menu)
             .into_any_element()
     }
@@ -710,7 +747,14 @@ impl Render for SavedPanel {
             .debug_selector(|| "saved-filter".into())
             .child(form::search_input(&self.filter, window, cx).cleanable(true));
         let filter_bar = form::filter_bar(field).child(self.options_menu(cx));
-        self.rows = self.build_rows(cx).into();
+        if self.stale {
+            self.rows = self.build_rows(cx).into();
+            self.stale = false;
+            #[cfg(test)]
+            {
+                self.builds += 1;
+            }
+        }
         let rows = self.rows.clone();
         let grouped = rows.iter().any(|row| matches!(row, Row::Group(_)));
         let now_ms = Timestamp::now().as_millisecond();
@@ -756,7 +800,7 @@ impl Render for SavedPanel {
                 .on_action(cx.listener(|this, _: &NavCollapse, _, cx| this.collapse(cx)))
                 .on_action(cx.listener(|this, _: &NavExpand, _, cx| this.expand(cx)))
                 .on_action(cx.listener(|this, _: &NavOpen, _, cx| match this.nav_row() {
-                    Some(Row::Query { query, .. }) => cx.emit(SavedEvent::Open(query)),
+                    Some(Row::Query { query, .. }) => cx.emit(SavedEvent::Open((*query).clone())),
                     Some(Row::Group(group)) => this.set_collapsed(&group.key, !group.collapsed, cx),
                     None => {}
                 }))
@@ -783,10 +827,78 @@ impl Render for SavedPanel {
 #[cfg(test)]
 mod tests {
     use barsql_core::SavedQuery;
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
     use jiff::Timestamp;
 
-    use super::row_meta;
-    use crate::saved_queries::SavedSort;
+    use super::{SavedPanel, row_meta};
+    use crate::saved_queries::{self, PERSONAL, SavedSort};
+    use crate::test_support::{Env, in_root};
+
+    fn with_folder(cx: &mut TestAppContext) -> (Env, tempfile::TempDir, Entity<SavedPanel>, &mut VisualTestContext) {
+        let env = Env::new(cx);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("shared.sql"), "SELECT 2").unwrap();
+        env.bar.add_shared_folder(dir.path(), &env.connection.id).unwrap();
+        let query = SavedQuery {
+            name: "Mine".into(),
+            connection_id: env.connection.id.clone(),
+            sql: "SELECT 1".into(),
+            ..Default::default()
+        };
+        env.bar.save_saved_query(query).unwrap();
+        cx.update(saved_queries::refresh);
+        let (panel, cx) = in_root(cx, SavedPanel::new);
+        let (id, connections) = (env.connection.id.clone(), env.bar.list_connections());
+        panel.update(cx, |panel, cx| panel.set_connection(Some(id), connections, cx));
+        cx.run_until_parked();
+        (env, dir, panel, cx)
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    #[gpui_kit::test]
+    fn a_group_clicked_while_filtering_stays_open_after(cx: &mut TestAppContext) {
+        let (_env, _dir, panel, cx) = with_folder(cx);
+        let set_needle = |needle: &str, panel: &mut SavedPanel, cx: &mut gpui_kit::Context<SavedPanel>| {
+            panel.needle = needle.into();
+            panel.relist(cx);
+        };
+        panel.update(cx, |panel, cx| {
+            set_needle("mine", panel, cx);
+            panel.set_collapsed(PERSONAL, true, cx);
+            set_needle("", panel, cx);
+        });
+        let groups = panel.read_with(cx, |panel, cx| panel.groups(cx));
+        assert!(groups.iter().all(|(_, _, collapsed)| !collapsed), "{groups:?}");
+        assert!(panel.read_with(cx, |panel, _| panel.collapsed.is_empty()), "nothing saved");
+    }
+
+    #[gpui_kit::test]
+    fn the_rows_are_built_again_only_when_something_changed(cx: &mut TestAppContext) {
+        let (env, _dir, panel, cx) = with_folder(cx);
+        let builds = |cx: &mut VisualTestContext| panel.read_with(cx, |panel, _| panel.builds);
+        let before = builds(cx);
+        assert!(before >= 1);
+        for _ in 0..3 {
+            draw(cx);
+        }
+        assert_eq!(builds(cx), before, "frames alone reuse the rows");
+        panel.update(cx, |panel, cx| {
+            panel.needle = "mine".into();
+            panel.relist(cx);
+        });
+        draw(cx);
+        assert_eq!(builds(cx), before + 1, "a filter change");
+        let query = SavedQuery { name: "Mine too".into(), sql: "SELECT 3".into(), ..Default::default() };
+        env.bar.save_saved_query(query).unwrap();
+        cx.update(|_, cx| saved_queries::refresh(cx));
+        draw(cx);
+        assert_eq!(builds(cx), before + 2, "a changed list");
+        let shown = panel.read_with(cx, |panel, _| panel.rows.len());
+        assert_eq!(shown, 3, "the group and both matches");
+    }
 
     #[test]
     fn a_date_sort_shows_how_old_each_query_is() {

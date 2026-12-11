@@ -47,16 +47,45 @@ enum Row {
     Entry { entry: usize, ix: usize },
 }
 
+// What a row's height depends on, so an unchanged row keeps its measurement.
+#[derive(PartialEq)]
+enum RowKey {
+    Day(TimeBucket),
+    Entry(String),
+}
+
+// Splices only the rows that changed, so the list measures just those again.
+fn splice_rows(scroll: &ListState, old: &[RowKey], new: &[RowKey]) {
+    let p = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let (old_rest, new_rest) = (&old[p..], &new[p..]);
+    if old_rest.is_empty() && new_rest.is_empty() {
+        return;
+    }
+    match old_rest.first().and_then(|first| new_rest.iter().position(|key| key == first)) {
+        Some(k) => {
+            let run = old_rest.iter().zip(&new_rest[k..]).take_while(|(a, b)| a == b).count();
+            scroll.splice(p + run..old.len(), new.len() - (p + k + run));
+            scroll.splice(p..p, k);
+        }
+        None => scroll.splice(p..old.len(), new.len() - p),
+    }
+    // A splice alone leaves new rows off screen unmeasured.
+    scroll.remeasure_items(0..0);
+}
+
 // Shown as the Recent tab. Newest runs first, grouped by day.
 pub struct HistoryPanel {
     connection_id: Option<String>,
     connections: Vec<ConnectionConfig>,
     scope: Scope,
     failed_only: bool,
-    entries: Vec<HistoryEntry>,
+    entries: Vec<Rc<HistoryEntry>>,
     // Filtered runs under their day captions, as of `day`.
     rows: Vec<Row>,
+    keys: Vec<RowKey>,
     day: Date,
+    #[cfg(test)]
+    rendered: std::cell::Cell<usize>,
     filter: Entity<InputState>,
     needle: String,
     filter_task: Task<()>,
@@ -96,7 +125,10 @@ impl HistoryPanel {
             failed_only: false,
             entries: Vec::new(),
             rows: Vec::new(),
+            keys: Vec::new(),
             day: ZonedDateTime::now().date(),
+            #[cfg(test)]
+            rendered: Default::default(),
             filter,
             needle: String::new(),
             filter_task: Task::ready(()),
@@ -114,13 +146,26 @@ impl HistoryPanel {
         }
     }
 
-    // An empty id lists every connection's runs.
+    // Lists pending runs at once, then again once they're written, so one whose write failed goes.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.read_entries(cx);
+        let bar = state::bar(cx);
+        let written =
+            state::spawn(cx, async move { tokio::task::spawn_blocking(move || bar.flush_history().is_ok()).await });
+        cx.spawn(async move |this, cx| {
+            written.await;
+            this.update(cx, |panel, cx| panel.read_entries(cx)).ok();
+        })
+        .detach();
+    }
+
+    // An empty id lists every connection's runs.
+    fn read_entries(&mut self, cx: &mut Context<Self>) {
         let id = match (self.scope, &self.connection_id) {
             (Scope::Connection, Some(id)) => id.clone(),
             _ => String::new(),
         };
-        self.entries = state::bar(cx).query_history(&id, HISTORY_LIMIT);
+        self.entries = state::bar(cx).query_history(&id, HISTORY_LIMIT).into_iter().map(Rc::new).collect();
         self.rebuild();
         cx.notify();
     }
@@ -150,31 +195,36 @@ impl HistoryPanel {
                     || e.sql.to_lowercase().contains(needle)
                     || e.error.to_lowercase().contains(needle))
         });
-        let (mut rows, mut last) = (Vec::new(), None);
+        let (mut rows, mut keys, mut last) = (Vec::new(), Vec::new(), None);
         for (ix, (entry, e)) in shown.enumerate() {
             let bucket = time_bucket(&e.executed_at, &now);
             if last != Some(bucket) {
                 last = Some(bucket);
                 rows.push(Row::Day(bucket));
+                keys.push(RowKey::Day(bucket));
             }
             rows.push(Row::Entry { entry, ix });
+            keys.push(RowKey::Entry(e.id.clone()));
         }
         self.rows = rows;
         let top = self.nav.scroll.logical_scroll_top();
-        self.nav.scroll.reset(self.rows.len());
+        splice_rows(&self.nav.scroll, &self.keys, &keys);
+        self.keys = keys;
         self.nav.scroll.scroll_to(top);
     }
 
     fn visible(&self) -> impl Iterator<Item = &HistoryEntry> {
         self.rows.iter().filter_map(|row| match *row {
-            Row::Entry { entry, .. } => Some(&self.entries[entry]),
+            Row::Entry { entry, .. } => Some(&*self.entries[entry]),
             Row::Day(_) => None,
         })
     }
 
     // At once, with an Undo on the toast.
     fn delete(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some(entry) = self.entries.iter().find(|entry| entry.id == id).cloned() else { return };
+        let Some(entry) = self.entries.iter().find(|entry| entry.id == id).map(|entry| (**entry).clone()) else {
+            return;
+        };
         let result = state::bar(cx).delete_query_history_entry(id);
         self.reload(cx);
         if let Err(error) = result {
@@ -276,34 +326,29 @@ impl HistoryPanel {
 
     fn row_menu(
         &self,
-        entry: &HistoryEntry,
+        entry: &Rc<HistoryEntry>,
         cx: &mut Context<Self>,
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let this = cx.entity().downgrade();
-        let (id, connection_id, sql) = (entry.id.clone(), entry.connection_id.clone(), entry.sql.clone());
+        let entry = entry.clone();
         move |menu, _, cx| {
             let (open, delete) = (this.clone(), this.clone());
-            let (open_conn, open_sql) = (connection_id.clone(), sql.clone());
-            let (save_conn, save_sql) = (connection_id.clone(), sql.clone());
-            let copy_sql = sql.clone();
-            let delete_id = id.clone();
+            let (opened, saved, copied, deleted) = (entry.clone(), entry.clone(), entry.clone(), entry.clone());
             menu.item(PopupMenuItem::new(t(cx, "sidebar.openQuery")).on_click(move |_, _, cx| {
-                let event = HistoryEvent::Open { connection_id: open_conn.clone(), sql: open_sql.clone() };
+                let event = HistoryEvent::Open { connection_id: opened.connection_id.clone(), sql: opened.sql.clone() };
                 let _ = open.update(cx, |_, cx| cx.emit(event));
             }))
-            .item(
-                PopupMenuItem::new(t(cx, "sidebar.saveAsQuery")).on_click(move |_, window, cx| {
-                    Self::save_as_query(save_conn.clone(), save_sql.clone(), window, cx)
-                }),
-            )
+            .item(PopupMenuItem::new(t(cx, "sidebar.saveAsQuery")).on_click(move |_, window, cx| {
+                Self::save_as_query(saved.connection_id.clone(), saved.sql.clone(), window, cx)
+            }))
             .item(PopupMenuItem::new(t(cx, "sidebar.copySql")).on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy_sql.clone()));
+                cx.write_to_clipboard(ClipboardItem::new_string(copied.sql.clone()));
                 toast::success(t(cx, "toast.copiedClipboard"), cx);
             }))
             .separator()
             .item(crate::context_menu::danger_item(t(cx, "common.delete"), Lucide::Trash, cx).on_click(
                 move |_, _, cx| {
-                    let _ = delete.update(cx, |this, cx| this.delete(&delete_id, cx));
+                    let _ = delete.update(cx, |this, cx| this.delete(&deleted.id, cx));
                 },
             ))
         }
@@ -332,7 +377,7 @@ impl HistoryPanel {
     #[cfg(test)]
     pub fn show_entries(&mut self, entries: Vec<HistoryEntry>, cx: &mut Context<Self>) {
         self.scope = Scope::All;
-        self.entries = entries;
+        self.entries = entries.into_iter().map(Rc::new).collect();
         self.rebuild();
         cx.notify();
     }
@@ -357,6 +402,8 @@ impl HistoryPanel {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        #[cfg(test)]
+        self.rendered.set(self.rendered.get() + 1);
         let element = match self.rows.get(row) {
             Some(Row::Day(bucket)) => form::caption(t(cx, bucket.label_key()), cx)
                 .px(rems(0.462))
@@ -375,7 +422,7 @@ impl HistoryPanel {
     fn render_entry(
         &self,
         ix: usize,
-        entry: &HistoryEntry,
+        entry: &Rc<HistoryEntry>,
         now_ms: i64,
         clearance: Pixels,
         window: &Window,
@@ -388,9 +435,7 @@ impl HistoryPanel {
             saved_queries::where_it_runs(&self.connections, &entry.connection_id, self.scope == Scope::All);
         let meta = meta(entry, connection.as_deref(), lang, now_ms);
         let error = (!entry.success && !entry.error.is_empty()).then(|| one_line_preview(&entry.error, 100));
-        let (open_conn, open_sql) = (entry.connection_id.clone(), entry.sql.clone());
-        let (save_conn, save_sql) = (entry.connection_id.clone(), entry.sql.clone());
-        let delete_id = entry.id.clone();
+        let (opened, saved, deleted) = (entry.clone(), entry.clone(), entry.clone());
         let menu = self.row_menu(entry, cx);
         h_flex()
             .id(SharedString::from(format!("history-{ix}-{}", entry.id)))
@@ -436,7 +481,7 @@ impl HistoryPanel {
                             .tooltip(t(cx, "sidebar.saveAsQuery"))
                             .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
-                                Self::save_as_query(save_conn.clone(), save_sql.clone(), window, cx);
+                                Self::save_as_query(saved.connection_id.clone(), saved.sql.clone(), window, cx);
                             }),
                     )
                     .child(
@@ -447,7 +492,7 @@ impl HistoryPanel {
                             .tooltip(t(cx, "tooltip.deleteHistory"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.delete(&delete_id, cx);
+                                this.delete(&deleted.id, cx);
                             })),
                     ),
             )
@@ -470,7 +515,7 @@ impl HistoryPanel {
             )
             .when(ring, |el| list_nav::ring(el, cx))
             .on_click(cx.listener(move |_, _, _, cx| {
-                cx.emit(HistoryEvent::Open { connection_id: open_conn.clone(), sql: open_sql.clone() })
+                cx.emit(HistoryEvent::Open { connection_id: opened.connection_id.clone(), sql: opened.sql.clone() })
             }))
             .context_menu(menu)
             .into_any_element()
@@ -602,6 +647,46 @@ mod tests {
         assert_eq!(panel.read_with(cx, |panel, _| panel.listed()), ["SELECT 1", "SELEC 2"]);
     }
 
+    #[gpui_kit::test]
+    fn a_new_run_lays_out_only_its_own_row(cx: &mut TestAppContext) {
+        let env = Env::new(cx);
+        let (panel, cx) = in_root(cx, HistoryPanel::new);
+        let now = Timestamp::now();
+        let entry = |n: i64| HistoryEntry {
+            id: format!("h{n}"),
+            connection_id: env.connection.id.clone(),
+            sql: format!("SELECT {n}"),
+            executed_at: (now - SignedDuration::from_secs(1000 - n)).to_string(),
+            success: true,
+            ..Default::default()
+        };
+        let newest_first = |range: std::ops::Range<i64>| range.rev().map(entry).collect::<Vec<_>>();
+        panel.update(cx, |panel, cx| panel.show_entries(newest_first(0..300), cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let first = panel.read_with(cx, |panel, _| panel.rendered.replace(0));
+        assert!(first >= 300, "every row measured once: {first}");
+        // One new run, and the oldest drops off the end.
+        panel.update(cx, |panel, cx| panel.show_entries(newest_first(1..301), cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let again = panel.read_with(cx, |panel, _| panel.rendered.get());
+        assert!(again < 100, "only the new row and the ones on screen: {again}");
+        assert_eq!(panel.read_with(cx, |panel, _| panel.listed()[0].clone()), "SELECT 300");
+    }
+
+    #[test]
+    fn rows_splice_around_what_they_kept() {
+        use super::{RowKey, splice_rows};
+        use gpui_kit::{ListAlignment, ListState, px};
+        let keys = |ids: &[&str]| ids.iter().map(|id| RowKey::Entry(id.to_string())).collect::<Vec<_>>();
+        let state = ListState::new(4, ListAlignment::Top, px(0.));
+        splice_rows(&state, &keys(&["a", "b", "c", "d"]), &keys(&["n", "a", "b", "c"]));
+        assert_eq!(state.item_count(), 4);
+        splice_rows(&state, &keys(&["n", "a", "b", "c"]), &keys(&["x"]));
+        assert_eq!(state.item_count(), 1);
+        splice_rows(&state, &keys(&["x"]), &keys(&["x", "y"]));
+        assert_eq!(state.item_count(), 2);
+    }
+
     // Captions laid out before midnight update on the next draw.
     #[gpui_kit::test]
     fn the_day_captions_move_on_at_midnight(cx: &mut TestAppContext) {
@@ -610,7 +695,7 @@ mod tests {
         let yesterday = ZonedDateTime::now().yesterday().unwrap();
         let entry = HistoryEntry {
             id: "h1".into(),
-            connection_id: env.connection.id.clone(),
+            connection_id: env.connection.id,
             sql: "SELECT 1".into(),
             executed_at: yesterday.timestamp().to_string(),
             success: true,

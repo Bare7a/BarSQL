@@ -283,7 +283,7 @@ impl Tail {
 }
 
 // Words a table can't take as an alias without AS.
-const RESERVED: &[&str] = &[
+pub(crate) const RESERVED: &[&str] = &[
     "all",
     "and",
     "anti",
@@ -431,6 +431,31 @@ const VALUE_WORDS: &[&str] = &[
 // Prefixes that make a typed literal of the string after them.
 const TYPED: &[&str] = &["b", "date", "e", "interval", "n", "time", "timestamp", "x"];
 
+const INTERVAL_UNITS: &[&str] = &[
+    "day",
+    "day_hour",
+    "day_microsecond",
+    "day_minute",
+    "day_second",
+    "hour",
+    "hour_microsecond",
+    "hour_minute",
+    "hour_second",
+    "microsecond",
+    "millisecond",
+    "minute",
+    "minute_microsecond",
+    "minute_second",
+    "month",
+    "nanosecond",
+    "quarter",
+    "second",
+    "second_microsecond",
+    "week",
+    "year",
+    "year_month",
+];
+
 const NOT_CALLS: &[&str] = &["all", "any", "case", "exists", "in", "not", "some"];
 
 const COMPARE: &[&str] = &["=", "==", "<>", "!=", "<", "<=", ">", ">=", "<=>"];
@@ -443,7 +468,8 @@ const SOFT: &[&str] = &["fetch", "format", "limit", "offset", "option", "prewher
 
 // Caps recursion here and in the graph.
 const MAX_DEPTH: usize = 128;
-const MAX_SET_OPS: usize = 1000;
+// Set operations, joins and comma-separated FROM items together, each a level of the graph.
+const MAX_LINKS: usize = 1000;
 
 const STATEMENTS: &[&str] = &[
     "alter",
@@ -489,7 +515,7 @@ const STATEMENTS: &[&str] = &[
     "vacuum",
 ];
 
-const MYSQL_MODIFIERS: &[&str] = &[
+pub(crate) const MYSQL_MODIFIERS: &[&str] = &[
     "high_priority",
     "sql_big_result",
     "sql_buffer_result",
@@ -519,53 +545,67 @@ fn parser(sql: &str, dialect: SqlDialect) -> Result<Parser<'_>, ParseError> {
     if let Some(open) = tokens.iter().find(|t| t.unterminated) {
         return Err(ParseError::Syntax { expected: "a closing quote", at: open.start });
     }
-    if let Some(at) = too_big(&tokens) {
+    let (at, links) = too_big(&tokens);
+    if let Some(at) = at {
         return Err(ParseError::Syntax { expected: "a smaller query", at });
     }
-    Ok(Parser { tokens, pos: 0, dialect, len: sql.len(), pending: None, skipped: vec![] })
+    Ok(Parser { tokens, pos: 0, dialect, len: sql.len(), pending: None, skipped: vec![], links })
 }
 
-fn too_big(tokens: &[Token]) -> Option<usize> {
+// Where the query gets too deep, and its set operations.
+fn too_big(tokens: &[Token]) -> (Option<usize>, usize) {
     let (mut depth, mut set_ops) = (0usize, 0usize);
     let token = tokens.iter().find(|token| {
         depth = depth.saturating_add_signed(nesting(token));
         set_ops += usize::from(matches!(token.lower.as_str(), "union" | "intersect" | "except"));
-        depth > MAX_DEPTH || set_ops > MAX_SET_OPS
+        depth > MAX_DEPTH || set_ops > MAX_LINKS
     });
-    token.map(|token| token.start)
+    (token.map(|token| token.start), set_ops)
 }
 
 // Without comments, and with each dollar-quoted body as one string.
 pub(crate) fn code_tokens(sql: &str, rules: LexRules) -> Vec<Token<'_>> {
     let mut out = Vec::new();
     let mut from = 0;
-    'text: while from < sql.len() {
-        for token in tokenize_with(&sql[from..], rules) {
-            let (start, end) = (from + token.start, from + token.end);
-            if token.kind == TokenKind::Comment {
-                continue;
-            }
-            let tag = token.text;
-            if token.kind == TokenKind::Op && tag.len() > 1 && tag.starts_with('$') && tag.ends_with('$') {
-                let close = dollar_quoted_end(sql.as_bytes(), start);
-                let stop = close.unwrap_or(sql.len());
-                let text = &sql[start..stop];
-                out.push(Token {
-                    kind: TokenKind::String,
-                    text,
-                    lower: String::new(),
-                    start,
-                    end: stop,
-                    unterminated: close.is_none(),
-                });
-                from = stop;
-                continue 'text;
-            }
-            out.push(Token { start, end, ..token });
+    let mut rest = lex(sql, rules).into_iter();
+    while let Some(token) = rest.next() {
+        let (start, end) = (from + token.start, from + token.end);
+        if token.kind == TokenKind::Comment {
+            continue;
         }
-        break;
+        let tag = token.text;
+        if token.kind == TokenKind::Op && tag.len() > 1 && tag.starts_with('$') && tag.ends_with('$') {
+            let close = dollar_quoted_end(sql.as_bytes(), start);
+            let stop = close.unwrap_or(sql.len());
+            let text = &sql[start..stop];
+            out.push(Token {
+                kind: TokenKind::String,
+                text,
+                lower: String::new(),
+                start,
+                end: stop,
+                unterminated: close.is_none(),
+            });
+            while rest.as_slice().first().is_some_and(|t| from + t.end <= stop) {
+                rest.next();
+            }
+            // Lexed again only where a token runs past the close, or E'…' right after it would read differently.
+            let across = rest.as_slice().first().is_some_and(|t| from + t.start < stop);
+            if across || matches!(sql.as_bytes().get(stop + 1), Some(b'\'' | b'"')) {
+                rest = lex(&sql[stop..], rules).into_iter();
+                from = stop;
+            }
+            continue;
+        }
+        out.push(Token { start, end, ..token });
     }
     whole_words(sql, out)
+}
+
+fn lex(sql: &str, rules: LexRules) -> Vec<Token<'_>> {
+    #[cfg(test)]
+    tests::LEX_PASSES.with(|n| n.set(n.get() + 1));
+    tokenize_with(sql, rules)
 }
 
 // Rejoins names split at non-ASCII letters, like café.
@@ -644,6 +684,21 @@ fn is_value(tokens: &[Token]) -> bool {
     }
 }
 
+// Whether an INTERVAL outside brackets starts the value that `tokens` end with, like `ttl` or `(a + b)`.
+fn interval_before(tokens: &[Token]) -> bool {
+    let mut depth = 0isize;
+    for (ix, token) in tokens.iter().enumerate().rev() {
+        depth -= nesting(token);
+        if depth < 0 {
+            return false;
+        }
+        if depth == 0 && ix + 1 < tokens.len() && token.is_keyword("interval") {
+            return true;
+        }
+    }
+    false
+}
+
 // Whether `last` names what `prev` ends, as in `count(*) n`.
 fn bare_alias(prev: &Token, last: &Token, strings: bool) -> bool {
     let named = match last.kind {
@@ -696,6 +751,7 @@ struct Parser<'a> {
     // A SELECT's own ORDER BY and LIMIT, for the query around it.
     pending: Option<Tail>,
     skipped: Vec<String>,
+    links: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -769,6 +825,11 @@ impl<'a> Parser<'a> {
 
     fn error(&self, expected: &'static str) -> ParseError {
         ParseError::Syntax { expected, at: self.peek().map_or(self.len, |t| t.start) }
+    }
+
+    fn link(&mut self) -> Parsed<()> {
+        self.links += 1;
+        if self.links > MAX_LINKS { Err(self.error("a smaller query")) } else { Ok(()) }
     }
 
     // From token `from` to the last one read.
@@ -1057,6 +1118,7 @@ impl<'a> Parser<'a> {
         if self.eat_kw("from") {
             from.push(self.joined()?);
             while self.eat_punct(",") {
+                self.link()?;
                 from.push(self.joined()?);
             }
         }
@@ -1112,8 +1174,8 @@ impl<'a> Parser<'a> {
         let strings = matches!(self.dialect, SqlDialect::TSql | SqlDialect::MySql);
         let named = |end: usize| {
             let unit = end >= lo + 3
-                && tokens[end - 3].is_keyword("interval")
-                && matches!(tokens[end - 2].kind, TokenKind::Number | TokenKind::String);
+                && INTERVAL_UNITS.contains(&tokens[end - 1].lower.as_str())
+                && interval_before(&tokens[lo..end - 1]);
             end >= lo + 2 && !unit && bare_alias(&tokens[end - 2], &tokens[end - 1], strings)
         };
         let (expr, alias, bare) = if self.dialect == SqlDialect::TSql
@@ -1140,7 +1202,7 @@ impl<'a> Parser<'a> {
         Ok(SelectItem {
             expr: self.build(expr),
             alias: alias.map(|ix| to_ident(&self.tokens[ix])),
-            text: self.text(item.clone()),
+            text: self.text(item),
             span: self.tokens[lo].start..self.tokens[hi - 1].end,
         })
     }
@@ -1168,6 +1230,7 @@ impl<'a> Parser<'a> {
         let mut joins: Vec<Join> = vec![];
         loop {
             if let Some((words, kind, natural, hint)) = self.join_words() {
+                self.link()?;
                 self.pos += words;
                 joins.push(self.join(kind, natural, hint)?);
                 continue;
@@ -1831,5 +1894,73 @@ impl<'a> Parser<'a> {
             args.push(self.build(from..range.end - 1));
         }
         Some(ExprKind::Call { name, args })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    thread_local! {
+        pub(super) static LEX_PASSES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    // code_tokens as it was, lexing the rest again after every dollar-quoted string.
+    fn relexed(sql: &str, rules: LexRules) -> Vec<Token<'_>> {
+        let mut out = Vec::new();
+        let mut from = 0;
+        'text: while from < sql.len() {
+            for token in tokenize_with(&sql[from..], rules) {
+                let (start, end) = (from + token.start, from + token.end);
+                if token.kind == TokenKind::Comment {
+                    continue;
+                }
+                let tag = token.text;
+                if token.kind == TokenKind::Op && tag.len() > 1 && tag.starts_with('$') && tag.ends_with('$') {
+                    let close = dollar_quoted_end(sql.as_bytes(), start);
+                    let stop = close.unwrap_or(sql.len());
+                    let (text, unterminated) = (&sql[start..stop], close.is_none());
+                    out.push(Token {
+                        kind: TokenKind::String,
+                        text,
+                        lower: String::new(),
+                        start,
+                        end: stop,
+                        unterminated,
+                    });
+                    from = stop;
+                    continue 'text;
+                }
+                out.push(Token { start, end, ..token });
+            }
+            break;
+        }
+        whole_words(sql, out)
+    }
+
+    #[test]
+    fn dollar_quoted_strings_are_lexed_once() {
+        let sql = (0..50).map(|n| format!("SELECT $${n}$$, $f$ x $f$ AS a{n};")).collect::<String>();
+        let rules = LexRules::of(SqlDialect::Postgres);
+        LEX_PASSES.with(|n| n.set(0));
+        assert_eq!(code_tokens(&sql, rules), relexed(&sql, rules));
+        assert_eq!(LEX_PASSES.with(Cell::get), 1);
+    }
+
+    #[test]
+    fn tokens_after_a_dollar_quote_match_lexing_the_rest_again() {
+        let rules = LexRules::of(SqlDialect::Postgres);
+        for sql in [
+            "SELECT $$ 'a $$ || 'b' -- c\n, 1",
+            "SELECT $$x$$E'\\n', $a$ \"q $a$\" y",
+            "SELECT $$a$$ /* $$ */ 1, $t$ unterminated",
+            "SELECT $$ -- $$ x, $$é$$café",
+            "SELECT $$$$, $1, $_x$ $$ $_x$'s'",
+        ] {
+            LEX_PASSES.with(|n| n.set(0));
+            assert_eq!(code_tokens(sql, rules), relexed(sql, rules), "{sql}");
+        }
     }
 }

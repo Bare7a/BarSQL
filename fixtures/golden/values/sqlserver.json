@@ -725,12 +725,12 @@
           ],
           "rows": [
             [
-              "hello"
+              "\\x68656c6c6f"
             ]
           ],
           "display": [
             [
-              "hello"
+              "\\x68656c6c6f"
             ]
           ],
           "rowCount": 1,
@@ -779,12 +779,12 @@
           ],
           "rows": [
             [
-              ""
+              "\\x"
             ]
           ],
           "display": [
             [
-              ""
+              "\\x"
             ]
           ],
           "rowCount": 1,

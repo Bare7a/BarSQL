@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::rc::Rc;
 
 use gpui_kit::{Action, App, Global, KeyBinding, KeyBindingContextPredicate, Keystroke};
@@ -55,6 +56,7 @@ pub struct ShortcutDef {
     ctrl: bool,
     shift: bool,
     alt: bool,
+    action: fn() -> Box<dyn Action>,
 }
 
 impl ShortcutDef {
@@ -63,37 +65,16 @@ impl ShortcutDef {
     }
 
     fn action(&self) -> Box<dyn Action> {
-        match self.id {
-            "quickSearch" => Box::new(QuickSearch),
-            "commandPalette" => Box::new(CommandPalette),
-            "runSelection" => Box::new(RunSelection),
-            "runAll" => Box::new(RunAll),
-            "explainQuery" => Box::new(ExplainQuery),
-            "explainAnalyze" => Box::new(ExplainAnalyze),
-            "showAlgebra" => Box::new(ShowAlgebra),
-            "openQueryBuilder" => Box::new(OpenQueryBuilder),
-            "saveQuery" => Box::new(SaveQuery),
-            "saveQueryAs" => Box::new(SaveQueryAs),
-            "renameSavedQuery" => Box::new(RenameSavedQuery),
-            "newTab" => Box::new(NewTab),
-            "closeTab" => Box::new(CloseTab),
-            "reopenClosedTab" => Box::new(ReopenClosedTab),
-            "nextTab" => Box::new(NextTab),
-            "prevTab" => Box::new(PrevTab),
-            "toggleSidebar" => Box::new(ToggleSidebar),
-            "toggleJsonPanel" => Box::new(ToggleJsonPanel),
-            "zoomIn" => Box::new(ZoomIn),
-            "zoomOut" => Box::new(ZoomOut),
-            "resetZoom" => Box::new(ResetZoom),
-            "increaseEditorFontSize" => Box::new(IncreaseEditorFontSize),
-            "decreaseEditorFontSize" => Box::new(DecreaseEditorFontSize),
-            _ => Box::new(ToggleFullscreen),
-        }
+        (self.action)()
     }
 
     pub fn label(&self, cx: &App) -> gpui_kit::SharedString {
         t(cx, &format!("shortcuts.items.{}", self.id))
     }
+}
+
+fn boxed<A: Action + Default>() -> Box<dyn Action> {
+    Box::new(A::default())
 }
 
 const fn def(
@@ -102,8 +83,9 @@ const fn def(
     scope: Scope,
     key: &'static str,
     (ctrl, shift, alt): (bool, bool, bool),
+    action: fn() -> Box<dyn Action>,
 ) -> ShortcutDef {
-    ShortcutDef { id, category, scope, key, ctrl, shift, alt }
+    ShortcutDef { id, category, scope, key, ctrl, shift, alt, action }
 }
 
 const CTRL: (bool, bool, bool) = (true, false, false);
@@ -117,31 +99,31 @@ const GLOBAL: Scope = Scope::Global;
 const EDITOR: Scope = Scope::Editor;
 
 pub const SHORTCUTS: [ShortcutDef; 24] = [
-    def("quickSearch", TABS, GLOBAL, "p", CTRL),
-    def("commandPalette", VIEW, GLOBAL, "p", CTRL_SHIFT),
-    def("runSelection", QUERY, EDITOR, "Enter", CTRL),
-    def("runAll", QUERY, EDITOR, "Enter", CTRL_SHIFT),
-    def("explainQuery", QUERY, EDITOR, "e", CTRL_SHIFT),
+    def("quickSearch", TABS, GLOBAL, "p", CTRL, boxed::<QuickSearch>),
+    def("commandPalette", VIEW, GLOBAL, "p", CTRL_SHIFT, boxed::<CommandPalette>),
+    def("runSelection", QUERY, EDITOR, "Enter", CTRL, boxed::<RunSelection>),
+    def("runAll", QUERY, EDITOR, "Enter", CTRL_SHIFT, boxed::<RunAll>),
+    def("explainQuery", QUERY, EDITOR, "e", CTRL_SHIFT, boxed::<ExplainQuery>),
     // Not Ctrl+Alt, since Windows reports AltGr as Ctrl+Alt and German AltGr+E types the euro sign.
-    def("explainAnalyze", QUERY, EDITOR, "a", CTRL_SHIFT),
-    def("showAlgebra", QUERY, EDITOR, "r", CTRL_SHIFT),
-    def("openQueryBuilder", QUERY, GLOBAL, "b", CTRL_SHIFT),
-    def("saveQuery", QUERY, EDITOR, "s", CTRL),
-    def("saveQueryAs", QUERY, EDITOR, "s", CTRL_SHIFT),
-    def("renameSavedQuery", QUERY, EDITOR, "F2", NONE),
-    def("newTab", TABS, GLOBAL, "t", CTRL),
-    def("closeTab", TABS, GLOBAL, "w", CTRL),
-    def("reopenClosedTab", TABS, GLOBAL, "t", CTRL_SHIFT),
-    def("nextTab", TABS, GLOBAL, "Tab", CTRL),
-    def("prevTab", TABS, GLOBAL, "Tab", CTRL_SHIFT),
-    def("toggleSidebar", VIEW, GLOBAL, "b", CTRL),
-    def("toggleJsonPanel", VIEW, GLOBAL, "j", CTRL),
-    def("zoomIn", VIEW, GLOBAL, "=", CTRL),
-    def("zoomOut", VIEW, GLOBAL, "-", CTRL),
-    def("resetZoom", VIEW, GLOBAL, "0", CTRL),
-    def("increaseEditorFontSize", VIEW, GLOBAL, ".", CTRL_SHIFT),
-    def("decreaseEditorFontSize", VIEW, GLOBAL, ",", CTRL_SHIFT),
-    def("toggleFullscreen", VIEW, GLOBAL, "F11", NONE),
+    def("explainAnalyze", QUERY, EDITOR, "a", CTRL_SHIFT, boxed::<ExplainAnalyze>),
+    def("showAlgebra", QUERY, EDITOR, "r", CTRL_SHIFT, boxed::<ShowAlgebra>),
+    def("openQueryBuilder", QUERY, GLOBAL, "b", CTRL_SHIFT, boxed::<OpenQueryBuilder>),
+    def("saveQuery", QUERY, EDITOR, "s", CTRL, boxed::<SaveQuery>),
+    def("saveQueryAs", QUERY, EDITOR, "s", CTRL_SHIFT, boxed::<SaveQueryAs>),
+    def("renameSavedQuery", QUERY, EDITOR, "F2", NONE, boxed::<RenameSavedQuery>),
+    def("newTab", TABS, GLOBAL, "t", CTRL, boxed::<NewTab>),
+    def("closeTab", TABS, GLOBAL, "w", CTRL, boxed::<CloseTab>),
+    def("reopenClosedTab", TABS, GLOBAL, "t", CTRL_SHIFT, boxed::<ReopenClosedTab>),
+    def("nextTab", TABS, GLOBAL, "Tab", CTRL, boxed::<NextTab>),
+    def("prevTab", TABS, GLOBAL, "Tab", CTRL_SHIFT, boxed::<PrevTab>),
+    def("toggleSidebar", VIEW, GLOBAL, "b", CTRL, boxed::<ToggleSidebar>),
+    def("toggleJsonPanel", VIEW, GLOBAL, "j", CTRL, boxed::<ToggleJsonPanel>),
+    def("zoomIn", VIEW, GLOBAL, "=", CTRL, boxed::<ZoomIn>),
+    def("zoomOut", VIEW, GLOBAL, "-", CTRL, boxed::<ZoomOut>),
+    def("resetZoom", VIEW, GLOBAL, "0", CTRL, boxed::<ResetZoom>),
+    def("increaseEditorFontSize", VIEW, GLOBAL, ".", CTRL_SHIFT, boxed::<IncreaseEditorFontSize>),
+    def("decreaseEditorFontSize", VIEW, GLOBAL, ",", CTRL_SHIFT, boxed::<DecreaseEditorFontSize>),
+    def("toggleFullscreen", VIEW, GLOBAL, "F11", NONE, boxed::<ToggleFullscreen>),
 ];
 
 pub fn find(id: &str) -> Option<&'static ShortcutDef> {
@@ -155,7 +137,26 @@ pub fn shown(id: &str, cx: &App) -> String {
 
 type Overrides = serde_json::Map<String, serde_json::Value>;
 
-fn read_overrides(cx: &App) -> Overrides {
+// Parsed by apply, the only place the keymap follows the setting.
+struct ParsedOverrides(Overrides);
+
+impl Global for ParsedOverrides {}
+
+#[cfg(test)]
+thread_local! {
+    static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn read_overrides(cx: &App) -> Cow<'_, Overrides> {
+    match cx.try_global::<ParsedOverrides>() {
+        Some(parsed) => Cow::Borrowed(&parsed.0),
+        None => Cow::Owned(parse_overrides(cx)),
+    }
+}
+
+fn parse_overrides(cx: &App) -> Overrides {
+    #[cfg(test)]
+    PARSES.with(|parses| parses.set(parses.get() + 1));
     setting(cx, OVERRIDES_KEY)
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
         .and_then(|value| match value {
@@ -195,13 +196,13 @@ fn effective_in(def: &ShortcutDef, overrides: &Overrides) -> Binding {
 }
 
 pub fn set_binding(id: &str, binding: &Binding, cx: &mut App) {
-    let mut overrides = read_overrides(cx);
+    let mut overrides = read_overrides(cx).into_owned();
     overrides.insert(id.to_string(), serde_json::to_value(binding).unwrap_or_default());
     write_overrides(&overrides, cx);
 }
 
 pub fn reset_binding(id: &str, cx: &mut App) {
-    let mut overrides = read_overrides(cx);
+    let mut overrides = read_overrides(cx).into_owned();
     overrides.shift_remove(id);
     write_overrides(&overrides, cx);
 }
@@ -218,7 +219,21 @@ pub fn binding_key(binding: &Binding) -> String {
 pub fn find_conflict(id: &str, binding: &Binding, cx: &App) -> Option<&'static ShortcutDef> {
     let overrides = read_overrides(cx);
     let key = binding_key(binding);
-    SHORTCUTS.iter().find(|def| def.id != id && binding_key(&effective_in(def, &overrides)) == key)
+    let keys = keystrokes(binding);
+    SHORTCUTS.iter().find(|def| {
+        let other = effective_in(def, &overrides);
+        def.id != id && (binding_key(&other) == key || keystrokes(&other).iter().any(|other| keys.contains(other)))
+    })
+}
+
+// A key without Ctrl or Alt would stop typing it, except a function key.
+pub fn refusal(binding: &Binding) -> Option<&'static str> {
+    if gpui_key(&binding.key).is_none() {
+        return Some("shortcuts.unbindable");
+    }
+    let function_key =
+        binding.key.strip_prefix('F').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    (!binding.ctrl && !binding.alt && !function_key).then_some("shortcuts.needsModifier")
 }
 
 fn key_label(key: &str) -> String {
@@ -425,9 +440,10 @@ pub fn init(cx: &mut App) {
 
 pub fn apply(cx: &mut App) {
     let base = cx.try_global::<BaseKeymap>().map(|base| base.0.clone()).unwrap_or_default();
-    let overrides = read_overrides(cx);
+    let overrides = parse_overrides(cx);
     let shortcuts: Vec<KeyBinding> =
         SHORTCUTS.iter().flat_map(|def| key_bindings(def, &effective_in(def, &overrides), cx)).collect();
+    cx.set_global(ParsedOverrides(overrides));
     cx.clear_key_bindings();
     cx.bind_keys(base);
     cx.bind_keys(shortcuts);

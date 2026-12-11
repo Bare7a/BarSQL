@@ -2,25 +2,29 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use barsql_core::{DriverType, QueryError, SqlDialect, Value};
 use barsql_db::{Cancel, ScriptEvent, Session};
 use barsql_io::csv_import::open_error;
+use barsql_io::export::is_binary_column;
 use barsql_io::{
     CsvField, CsvOptions, CsvReader, ImportPreview, JsonCell, JsonError, JsonReader, count_json_rows, count_rows,
     json_cell, new_reader, preview_file, preview_json,
 };
 use barsql_sql::dml::{
-    IMPORT_BOOL, IMPORT_DATE, IMPORT_JSON, IMPORT_TEXT, IMPORT_TIMESTAMP, MYSQL_BITS, accepts_empty_string, bit_digits,
-    build_batch_insert_with, build_import_create_table, build_truncate, is_bit_column,
+    IMPORT_BOOL, IMPORT_DATE, IMPORT_JSON, IMPORT_TEXT, IMPORT_TIMESTAMP, MYSQL_BITS, Statement, accepts_empty_string,
+    bit_digits, build_batch_insert_with, build_import_create_table, build_truncate, hex_digits, is_bit_column,
 };
-use barsql_sql::{Dialect, READ_ONLY_ERROR, split_statement_texts};
+use barsql_sql::{
+    Dialect, READ_ONLY_ERROR, qualified_table, quote_ident, quote_ident_list, quote_literal, split_statements,
+};
 use futures_util::FutureExt as _;
 use serde::{Deserialize, Serialize};
 
-use crate::BarApp;
 use crate::events::{ImportDone, ImportEvent, ImportHandle, ImportProgress};
+use crate::{BarApp, lock};
 
 // Caps the messages only. The skipped count stays exact.
 const MAX_REPORTED_ERRORS: usize = 20;
@@ -65,7 +69,7 @@ pub struct SqlImportRequest {
     pub stop_on_error: bool,
 }
 
-// Batches autocommit, so a failed run keeps what it loaded.
+// Batches autocommit, so a failed run keeps what it loaded, unless it emptied the table first where transactions exist.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportResult {
@@ -89,6 +93,22 @@ impl ImportResult {
             }
             self.errors.push(error);
         }
+    }
+
+    fn failed(self, error: QueryError) -> ImportFailed {
+        ImportFailed { error, partial: Some(self) }
+    }
+}
+
+pub(crate) struct ImportFailed {
+    error: QueryError,
+    // What landed before the error, unknown after a panic.
+    partial: Option<ImportResult>,
+}
+
+impl From<QueryError> for ImportFailed {
+    fn from(error: QueryError) -> Self {
+        ImportResult::default().failed(error)
     }
 }
 
@@ -214,29 +234,35 @@ impl BarApp {
     fn run_import<F, Fut>(&self, import_id: &str, connection_id: &str, work: F) -> ImportHandle
     where
         F: FnOnce(BarApp, Emitter, Cancel) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<ImportResult, QueryError>> + Send,
+        Fut: Future<Output = Result<ImportResult, ImportFailed>> + Send,
     {
-        let (job, cancel) = self.inner.jobs.start(import_id, connection_id);
+        let job = self.inner.jobs.start(import_id, connection_id);
+        let cancel = job.cancel.clone();
         let (tx, rx) = async_channel::unbounded();
         let app = self.clone();
-        let key = import_id.to_string();
         self.inner.runtime.spawn(async move {
             let emitter = Emitter { events: tx.clone(), total_rows: 0, last: None };
             let started = Instant::now();
             let work = AssertUnwindSafe(work(app.clone(), emitter, cancel.clone()));
-            let outcome = work.catch_unwind().await.unwrap_or_else(|panic| Err(QueryError::from_panic(panic)));
+            let outcome = work
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|panic| Err(ImportFailed { error: QueryError::from_panic(panic), partial: None }));
+            let duration_ms = started.elapsed().as_millis() as i64;
             let done = match outcome {
-                Ok(mut result) => {
-                    result.duration_ms = started.elapsed().as_millis() as i64;
-                    ImportDone { result: Some(result), ..Default::default() }
-                }
-                Err(err) if cancel.is_cancelled() || err.cancelled => ImportDone {
-                    result: Some(ImportResult { cancelled: true, ..Default::default() }),
+                Ok(result) => ImportDone { result: Some(ImportResult { duration_ms, ..result }), ..Default::default() },
+                Err(failed) if cancel.is_cancelled() || failed.error.cancelled => ImportDone {
+                    result: Some(ImportResult { cancelled: true, duration_ms, ..failed.partial.unwrap_or_default() }),
                     ..Default::default()
                 },
-                Err(err) => ImportDone { result: None, error: err.message, bug: err.bug },
+                Err(failed) => ImportDone {
+                    result: None,
+                    error: failed.error.message,
+                    bug: failed.error.bug,
+                    partial: failed.partial.map(|partial| ImportResult { duration_ms, ..partial }),
+                },
             };
-            app.inner.jobs.end(&key, job);
+            drop(job);
             let _ = tx.send(ImportEvent::Done(done)).await;
         });
         ImportHandle { events: rx }
@@ -250,7 +276,7 @@ impl BarApp {
         sources: &[usize],
         emitter: &mut Emitter,
         cancel: &Cancel,
-    ) -> Result<ImportResult, QueryError> {
+    ) -> Result<ImportResult, ImportFailed> {
         let path = Path::new(&req.path);
         let mut file = File::open(path).map_err(|e| QueryError::message(open_error(path, &e)))?;
         let total_bytes = file.metadata().map(|m| m.len()).unwrap_or(0) as i64;
@@ -286,95 +312,118 @@ impl BarApp {
         {
             reader.read().map_err(|e| QueryError::message(e.to_string()))?;
         }
-        if req.create_table {
-            let create = build_import_create_table(
-                &driver,
-                schema,
-                &req.table,
-                targets,
-                &mapped_types(&req.column_types, sources),
-            )
-            .map_err(QueryError::message)?;
-            session
-                .buffered(&create, cancel)
-                .await
-                .map_err(|e| QueryError::message(format!("create table: {}", e.message)))?;
-        } else if req.truncate {
-            session
-                .buffered(&build_truncate(&driver, schema, &req.table), cancel)
-                .await
-                .map_err(|e| QueryError::message(format!("empty table: {}", e.message)))?;
-        }
-
+        // Before any transaction, which on SQLite keeps the connection from the engine's catalog reads.
         let conv = self.value_converter(&engine, schema, req, targets, sources).await;
-        let wraps = conv.wraps(targets.len());
+        let identity = Identity::new(&driver, schema, &req.table, &conv.identity);
+        // Emptying the table first commits only with the rows that replace it.
+        let atomic = req.truncate && !req.create_table && driver.capabilities().interactive_transactions;
+        let guard = atomic.then(|| Savepoint::for_dialect(driver.dialect()));
+        if atomic {
+            session.begin().await?;
+        }
         let mut result = ImportResult::default();
-        let mut batch: Vec<Vec<Value>> = Vec::with_capacity(batch_size);
-        let mut processed = 0i64;
-        loop {
-            if cancel.is_cancelled() {
-                result.cancelled = true;
-                break;
-            }
-            let record = match rows.next(&conv, sources, &mut result.ignored_keys) {
-                Next::Row(record) => record,
-                Next::End => break,
-                // The rows before it still load.
-                Next::Broken(err) if !req.stop_on_error => {
-                    result.skipped += 1;
-                    result.report([err]);
-                    break;
-                }
-                Next::Broken(err) => return Err(QueryError::message(err)),
-            };
-            let record = match record {
-                Ok(record) => record,
-                Err(err) => {
-                    if req.stop_on_error {
-                        return Err(QueryError::message(err));
-                    }
-                    result.skipped += 1;
-                    result.report([err]);
-                    continue;
-                }
-            };
-            processed += 1;
-            batch.push(record);
-            if batch.len() >= batch_size {
-                flush(
-                    &mut session,
+        let loaded: Result<(), QueryError> = async {
+            if req.create_table {
+                let create = build_import_create_table(
                     &driver,
                     schema,
                     &req.table,
                     targets,
-                    &wraps,
-                    &mut batch,
-                    req.stop_on_error,
-                    cancel,
-                    &mut result,
+                    &mapped_types(&req.column_types, sources),
                 )
-                .await?;
+                .map_err(QueryError::message)?;
+                session
+                    .buffered(&create, cancel)
+                    .await
+                    .map_err(|e| QueryError::message(format!("create table: {}", e.message)))?;
+            } else if req.truncate {
+                session
+                    .buffered(&build_truncate(&driver, schema, &req.table), cancel)
+                    .await
+                    .map_err(|e| QueryError::message(format!("empty table: {}", e.message)))?;
             }
-            // Throttled, so a file smaller than one batch still reports progress.
-            emitter.progress(processed, result.inserted, result.skipped, rows.bytes_read() as i64, total_bytes);
-        }
-        if !result.cancelled {
-            flush(
-                &mut session,
-                &driver,
+            for stmt in &identity.before {
+                session.buffered(stmt, cancel).await?;
+            }
+
+            let wraps = conv.wraps(targets.len());
+            let target = Target {
+                driver: &driver,
                 schema,
-                &req.table,
-                targets,
-                &wraps,
-                &mut batch,
-                req.stop_on_error,
-                cancel,
-                &mut result,
-            )
-            .await?;
+                table: &req.table,
+                columns: targets,
+                wraps: &wraps,
+                overriding: identity.overriding,
+                texts: Mutex::default(),
+            };
+            let mut batch: Vec<Vec<Value>> = Vec::with_capacity(batch_size);
+            let mut processed = 0i64;
+            loop {
+                if cancel.is_cancelled() {
+                    result.cancelled = true;
+                    break;
+                }
+                let record = match rows.next(&conv, sources, &mut result.ignored_keys) {
+                    Next::Row(record) => record,
+                    Next::End => break,
+                    // The rows before it still load.
+                    Next::Broken(err) if !req.stop_on_error => {
+                        result.skipped += 1;
+                        result.report([err]);
+                        break;
+                    }
+                    Next::Broken(err) => return Err(QueryError::message(err)),
+                };
+                let record = match record {
+                    Ok(record) => record,
+                    Err(err) => {
+                        if req.stop_on_error {
+                            return Err(QueryError::message(err));
+                        }
+                        result.skipped += 1;
+                        result.report([err]);
+                        continue;
+                    }
+                };
+                processed += 1;
+                batch.push(record);
+                if batch.len() >= batch_size {
+                    flush(&mut session, &target, &mut batch, req.stop_on_error, guard.as_ref(), cancel, &mut result)
+                        .await?;
+                }
+                // Throttled, so a file smaller than one batch still reports progress.
+                emitter.progress(processed, result.inserted, result.skipped, rows.bytes_read() as i64, total_bytes);
+            }
+            if !result.cancelled {
+                flush(&mut session, &target, &mut batch, req.stop_on_error, guard.as_ref(), cancel, &mut result)
+                    .await?;
+                for stmt in &identity.sequences {
+                    session.buffered(stmt, cancel).await?;
+                }
+            }
+            emitter.progress_now(processed, result.inserted, result.skipped, rows.bytes_read() as i64, total_bytes);
+            Ok(())
         }
-        emitter.progress_now(processed, result.inserted, result.skipped, rows.bytes_read() as i64, total_bytes);
-        Ok(result)
+        .await;
+        let kept = match loaded {
+            Ok(()) if atomic && !result.cancelled && !cancel.is_cancelled() => session.commit().await.map(|()| true),
+            Ok(()) => Ok(!atomic),
+            Err(error) => Err(error),
+        };
+        // An atomic import that didn't commit leaves nothing it loaded.
+        if atomic && !matches!(kept, Ok(true)) {
+            let _ = session.rollback().await;
+            result.inserted = 0;
+            result.cancelled |= kept.is_ok();
+        }
+        let outcome = match kept {
+            Ok(_) => Ok(result),
+            Err(error) => Err(result.failed(error)),
+        };
+        for stmt in &identity.reset {
+            let _ = session.buffered(stmt, &Cancel::new()).await;
+        }
+        outcome
     }
 
     // New tables take their types from the request, existing ones from the catalog.
@@ -394,6 +443,7 @@ impl BarApp {
         let mut conv = ValueConverter {
             null_literal,
             trim,
+            tsql_hex: driver.dialect() == Some(SqlDialect::TSql),
             // Postgres booleans need real bools. MySQL, SQLite and SQL Server take 1/0.
             bool_as_bool: match driver.dialect() {
                 Some(SqlDialect::Postgres | SqlDialect::ClickHouse) => true,
@@ -408,7 +458,9 @@ impl BarApp {
             Some(SqlDialect::ClickHouse) => (false, true),
             Some(SqlDialect::Postgres | SqlDialect::Sqlite | SqlDialect::TSql) | None => (false, false),
         };
-        let tsql = driver.dialect() == Some(SqlDialect::TSql);
+        // libSQL servers may predate unhex(), so Turso keeps its text.
+        let hex_target =
+            matches!(driver.dialect(), Some(SqlDialect::MySql | SqlDialect::TSql)) || driver == DriverType::Sqlite;
         let requested_bool: HashSet<usize> = sources
             .iter()
             .enumerate()
@@ -439,6 +491,13 @@ impl BarApp {
             conv.text_cols = (0..targets.len()).collect();
             return conv;
         };
+        conv.identity = targets
+            .iter()
+            .filter(|target| {
+                columns.iter().any(|c| c.is_identity && !c.is_computed && c.name.eq_ignore_ascii_case(target))
+            })
+            .cloned()
+            .collect();
         let by_name: HashMap<String, String> =
             columns.into_iter().map(|c| (c.name.to_lowercase(), c.data_type)).collect();
         for (i, target) in targets.iter().enumerate() {
@@ -463,7 +522,7 @@ impl BarApp {
             if clickhouse && matches!(base, "DATE" | "DATE32") {
                 conv.day_cols.insert(i);
             }
-            if tsql && matches!(upper.split('(').next(), Some("BINARY" | "VARBINARY" | "IMAGE")) {
+            if hex_target && data_type.is_some_and(|t| is_binary_column(driver.dialect(), t)) {
                 conv.hex_cols.insert(i);
             }
             if data_type.is_some_and(|t| is_bit_column(driver.dialect(), t)) {
@@ -479,17 +538,18 @@ impl BarApp {
         req: &SqlImportRequest,
         emitter: &mut Emitter,
         cancel: &Cancel,
-    ) -> Result<ImportResult, QueryError> {
+    ) -> Result<ImportResult, ImportFailed> {
         // Read in full because the splitter needs the whole script to track quoting.
         let path = Path::new(&req.path);
         let data = std::fs::read(path).map_err(|e| QueryError::message(open_error(path, &e)))?;
         let script = sql_text(path, data)?;
         let engine = self.engine(connection_id).await?;
-        let statements = split_statement_texts(&engine.driver(), &script);
-        let total = statements.len() as i64;
+        let statements = script_statements(&engine.driver(), &script);
+        let total = statements.iter().map(|&(_, repeat)| i64::from(repeat)).sum();
         let mut session = engine.session().await?;
         let mut result = ImportResult::default();
-        for (i, stmt) in statements.iter().enumerate() {
+        let runs = statements.iter().flat_map(|&(stmt, repeat)| std::iter::repeat_n(stmt, repeat as usize));
+        for (i, stmt) in runs.enumerate() {
             if cancel.is_cancelled() {
                 result.cancelled = true;
                 break;
@@ -500,7 +560,9 @@ impl BarApp {
                     result.inserted += affected;
                 }
                 Err(err) if req.stop_on_error => {
-                    return Err(QueryError { message: format!("statement {}: {}", i + 1, err.message), ..err });
+                    return Err(
+                        result.failed(QueryError { message: format!("statement {}: {}", i + 1, err.message), ..err })
+                    );
                 }
                 Err(err) => {
                     result.skipped += 1;
@@ -516,13 +578,18 @@ impl BarApp {
 
 // Refused when not UTF-8, since every byte it can't read would load as U+FFFD. A BOM isn't SQL.
 fn sql_text(path: &Path, data: Vec<u8>) -> Result<String, QueryError> {
-    let text = String::from_utf8(data).map_err(|_| {
+    let mut text = String::from_utf8(data).map_err(|_| {
         QueryError::message(format!("{} isn't UTF-8 text. Save it as UTF-8 and import it again.", path.display()))
     })?;
-    Ok(match text.strip_prefix('\u{feff}') {
-        Some(rest) => rest.to_string(),
-        None => text,
-    })
+    if text.starts_with('\u{feff}') {
+        text.drain(..'\u{feff}'.len_utf8());
+    }
+    Ok(text)
+}
+
+// Slices of the script, so a dump isn't held twice, each with the times `GO n` runs it.
+fn script_statements<'a>(driver: &DriverType, script: &'a str) -> Vec<(&'a str, u32)> {
+    split_statements(driver, script).into_iter().map(|s| (s.text, s.repeat)).collect()
 }
 
 // Discards rows since the import only reports counts.
@@ -546,10 +613,10 @@ async fn affected_rows(session: &mut Session, stmt: &str, cancel: &Cancel) -> Re
     result.map(|_| affected)
 }
 
-enum Rows {
-    Csv(CsvReader<File>),
+enum Rows<R = File> {
+    Csv(CsvReader<R>),
     // `columns` finds a key's file column.
-    Json { reader: JsonReader<File>, columns: HashMap<String, usize>, width: usize },
+    Json { reader: JsonReader<R>, columns: HashMap<String, usize>, width: usize },
 }
 
 enum Next {
@@ -559,13 +626,14 @@ enum Next {
     Broken(String),
 }
 
-impl Rows {
+impl<R: std::io::Read> Rows<R> {
     fn next(&mut self, conv: &ValueConverter, sources: &[usize], ignored: &mut Vec<String>) -> Next {
         match self {
             Self::Csv(reader) => match reader.read() {
                 Ok(Some(record)) => Next::Row(conv.build_values(record, sources)),
                 Ok(None) => Next::End,
-                Err(err) => Next::Row(Err(err.to_string())),
+                // Only I/O fails here, and the next read would fail the same way.
+                Err(err) => Next::Broken(err.to_string()),
             },
             Self::Json { reader, columns, width } => match reader.read() {
                 Ok(Some(record)) => {
@@ -596,31 +664,116 @@ impl Rows {
     }
 }
 
+struct Target<'a> {
+    driver: &'a DriverType,
+    schema: &'a str,
+    table: &'a str,
+    columns: &'a [String],
+    wraps: &'a [Option<&'a str>],
+    overriding: bool,
+    // INSERT text by row count, since batches differ only in their values.
+    texts: Mutex<HashMap<usize, Arc<str>>>,
+}
+
+impl Target<'_> {
+    fn sql(&self, rows: usize) -> Result<Arc<str>, QueryError> {
+        if let Some(sql) = lock(&self.texts).get(&rows) {
+            return Ok(sql.clone());
+        }
+        let blank = vec![vec![Value::Null; self.columns.len()]; rows];
+        let sql: Arc<str> = self.insert(&blank)?.0.into();
+        lock(&self.texts).insert(rows, sql.clone());
+        Ok(sql)
+    }
+
+    fn insert(&self, rows: &[Vec<Value>]) -> Result<Statement, QueryError> {
+        let (sql, args) = build_batch_insert_with(self.driver, self.schema, self.table, self.columns, rows, self.wraps)
+            .map_err(QueryError::message)?;
+        if !self.overriding {
+            return Ok((sql, args));
+        }
+        let head = format!(
+            "INSERT INTO {} ({})",
+            qualified_table(self.driver, self.schema, self.table),
+            quote_ident_list(self.driver, self.columns)
+        );
+        match sql.strip_prefix(&head) {
+            Some(rest) => Ok((format!("{head} OVERRIDING SYSTEM VALUE{rest}"), args)),
+            None => Err(QueryError::message(format!("unexpected INSERT shape: {sql}"))),
+        }
+    }
+}
+
+// Explicit identity values: Postgres takes them with OVERRIDING SYSTEM VALUE, SQL Server between IDENTITY_INSERT ON
+// and OFF. Backups do the same in barsql_db's dump.rs.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Identity {
+    overriding: bool,
+    before: Vec<String>,
+    // After the rows, before a commit: Postgres moves each sequence past the values loaded.
+    sequences: Vec<String>,
+    // Last, whatever the outcome, since a SET outlives the transaction.
+    reset: Vec<String>,
+}
+
+impl Identity {
+    fn new(driver: &DriverType, schema: &str, table: &str, columns: &[String]) -> Self {
+        if columns.is_empty() {
+            return Self::default();
+        }
+        let target = qualified_table(driver, schema, table);
+        match driver.dialect() {
+            Some(SqlDialect::Postgres) => Self {
+                overriding: true,
+                sequences: columns
+                    .iter()
+                    .map(|column| {
+                        format!(
+                            "SELECT pg_catalog.setval(s, m) FROM (SELECT pg_catalog.pg_get_serial_sequence({}, {}) AS \
+                             s, MAX({}) AS m FROM {target}) AS x WHERE s IS NOT NULL AND m > \
+                             COALESCE(pg_catalog.pg_sequence_last_value(s::regclass), 0)",
+                            quote_literal(&target),
+                            quote_literal(column),
+                            quote_ident(driver, column)
+                        )
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            Some(SqlDialect::TSql) => Self {
+                before: vec![format!("SET IDENTITY_INSERT {target} ON")],
+                reset: vec![format!("SET IDENTITY_INSERT {target} OFF")],
+                ..Default::default()
+            },
+            _ => Self::default(),
+        }
+    }
+}
+
 // Retries a failed batch row by row so one bad row doesn't sink the rest.
-#[allow(clippy::too_many_arguments)]
 async fn flush(
     session: &mut Session,
-    driver: &DriverType,
-    schema: &str,
-    table: &str,
-    targets: &[String],
-    wraps: &[Option<&str>],
+    target: &Target<'_>,
     batch: &mut Vec<Vec<Value>>,
     stop_on_error: bool,
+    guard: Option<&Savepoint>,
     cancel: &Cancel,
     result: &mut ImportResult,
 ) -> Result<(), QueryError> {
     if batch.is_empty() {
         return Ok(());
     }
-    let rows = std::mem::take(batch);
-    let (inserted, skipped, errors) = match insert(session, driver, schema, table, targets, wraps, &rows).await {
-        Ok(()) => (rows.len() as i64, 0, Vec::new()),
-        Err(err) if stop_on_error || cancel.is_cancelled() => (0, rows.len() as i64, vec![err.message]),
+    let count = batch.len() as i64;
+    let args: Vec<Value> = std::mem::take(batch).into_iter().flatten().collect();
+    // Stopping rolls the whole transaction back, so only skipping needs each insert undoable on its own.
+    let guard = guard.filter(|_| !stop_on_error);
+    let (inserted, skipped, errors) = match insert(session, target, &args, guard, cancel).await {
+        Ok(()) => (count, 0, Vec::new()),
+        Err(err) if stop_on_error || cancel.is_cancelled() => (0, count, vec![err.message]),
         Err(_) => {
             let mut outcome = (0, 0, Vec::new());
-            for row in &rows {
-                match insert(session, driver, schema, table, targets, wraps, std::slice::from_ref(row)).await {
+            for row in args.chunks(target.columns.len()) {
+                match insert(session, target, row, guard, cancel).await {
                     Ok(()) => outcome.0 += 1,
                     Err(err) => {
                         outcome.1 += 1;
@@ -643,16 +796,46 @@ async fn flush(
 
 async fn insert(
     session: &mut Session,
-    driver: &DriverType,
-    schema: &str,
-    table: &str,
-    targets: &[String],
-    wraps: &[Option<&str>],
-    rows: &[Vec<Value>],
+    target: &Target<'_>,
+    args: &[Value],
+    guard: Option<&Savepoint>,
+    cancel: &Cancel,
 ) -> Result<(), QueryError> {
-    let (sql, args) =
-        build_batch_insert_with(driver, schema, table, targets, rows, wraps).map_err(QueryError::message)?;
-    session.execute_params(&sql, &args).await.map(|_| ())
+    let sql = target.sql(args.len() / target.columns.len())?;
+    let Some(guard) = guard else { return session.execute_params(&sql, args).await.map(|_| ()) };
+    session.buffered(guard.set, cancel).await?;
+    let inserted = session.execute_params(&sql, args).await.map(|_| ());
+    if inserted.is_err() {
+        session.buffered(guard.undo, cancel).await?;
+    }
+    if let Some(release) = guard.release {
+        session.buffered(release, cancel).await?;
+    }
+    inserted
+}
+
+// Undoes one failed insert without ending the import's transaction, which Postgres would otherwise abort.
+struct Savepoint {
+    set: &'static str,
+    undo: &'static str,
+    release: Option<&'static str>,
+}
+
+impl Savepoint {
+    fn for_dialect(dialect: Option<SqlDialect>) -> Self {
+        match dialect {
+            Some(SqlDialect::TSql) => Self {
+                set: "SAVE TRANSACTION barsql_import",
+                undo: "ROLLBACK TRANSACTION barsql_import",
+                release: None,
+            },
+            _ => Self {
+                set: "SAVEPOINT barsql_import",
+                undo: "ROLLBACK TO SAVEPOINT barsql_import",
+                release: Some("RELEASE SAVEPOINT barsql_import"),
+            },
+        }
+    }
 }
 
 // json and jsonb, not arrays of them.
@@ -678,14 +861,17 @@ struct ValueConverter {
     date_cols: HashSet<usize>,
     // ClickHouse Date columns, which take the day alone.
     day_cols: HashSet<usize>,
-    // SQL Server binary columns. Text won't convert to binary there, so these go as 0x hex through CONVERT.
+    // Binary columns, which take the grid's \x hex as bytes. Values go as hex through CONVERT on SQL Server, else UNHEX.
     hex_cols: HashSet<usize>,
+    tsql_hex: bool,
     // MySQL BIT columns, with their names for errors. Their values go as binary digits through CONV.
     bit_cols: HashMap<usize, String>,
     // Columns that accept ''. Elsewhere a quoted empty field is still NULL.
     text_cols: HashSet<usize>,
     // json and jsonb columns, which a JSON import gives every value as JSON text.
     json_cols: HashSet<usize>,
+    // Mapped identity columns, which take explicit values only when the INSERT asks.
+    identity: Vec<String>,
     null_literal: String,
     trim: bool,
     bool_as_bool: bool,
@@ -747,6 +933,8 @@ impl ValueConverter {
         }
         match cell {
             JsonCell::Null => Value::Null,
+            JsonCell::Bool(b) if self.hex_cols.contains(&i) => self.text_value(i, &b.to_string()),
+            JsonCell::Json(raw) if self.hex_cols.contains(&i) => self.text_value(i, raw),
             JsonCell::Bool(b) if self.text_cols.contains(&i) && !self.bool_cols.contains(&i) => {
                 Value::Text(b.to_string())
             }
@@ -770,7 +958,7 @@ impl ValueConverter {
         } else if self.day_cols.contains(&i) {
             Value::Text(day_part(v).to_string())
         } else if self.hex_cols.contains(&i) {
-            Value::Text(hex_literal(v))
+            Value::Text(hex_literal(v, if self.tsql_hex { "0x" } else { "" }))
         } else {
             Value::Text(v.to_string())
         }
@@ -782,7 +970,7 @@ impl ValueConverter {
         (0..columns)
             .map(|i| {
                 if self.hex_cols.contains(&i) {
-                    Some("CONVERT(varbinary(max), {}, 1)")
+                    Some(if self.tsql_hex { "CONVERT(varbinary(max), {}, 1)" } else { "UNHEX({})" })
                 } else {
                     self.bit_cols.contains_key(&i).then_some(MYSQL_BITS)
                 }
@@ -792,17 +980,17 @@ impl ValueConverter {
 }
 
 // The grid shows bytes as text when they're UTF-8 and as \x hex otherwise, so a value reads back either way.
-fn hex_literal(v: &str) -> String {
-    match v.strip_prefix("\\x").filter(|hex| hex.len() % 2 == 0 && hex.bytes().all(|b| b.is_ascii_hexdigit())) {
-        Some(hex) => format!("0x{}", hex.to_uppercase()),
-        None => format!("0x{}", hex::encode_upper(v.as_bytes())),
+fn hex_literal(v: &str, prefix: &str) -> String {
+    match hex_digits(v) {
+        Some(hex) => format!("{prefix}{}", hex.to_uppercase()),
+        None => format!("{prefix}{}", hex::encode_upper(v.as_bytes())),
     }
 }
 
-// Undoes the export's formula guard, a ' prefixed to values starting with = + - or @, also behind tabs and CRs.
+// Undoes the export's formula guard, only where the export would have added it.
 fn undefuse_formula(v: &str) -> &str {
     match v.strip_prefix('\'') {
-        Some(rest) if rest.trim_start_matches(['\t', '\r']).starts_with(['=', '+', '-', '@']) => rest,
+        Some(rest) if barsql_io::export::needs_formula_guard(rest) => rest,
         _ => v,
     }
 }
@@ -841,7 +1029,7 @@ fn day_part(v: &str) -> &str {
 // Rewrites RFC 3339 as a MySQL literal, keeping the wall time as written and dropping the offset.
 fn mysql_datetime(v: &str) -> String {
     let b = v.as_bytes();
-    let digits = |r: std::ops::Range<usize>| b.get(r.clone()).is_some_and(|s| s.iter().all(u8::is_ascii_digit));
+    let digits = |r: std::ops::Range<usize>| b.get(r).is_some_and(|s| s.iter().all(u8::is_ascii_digit));
     let shape = b.len() >= 20
         && digits(0..4)
         && b[4] == b'-'
@@ -909,12 +1097,98 @@ mod tests {
     }
 
     #[test]
+    fn identity_values_load_the_way_backups_restore_them() {
+        let columns = vec!["id".to_string()];
+        let pg = Identity::new(&DriverType::Postgres, "public", "t", &columns);
+        assert!(pg.overriding && pg.before.is_empty() && pg.reset.is_empty());
+        assert_eq!(pg.sequences.len(), 1);
+        assert!(pg.sequences[0].contains(r#"pg_get_serial_sequence('"public"."t"', 'id')"#), "{}", pg.sequences[0]);
+        let ms = Identity::new(&DriverType::SqlServer, "dbo", "t", &columns);
+        assert_eq!(ms.before, ["SET IDENTITY_INSERT [dbo].[t] ON"]);
+        assert_eq!(ms.reset, ["SET IDENTITY_INSERT [dbo].[t] OFF"]);
+        assert!(!ms.overriding);
+        for driver in [DriverType::MySql, DriverType::Sqlite] {
+            assert_eq!(Identity::new(&driver, "", "t", &columns), Identity::default(), "{driver}");
+        }
+        assert_eq!(Identity::new(&DriverType::Postgres, "public", "t", &[]), Identity::default());
+
+        let names = ["id".to_string(), "name".to_string()];
+        let target = Target {
+            driver: &DriverType::Postgres,
+            schema: "public",
+            table: "t",
+            columns: &names,
+            wraps: &[],
+            overriding: true,
+            texts: Mutex::default(),
+        };
+        let (sql, args) = target.insert(&[vec![Value::Int(1), Value::from("a")]]).unwrap();
+        assert_eq!(sql, r#"INSERT INTO "public"."t" ("id", "name") OVERRIDING SYSTEM VALUE VALUES ($1, $2)"#);
+        assert_eq!(args.len(), 2);
+    }
+
+    #[test]
+    fn batches_of_one_size_share_their_insert_text() {
+        let names = ["id".to_string(), "doc".to_string()];
+        let wraps = [None, Some("CAST({} AS jsonb)")];
+        let target = Target {
+            driver: &DriverType::Postgres,
+            schema: "public",
+            table: "t",
+            columns: &names,
+            wraps: &wraps,
+            overriding: false,
+            texts: Mutex::default(),
+        };
+        let rows = vec![vec![Value::Int(1), Value::from("{}")]; 3];
+        let first = target.sql(3).unwrap();
+        assert_eq!(*first, target.insert(&rows).unwrap().0);
+        assert!(Arc::ptr_eq(&first, &target.sql(3).unwrap()), "built once");
+        assert!(target.sql(1).unwrap().ends_with("VALUES ($1, CAST($2 AS jsonb))"));
+        assert_eq!(lock(&target.texts).len(), 2);
+    }
+
+    #[test]
+    fn a_csv_read_error_ends_the_rows() {
+        struct Gone(bool);
+        impl std::io::Read for Gone {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::replace(&mut self.0, false) {
+                    buf[..4].copy_from_slice(b"a,b\n");
+                    return Ok(4);
+                }
+                Err(std::io::Error::other("the share went away"))
+            }
+        }
+        let reader = new_reader(Gone(true), &CsvOptions { delimiter: ",".into(), ..Default::default() }).unwrap();
+        let mut rows = Rows::Csv(reader);
+        let conv = ValueConverter::default();
+        let mut ignored = Vec::new();
+        assert!(matches!(rows.next(&conv, &[0, 1], &mut ignored), Next::Broken(err) if err.contains("went away")));
+    }
+
+    #[test]
     fn sql_scripts_must_be_utf8_and_lose_their_bom() {
         let path = Path::new("dump.sql");
         assert_eq!(sql_text(path, b"\xef\xbb\xbfSELECT 1;".to_vec()).unwrap(), "SELECT 1;");
         assert_eq!(sql_text(path, "SELECT 'é';".as_bytes().to_vec()).unwrap(), "SELECT 'é';");
         let latin1 = sql_text(path, b"SELECT 'caf\xe9';".to_vec()).unwrap_err();
         assert!(latin1.message.contains("isn't UTF-8"), "{}", latin1.message);
+    }
+
+    #[test]
+    fn a_sql_import_keeps_one_copy_of_the_script() {
+        let data = b"\xef\xbb\xbfINSERT INTO t VALUES (1); INSERT INTO t VALUES (2);".to_vec();
+        let buffer = data.as_ptr();
+        let script = sql_text(Path::new("dump.sql"), data).unwrap();
+        assert_eq!(script.as_ptr(), buffer, "the BOM is dropped in place");
+        let statements = script_statements(&DriverType::Postgres, &script);
+        assert_eq!(statements.len(), 2);
+        assert!(statements[1].0.starts_with("INSERT INTO t VALUES (2)"), "{statements:?}");
+        let range = script.as_bytes().as_ptr_range();
+        assert!(statements.iter().all(|s| range.contains(&s.0.as_ptr())), "statements borrow the script");
+        let go = script_statements(&DriverType::SqlServer, "INSERT INTO t VALUES (1)\nGO 50000\n");
+        assert_eq!(go, [("INSERT INTO t VALUES (1)", 50_000)], "a GO count is run, not copied");
     }
 
     #[test]
@@ -953,5 +1227,14 @@ mod tests {
         assert_eq!(undefuse_formula("'"), "'");
         assert_eq!(undefuse_formula("'\t=x"), "\t=x");
         assert_eq!(undefuse_formula("'\tx"), "'\tx");
+    }
+
+    #[test]
+    fn formula_guards_undo_only_what_the_export_added() {
+        assert_eq!(undefuse_formula("'-5"), "'-5", "the export leaves numbers alone");
+        for text in ["'-1'::integer", "=1", "'=1", "''=1", "-5", "'@x", "\t+x"] {
+            let exported = barsql_io::export::defuse_csv_formula(text);
+            assert_eq!(undefuse_formula(&exported), text, "{exported:?}");
+        }
     }
 }

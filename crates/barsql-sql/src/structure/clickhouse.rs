@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use barsql_core::{DriverType, SqlDialect, StructColumn, TableStructure};
 
-use super::{Changes, Draft};
+use super::{Changes, Draft, ordered_renames};
 use crate::alter::{drop_column, rename_column};
 use crate::lang::tokens::{TokenKind, tokenize};
 use crate::quote::{qualified_table, quote_ident, quote_ident_list, quote_literal_in, table_ref};
@@ -43,7 +43,9 @@ pub(super) fn alter(driver: &DriverType, original: &TableStructure, changes: &Ch
         format!("ALTER TABLE {table} {what} COLUMN {} {rest}", quote_ident(driver, column)).trim_end().to_string()
     };
     let mut out: Vec<String> =
-        changes.renamed.iter().map(|(old, new)| rename_column(driver, schema, name, old, new)).collect();
+        changes.dropped.iter().map(|column| drop_column(driver, schema, name, &column.name, false)).collect();
+    let renamed = ordered_renames(driver, original, changes);
+    out.extend(renamed.iter().map(|(old, new)| rename_column(driver, schema, name, old, new)));
     for (old, new) in &changes.modified {
         let retyped = old.data_type != new.data_type || old.nullable != new.nullable;
         if new.default.is_empty() && !old.default.is_empty() {
@@ -53,7 +55,6 @@ pub(super) fn alter(driver: &DriverType, original: &TableStructure, changes: &Ch
             out.push(column_action("MODIFY", &new.name, &definition(new)));
         }
     }
-    out.extend(changes.dropped.iter().map(|column| drop_column(driver, schema, name, &column.name, false)));
     out.extend(changes.added.iter().map(|column| column_action("ADD", &column.name, &definition(column))));
     let commented = changes.modified.iter().filter(|(old, new)| old.comment != new.comment).map(|(_, new)| new);
     let added = changes.added.iter().filter(|column| !column.comment.is_empty());
@@ -137,11 +138,17 @@ mod tests {
         let mut draft = Draft::from_structure(&original);
         draft.columns[0].column.data_type = "UInt32".into();
         let unsupported = Problem { section: Section::Columns, row: 0, kind: ProblemKind::Unsupported };
-        assert_eq!(plan_changes(&CH, &original, &draft), Err(vec![unsupported]));
+        assert_eq!(plan_changes(&CH, &original, &draft), Err(vec![unsupported.clone()]));
 
         let mut draft = Draft::from_structure(&original);
         draft.rename_column(0, "event_id".into());
-        assert!(plan_changes(&CH, &original, &draft).is_ok(), "a rename is fine");
+        assert_eq!(plan_changes(&CH, &original, &draft), Err(vec![unsupported]), "nor renamed");
+
+        let mut draft = Draft::from_structure(&original);
+        draft.columns[0].column.comment = "Key".into();
+        draft.rename_column(1, "Name".into());
+        draft.columns.push(added(column("name", "String")));
+        assert!(plan_changes(&CH, &original, &draft).is_ok(), "a comment is fine, and names keep their case");
     }
 
     #[test]

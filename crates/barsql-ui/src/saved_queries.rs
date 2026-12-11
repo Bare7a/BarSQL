@@ -2,11 +2,14 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use barsql_app::BarApp;
 use barsql_core::shared::{self, SharedFolder};
 use barsql_core::{ConnectionConfig, SavedQuery, scope};
+use futures_util::FutureExt as _;
+use futures_util::future::Shared;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::Icon;
-use gpui_kit::{App, AppContext as _, Global, Window};
+use gpui_kit::{App, AppContext as _, Global, Task, Window};
 use jiff::Timestamp;
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
@@ -58,6 +61,31 @@ pub fn rescan(cx: &mut App) {
         }
     })
     .detach();
+}
+
+// The last store write queued, which the next one waits for.
+#[derive(Default)]
+struct Writes(Option<Shared<Task<()>>>);
+
+impl Global for Writes {}
+
+// Off the UI thread, in the order queued; `done` gets the result on the window, if it's still open.
+pub fn write<R: Send + 'static>(
+    window: &Window,
+    cx: &mut App,
+    write: impl FnOnce(&BarApp) -> R + Send + 'static,
+    done: impl FnOnce(R, &mut Window, &mut App) + 'static,
+) {
+    let (bar, executor) = (state::bar(cx), cx.background_executor().clone());
+    let before = cx.default_global::<Writes>().0.take();
+    let task = window.spawn(cx, async move |cx| {
+        if let Some(before) = before {
+            before.await;
+        }
+        let result = executor.spawn(async move { write(&bar) }).await;
+        cx.update(|window, cx| done(result, window, cx)).ok();
+    });
+    cx.global_mut::<Writes>().0 = Some(task.shared());
 }
 
 pub fn list(cx: &App) -> &[SavedQuery] {
@@ -136,34 +164,40 @@ pub fn open_order(saved: &SavedQuery, folders: &[SharedFolder], preferred: Vec<S
 
 // An empty `folder_id` moves it into the library, on `connection_id`.
 pub fn move_to(
-    query: &SavedQuery,
-    folder_id: &str,
-    connection_id: &str,
+    query: SavedQuery,
+    folder_id: String,
+    connection_id: String,
     window: &mut Window,
     cx: &mut App,
-) -> Option<SavedQuery> {
-    let moved = state::bar(cx).move_saved_query(query.clone(), folder_id, connection_id);
-    refresh(cx);
-    match moved {
-        Ok(moved) => {
-            repin(&query.id, &moved.id, cx);
-            Some(moved)
+    on_moved: impl FnOnce(SavedQuery, &mut Window, &mut App) + 'static,
+) {
+    let from = query.id.clone();
+    let move_it = move |bar: &BarApp| bar.move_saved_query(query, &folder_id, &connection_id).map_err(|e| e.message);
+    write(window, cx, move_it, move |moved, window, cx| {
+        refresh(cx);
+        match moved {
+            Ok(moved) => {
+                repin(&from, &moved.id, cx);
+                on_moved(moved, window, cx);
+            }
+            Err(message) => failed(message, "errors.moveQueryFailed", window, cx),
         }
-        Err(error) => {
-            failed(error.message, "errors.moveQueryFailed", window, cx);
-            None
-        }
-    }
+    });
 }
 
 pub fn link(folder_id: &str, connection_id: &str, linked: bool, window: &mut Window, cx: &mut App) {
-    if let Err(error) = state::bar(cx).link_shared_folder(folder_id, connection_id, linked) {
-        failed(error.message, "errors.generic", window, cx);
-    }
-    refresh(cx);
-    if folder(cx, folder_id).is_none() {
-        forget(folder_id, cx);
-    }
+    let (folder_id, connection_id) = (folder_id.to_string(), connection_id.to_string());
+    let id = folder_id.clone();
+    let link_it = move |bar: &BarApp| bar.link_shared_folder(&id, &connection_id, linked).map_err(|e| e.message);
+    write(window, cx, link_it, move |result, window, cx| {
+        if let Err(message) = result {
+            failed(message, "errors.generic", window, cx);
+        }
+        refresh(cx);
+        if folder(cx, &folder_id).is_none() {
+            forget(&folder_id, cx);
+        }
+    });
 }
 
 pub fn toggle_pin(id: &str, cx: &mut App) {
@@ -180,6 +214,7 @@ pub fn save_as_new(
     cx: &mut App,
     on_saved: impl Fn(SavedQuery, &mut Window, &mut App) + 'static,
 ) {
+    let on_saved = Rc::new(on_saved);
     let prompt = Prompt {
         title: t(cx, "dialog.saveQueryTitle"),
         description: Some(t(cx, "dialog.saveQueryDescription")),
@@ -191,15 +226,26 @@ pub fn save_as_new(
     let base = scope::base_id(&connection_id).to_string();
     let folders: Vec<SharedFolder> = folders(cx).iter().filter(|folder| folder.shows_on(&base)).cloned().collect();
     let save = move |name: String, folder_id: String, window: &mut Window, cx: &mut App| {
-        let (connection_id, sql) = (connection_id.clone(), sql.clone());
-        match state::bar(cx).save_saved_query(SavedQuery { name, connection_id, sql, folder_id, ..Default::default() })
-        {
-            Ok(saved) => {
-                refresh(cx);
-                on_saved(saved, window, cx);
-            }
-            Err(error) => failed(error.message, "errors.saveQueryFailed", window, cx),
-        }
+        let query = SavedQuery {
+            name,
+            connection_id: connection_id.clone(),
+            sql: sql.clone(),
+            folder_id,
+            ..Default::default()
+        };
+        let on_saved = on_saved.clone();
+        write(
+            window,
+            cx,
+            move |bar| bar.save_saved_query(query).map_err(|error| error.message),
+            move |saved, window, cx| match saved {
+                Ok(saved) => {
+                    refresh(cx);
+                    on_saved(saved, window, cx);
+                }
+                Err(message) => failed(message, "errors.saveQueryFailed", window, cx),
+            },
+        );
     };
     if folders.is_empty() {
         return dialogs::prompt(prompt, window, cx, move |name, window, cx| save(name, String::new(), window, cx));
@@ -226,8 +272,16 @@ pub fn save_as_new(
     });
 }
 
+// A shared file changed on disk is read again, so its tab offers the newer version.
 pub fn failed(message: String, title_key: &str, window: &mut Window, cx: &mut App) {
-    crate::dialogs::alert(t(cx, title_key), message.into(), window, cx);
+    let message = match message == BarApp::FILE_CHANGED_ON_DISK {
+        true => {
+            rescan(cx);
+            t(cx, "errors.fileChangedOnDisk")
+        }
+        false => message.into(),
+    };
+    crate::dialogs::alert(t(cx, title_key), message, window, cx);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -319,8 +373,8 @@ pub fn visible<'a>(
         .collect();
     match sort {
         SavedSort::Name => items.sort_by_cached_key(|q| collation_key(&q.name)),
-        SavedSort::UpdatedAt => items.sort_by_key(|q| Reverse(date_ms(&q.updated_at))),
-        SavedSort::CreatedAt => items.sort_by_key(|q| Reverse(date_ms(&q.created_at))),
+        SavedSort::UpdatedAt => items.sort_by_cached_key(|q| Reverse(date_ms(&q.updated_at))),
+        SavedSort::CreatedAt => items.sort_by_cached_key(|q| Reverse(date_ms(&q.created_at))),
     }
     let (mut first, rest): (Vec<_>, Vec<_>) = items.into_iter().partition(|q| pinned.contains(&q.id));
     first.extend(rest);
@@ -386,6 +440,34 @@ mod tests {
 
     fn sorted(list: &[SavedQuery], sort: SavedSort) -> Vec<&SavedQuery> {
         visible(list, None, "", sort, &Listed { connections: &[], folders: &[], pinned: &[] })
+    }
+
+    #[gpui_kit::test]
+    fn writes_leave_the_ui_thread_and_finish_in_order(cx: &mut gpui_kit::TestAppContext) {
+        use std::cell::RefCell;
+
+        use crate::saved_panel::SavedPanel;
+        use crate::test_support::{Env, in_root};
+
+        let env = Env::new(cx);
+        let (_panel, cx) = in_root(cx, SavedPanel::new);
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let (first, second) = (log.clone(), log.clone());
+        cx.update(|window, cx| {
+            let query = SavedQuery { name: "Alpha".into(), sql: "SELECT 1".into(), ..Default::default() };
+            write(
+                window,
+                cx,
+                move |bar| bar.save_saved_query(query).unwrap().name,
+                move |name, _, _| first.borrow_mut().push(name),
+            );
+            let count = |bar: &BarApp| bar.list_saved_queries("").len().to_string();
+            write(window, cx, count, move |count, _, _| second.borrow_mut().push(count));
+        });
+        assert!(env.bar.list_saved_queries("").is_empty(), "nothing written by the caller");
+        assert!(log.borrow().is_empty());
+        cx.run_until_parked();
+        assert_eq!(*log.borrow(), ["Alpha", "1"]);
     }
 
     #[test]

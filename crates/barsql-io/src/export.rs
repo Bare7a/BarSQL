@@ -1,8 +1,12 @@
+use std::collections::HashMap;
+
 use barsql_core::SqlDialect;
 use barsql_db::Cell;
-use barsql_sql::dml::{is_bit_column, is_bit_string};
+use barsql_sql::dml::{hex_digits, is_binary_type, is_bit_column, is_bit_string};
 use barsql_sql::{Dialect, quote_ident_in, quote_literal_in};
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::Value as Json;
+use serde_json::value::RawValue;
 
 pub const EXPORT_CHUNK_ROWS: usize = 5000;
 // SQL INSERTs go into this table when none is named.
@@ -66,10 +70,14 @@ pub struct ExportChunk {
 // Emits a chunk every `rows_per_chunk` rows. Joining every chunk's text gives the whole export.
 pub struct Exporter {
     format: ExportFormat,
-    columns: Vec<String>,
+    json_keys: Vec<String>,
+    // Column indices in the order their keys are written.
+    json_order: Vec<usize>,
     json_columns: Vec<bool>,
     // MySQL reads a quoted literal into a BIT column as bytes, so its digits go as a b'1010' literal instead.
     bit_columns: Vec<bool>,
+    // Bytes show as \x hex, which would go back as that text, so they go as the dialect's binary literal.
+    binary_columns: Vec<bool>,
     sql_prefix: String,
     // SQL INSERTs are written for this dialect, or as ANSI SQL without one.
     dialect: Option<SqlDialect>,
@@ -113,11 +121,16 @@ impl Exporter {
             .collect();
         let bit_columns =
             (0..columns.len()).map(|i| column_types.get(i).is_some_and(|t| is_bit_column(dialect, t))).collect();
+        let binary_columns =
+            (0..columns.len()).map(|i| column_types.get(i).is_some_and(|t| is_binary_column(dialect, t))).collect();
+        let json_keys = json_keys(columns);
         Self {
             format,
-            columns: columns.to_vec(),
+            json_order: key_order(json_keys.iter().map(String::as_str)),
+            json_keys,
             json_columns,
             bit_columns,
+            binary_columns,
             sql_prefix,
             dialect,
             pending: header,
@@ -133,9 +146,10 @@ impl Exporter {
             ExportFormat::Csv | ExportFormat::Markdown => ("\n", "\n"),
             ExportFormat::Sql | ExportFormat::Text => ("", "\n"),
         };
-        self.pending.push_str(if self.written == 0 { open } else { sep });
-        let row = self.format_row(cells);
-        self.pending.push_str(&row);
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.push_str(if self.written == 0 { open } else { sep });
+        self.write_row(cells, &mut pending);
+        self.pending = pending;
         self.written += 1;
         self.pending_rows += 1;
         if self.written.is_multiple_of(self.rows_per_chunk) {
@@ -159,49 +173,74 @@ impl Exporter {
         chunk
     }
 
-    fn format_row(&self, cells: &[Cell<'_>]) -> String {
+    fn write_row(&self, cells: &[Cell<'_>], out: &mut String) {
         match self.format {
             ExportFormat::Text => {
-                cells.iter().map(|c| cell_text(*c).unwrap_or_default()).collect::<Vec<_>>().join("\t")
+                for (i, cell) in cells.iter().enumerate() {
+                    if i > 0 {
+                        out.push('\t');
+                    }
+                    out.push_str(cell.display().unwrap_or_default());
+                }
             }
-            ExportFormat::Csv => cells
-                .iter()
-                .map(|c| cell_text(*c).map(|s| escape_csv(&defuse_csv_formula(&s))).unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join(","),
+            ExportFormat::Csv => {
+                for (i, cell) in cells.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if let Some(s) = cell.display() {
+                        push_csv(out, s);
+                    }
+                }
+            }
             ExportFormat::Markdown => {
-                format!(
-                    "| {} |",
-                    cells
-                        .iter()
-                        .map(|c| cell_text(*c).map(|s| md_cell(&s)).unwrap_or_default())
-                        .collect::<Vec<_>>()
-                        .join(" | ")
-                )
+                out.push_str("| ");
+                for (i, cell) in cells.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(" | ");
+                    }
+                    push_md(out, cell.display().unwrap_or_default());
+                }
+                out.push_str(" |");
             }
             ExportFormat::Sql => {
-                let values = cells
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| sql_literal(*c, self.dialect, self.bit_columns.get(i) == Some(&true)))
-                    .collect::<Vec<_>>();
-                format!("{}{});", self.sql_prefix, values.join(", "))
-            }
-            ExportFormat::Json => {
-                let mut object = JsonObject::default();
-                for (i, column) in self.columns.iter().enumerate() {
-                    let cell = cells.get(i).copied().unwrap_or(Cell::Null);
-                    let value = match cell {
-                        Cell::Text(s) if self.json_columns[i] => serde_json::from_str::<Json>(s)
-                            .map(JsonValue::from_json)
-                            .unwrap_or_else(|_| JsonValue::String(s.to_string())),
-                        other => JsonValue::from_cell(other),
-                    };
-                    object.insert(column.clone(), value);
+                out.push_str(&self.sql_prefix);
+                for (i, c) in cells.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let value = match c {
+                        Cell::Text(s) if self.binary_columns.get(i) == Some(&true) => binary_literal(s, self.dialect),
+                        _ => None,
+                    }
+                    .unwrap_or_else(|| sql_literal(*c, self.dialect, self.bit_columns.get(i) == Some(&true)));
+                    out.push_str(&value);
                 }
-                let mut out = String::new();
-                JsonValue::Object(object).write(&mut out, "");
-                format!("  {}", out.replace('\n', "\n  "))
+                out.push_str(");");
+            }
+            ExportFormat::Json if self.json_keys.is_empty() => out.push_str("  {}"),
+            ExportFormat::Json => {
+                out.push_str("  {\n");
+                for (n, &i) in self.json_order.iter().enumerate() {
+                    if n > 0 {
+                        out.push_str(",\n");
+                    }
+                    out.push_str("    ");
+                    write_json_string(out, &self.json_keys[i]);
+                    out.push_str(": ");
+                    match cells.get(i).copied().unwrap_or(Cell::Null) {
+                        Cell::Text(s) if self.json_columns[i] => match JsonValue::parse(s) {
+                            Some(value) => value.write(out, "    "),
+                            None => write_json_string(out, s),
+                        },
+                        Cell::Null => out.push_str("null"),
+                        Cell::Bool(b) => out.push_str(if b { "true" } else { "false" }),
+                        Cell::Number("NaN" | "Infinity" | "-Infinity") => out.push_str("null"),
+                        Cell::Number(s) => out.push_str(s),
+                        Cell::Text(s) => write_json_string(out, s),
+                    }
+                }
+                out.push_str("\n  }");
             }
         }
     }
@@ -228,9 +267,20 @@ pub fn export_to_string<'a>(
     out
 }
 
-// A duplicated name resolves to its first column.
-pub fn resolve_columns(all: &[String], wanted: &[String]) -> Vec<usize> {
-    wanted.iter().filter_map(|w| all.iter().position(|c| c == w)).collect()
+// A repeated name gains _2, _3…, so a join's second `id` keeps its value.
+fn json_keys(columns: &[String]) -> Vec<String> {
+    let mut taken = std::collections::HashSet::new();
+    columns
+        .iter()
+        .map(|column| {
+            let (mut key, mut n) = (column.clone(), 1);
+            while !taken.insert(key.clone()) {
+                n += 1;
+                key = format!("{column}_{n}");
+            }
+            key
+        })
+        .collect()
 }
 
 // Same text the grid shows. None for NULL.
@@ -250,14 +300,56 @@ pub fn escape_csv(cell: &str) -> String {
 // Defuses formula injection in cells starting with = + - @, also behind tabs and carriage returns, but leaves plain
 // numbers like -5 alone.
 pub fn defuse_csv_formula(s: &str) -> String {
-    if !s.trim_start_matches(['\t', '\r']).starts_with(['=', '+', '-', '@']) || number_is_finite(s) {
-        return s.to_string();
+    if needs_formula_guard(s) { format!("'{s}") } else { s.to_string() }
+}
+
+// Text that already looks guarded is guarded again, so import can always strip one '.
+pub fn needs_formula_guard(s: &str) -> bool {
+    let s = s.trim_start_matches('\'');
+    s.trim_start_matches(['\t', '\r']).starts_with(['=', '+', '-', '@']) && !number_is_finite(s)
+}
+
+// escape_csv(defuse_csv_formula(s)) without the copies.
+fn push_csv(out: &mut String, s: &str) {
+    let guard = needs_formula_guard(s);
+    let quote = s.contains(['"', ',', '\n', '\r'])
+        || !guard && (s.is_empty() || s == "\\." || s.chars().next().is_some_and(is_space));
+    if quote {
+        out.push('"');
     }
-    format!("'{s}")
+    if guard {
+        out.push('\'');
+    }
+    for (i, part) in s.split('"').enumerate() {
+        if i > 0 {
+            out.push_str("\"\"");
+        }
+        out.push_str(part);
+    }
+    if quote {
+        out.push('"');
+    }
 }
 
 fn md_cell(s: &str) -> String {
-    s.replace('|', "\\|").replace("\r\n", " ").replace(['\r', '\n'], " ")
+    let mut out = String::with_capacity(s.len());
+    push_md(&mut out, s);
+    out
+}
+
+fn push_md(out: &mut String, s: &str) {
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '|' => out.push_str("\\|"),
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                out.push(' ');
+            }
+            '\n' => out.push(' '),
+            c => out.push(c),
+        }
+    }
 }
 
 pub fn sql_literal(cell: Cell<'_>, dialect: Option<SqlDialect>, bit_column: bool) -> String {
@@ -272,6 +364,34 @@ pub fn sql_literal(cell: Cell<'_>, dialect: Option<SqlDialect>, bit_column: bool
         (Cell::Number(s), _) => s.to_string(),
         (Cell::Text(s), Some(dialect)) => quote_literal_in(dialect, s),
         (Cell::Text(s), None) => format!("'{}'", s.replace('\'', "''")),
+    }
+}
+
+// SQLite counts a declared BLOB, ClickHouse a FixedString, which holds raw bytes more often than a String does.
+pub fn is_binary_column(dialect: Option<SqlDialect>, data_type: &str) -> bool {
+    match dialect {
+        Some(SqlDialect::Sqlite) => {
+            let t = data_type.to_ascii_uppercase();
+            t.contains("BLOB") && !["INT", "CHAR", "CLOB", "TEXT"].iter().any(|k| t.contains(k))
+        }
+        Some(SqlDialect::ClickHouse) => data_type.contains("FixedString"),
+        _ => is_binary_type(dialect, data_type),
+    }
+}
+
+// As row edits bind bytes: MySQL and SQL Server binary takes any text as its bytes, SQLite and ClickHouse only \x hex.
+// Postgres reads '\x..' into bytea as it is.
+fn binary_literal(text: &str, dialect: Option<SqlDialect>) -> Option<String> {
+    let hex = match (hex_digits(text), dialect) {
+        (Some(hex), _) => hex.to_ascii_uppercase(),
+        (None, Some(SqlDialect::MySql | SqlDialect::TSql)) => text.bytes().map(|b| format!("{b:02X}")).collect(),
+        (None, _) => return None,
+    };
+    match dialect? {
+        SqlDialect::MySql | SqlDialect::Sqlite => Some(format!("X'{hex}'")),
+        SqlDialect::TSql => Some(format!("0x{hex}")),
+        SqlDialect::ClickHouse => Some(format!("unhex('{hex}')")),
+        SqlDialect::Postgres => None,
     }
 }
 
@@ -346,9 +466,19 @@ pub(crate) enum JsonValue {
 
 // Integer-index keys come first in ascending order, then the rest in insertion order. A repeated key
 // keeps its first position but its last value.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct JsonObject {
     entries: Vec<(String, JsonValue)>,
+    // Key to entry position, built once the object outgrows a linear scan.
+    index: Option<HashMap<String, usize>>,
+}
+
+const INDEX_FROM: usize = 16;
+
+impl PartialEq for JsonObject {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
 }
 
 impl JsonObject {
@@ -357,18 +487,63 @@ impl JsonObject {
     }
 
     pub(crate) fn insert(&mut self, key: String, value: JsonValue) {
-        match self.entries.iter_mut().find(|(k, _)| *k == key) {
-            Some(entry) => entry.1 = value,
-            None => self.entries.push((key, value)),
+        let found = match &self.index {
+            Some(index) => index.get(&key).copied(),
+            None => self.entries.iter().position(|(k, _)| *k == key),
+        };
+        if let Some(ix) = found {
+            self.entries[ix].1 = value;
+            return;
         }
+        if let Some(index) = &mut self.index {
+            index.insert(key.clone(), self.entries.len());
+        } else if self.entries.len() + 1 >= INDEX_FROM {
+            let keys = self.entries.iter().map(|(k, _)| k.clone()).chain([key.clone()]);
+            self.index = Some(keys.enumerate().map(|(i, k)| (k, i)).collect());
+        }
+        self.entries.push((key, value));
     }
 
     pub(crate) fn ordered(&self) -> Vec<&(String, JsonValue)> {
-        let mut indices: Vec<&(String, JsonValue)> =
-            self.entries.iter().filter(|(k, _)| array_index(k).is_some()).collect();
-        indices.sort_by_key(|(k, _)| array_index(k));
-        indices.extend(self.entries.iter().filter(|(k, _)| array_index(k).is_none()));
-        indices
+        key_order(self.entries.iter().map(|(k, _)| k.as_str())).into_iter().map(|i| &self.entries[i]).collect()
+    }
+}
+
+// Positions of integer-index keys in ascending order, then the rest in insertion order.
+fn key_order<'a>(keys: impl Iterator<Item = &'a str>) -> Vec<usize> {
+    let (mut indexed, mut rest) = (Vec::new(), Vec::new());
+    for (i, key) in keys.enumerate() {
+        match array_index(key) {
+            Some(n) => indexed.push((n, i)),
+            None => rest.push(i),
+        }
+    }
+    indexed.sort_by_key(|&(n, _)| n);
+    indexed.into_iter().map(|(_, i)| i).chain(rest).collect()
+}
+
+// An object's members in their order, repeats included, each value as its text.
+struct RawEntries<'a>(Vec<(String, &'a RawValue)>);
+
+impl<'de> Deserialize<'de> for RawEntries<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Members;
+        impl<'de> Visitor<'de> for Members {
+            type Value = RawEntries<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = map.next_entry::<String, &'de RawValue>()? {
+                    entries.push(entry);
+                }
+                Ok(RawEntries(entries))
+            }
+        }
+        deserializer.deserialize_map(Members)
     }
 }
 
@@ -385,6 +560,38 @@ impl JsonValue {
             Cell::Number(s) => Self::NumberText(s.to_string()),
             Cell::Text(s) => Self::String(s.to_string()),
         }
+    }
+
+    // Numbers keep their text, which an f64 would round. None if the text isn't valid JSON.
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        Self::from_raw(serde_json::from_str::<&RawValue>(text).ok()?.get(), 0)
+    }
+
+    // Each level reads its children's text again. Past serde_json's nesting limit, or out of f64 range, it's not JSON.
+    fn from_raw(raw: &str, depth: usize) -> Option<Self> {
+        if depth > 128 {
+            return None;
+        }
+        Some(match raw.as_bytes().first()? {
+            b'{' => {
+                let mut object = JsonObject::default();
+                for (key, value) in serde_json::from_str::<RawEntries>(raw).ok()?.0 {
+                    object.insert(key, Self::from_raw(value.get(), depth + 1)?);
+                }
+                Self::Object(object)
+            }
+            b'[' => {
+                let items = serde_json::from_str::<Vec<&RawValue>>(raw).ok()?;
+                let items = items.into_iter().map(|item| Self::from_raw(item.get(), depth + 1));
+                Self::Array(items.collect::<Option<_>>()?)
+            }
+            b'"' => Self::String(serde_json::from_str(raw).ok()?),
+            b't' => Self::Bool(true),
+            b'f' => Self::Bool(false),
+            b'n' => Self::Null,
+            _ if raw.parse::<f64>().is_ok_and(f64::is_finite) => Self::NumberText(raw.to_string()),
+            _ => return None,
+        })
     }
 
     // Integers keep every digit, since an f64 rounds a bigint id past 2^53.
@@ -540,6 +747,21 @@ mod tests {
     }
 
     #[test]
+    fn json_export_keeps_the_text_of_numbers_inside_json_cells() {
+        let cells = [r#"{"pi": 0.123456789012345678, "big": 1e+21, "n": [1.50]}"#, r#"{"huge": 1e400}"#];
+        let out = export_to_string(
+            ExportFormat::Json,
+            &["doc".into()],
+            &["jsonb".into()],
+            None,
+            None,
+            cells.map(|cell| vec![Cell::Text(cell)]),
+        );
+        assert!(out.contains(r#""pi": 0.123456789012345678"#) && out.contains(r#""big": 1e+21"#), "{out}");
+        assert!(out.contains("1.50") && out.contains(r#""doc": "{\"huge\": 1e400}""#), "{out}");
+    }
+
+    #[test]
     fn sql_export_writes_floats_that_arent_finite_as_each_dialect_reads_them() {
         let insert = |dialect, shown| sql_literal(Cell::Number(shown), dialect, false);
         assert_eq!(insert(Some(SqlDialect::Postgres), "NaN"), "'NaN'");
@@ -606,6 +828,36 @@ mod tests {
     }
 
     #[test]
+    fn sql_export_writes_bytes_as_binary_literals() {
+        let columns: Vec<String> = ["bin", "note", "word"].map(String::from).to_vec();
+        let row = || [vec![Cell::Text(r"\xdeadbeef"), Cell::Text(r"\xdeadbeef"), Cell::Text("hi")]];
+        let insert = |dialect, binary: &str, text: &str| {
+            let types = [binary, text, binary].map(String::from).to_vec();
+            export_to_string(ExportFormat::Sql, &columns, &types, Some("t"), Some(dialect), row())
+        };
+        assert_eq!(
+            insert(SqlDialect::MySql, "VARBINARY", "VARCHAR"),
+            r"INSERT INTO `t` (`bin`, `note`, `word`) VALUES (X'DEADBEEF', _utf8mb4 X'5C786465616462656566', X'6869');"
+        );
+        assert_eq!(
+            insert(SqlDialect::Sqlite, "BLOB", "TEXT"),
+            r#"INSERT INTO "t" ("bin", "note", "word") VALUES (X'DEADBEEF', '\xdeadbeef', 'hi');"#
+        );
+        assert_eq!(
+            insert(SqlDialect::TSql, "varbinary", "nvarchar"),
+            r"INSERT INTO [t] ([bin], [note], [word]) VALUES (0xDEADBEEF, N'\xdeadbeef', 0x6869);"
+        );
+        assert_eq!(
+            insert(SqlDialect::ClickHouse, "Nullable(FixedString(4))", "String"),
+            r"INSERT INTO `t` (`bin`, `note`, `word`) VALUES (unhex('DEADBEEF'), '\\xdeadbeef', 'hi');"
+        );
+        assert_eq!(
+            insert(SqlDialect::Postgres, "bytea", "text"),
+            r#"INSERT INTO "t" ("bin", "note", "word") VALUES (E'\\xdeadbeef', E'\\xdeadbeef', 'hi');"#
+        );
+    }
+
+    #[test]
     fn markdown_export_flattens_carriage_returns() {
         let out = export_to_string(
             ExportFormat::Markdown,
@@ -639,10 +891,22 @@ mod tests {
             ("\r@x", "'\r@x"),
             ("\t-5", "\t-5"),
             ("\tx", "\tx"),
+            ("'=x", "''=x"),
+            ("'-1'::integer", "''-1'::integer"),
+            ("'-5", "'-5"),
+            ("'plain", "'plain"),
         ];
         for (input, want) in cases {
             assert_eq!(defuse_csv_formula(input), want, "{input:?}");
         }
+    }
+
+    #[test]
+    fn json_export_keeps_every_column_of_a_repeated_name() {
+        let columns: Vec<String> = ["id", "id", "id_2", "Id"].map(String::from).to_vec();
+        let row = [vec![Cell::Number("1"), Cell::Number("2"), Cell::Number("3"), Cell::Number("4")]];
+        let out = export_to_string(ExportFormat::Json, &columns, &[], None, None, row);
+        assert_eq!(out, "[\n  {\n    \"id\": 1,\n    \"id_2\": 2,\n    \"id_2_2\": 3,\n    \"Id\": 4\n  }\n]");
     }
 
     #[test]
@@ -653,5 +917,70 @@ mod tests {
         }
         let keys: Vec<&str> = object.ordered().iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, ["2", "10", "b", "a", "01"]);
+    }
+
+    #[test]
+    fn large_objects_find_keys_through_an_index() {
+        let mut object = JsonObject::default();
+        for i in 0..1000 {
+            object.insert(format!("k{i}"), JsonValue::Bool(false));
+        }
+        object.insert("k3".into(), JsonValue::Null);
+        object.insert("7".into(), JsonValue::Null);
+        assert_eq!(object.index.as_ref().map(HashMap::len), Some(1001));
+        let ordered = object.ordered();
+        let keys: Vec<&str> = ordered.iter().take(5).map(|(k, _)| k.as_str()).collect();
+        assert_eq!((ordered.len(), keys), (1001, vec!["7", "k0", "k1", "k2", "k3"]));
+        assert_eq!(ordered[4].1, JsonValue::Null, "a repeated key keeps its place and takes the last value");
+    }
+
+    #[test]
+    fn row_writing_matches_the_value_model() {
+        let columns: Vec<String> = ["a", "2", "doc", "n", "f", "x|y"].map(String::from).to_vec();
+        let types: Vec<String> = ["text", "int", "json", "float", "bool", "text"].map(String::from).to_vec();
+        let rows = || {
+            [
+                vec![
+                    Cell::Text("=1,\"q\"\r\n"),
+                    Cell::Number("2"),
+                    Cell::Text(r#"{"z": [1, {"y": null}], "1": "w"}"#),
+                    Cell::Number("NaN"),
+                    Cell::Bool(true),
+                    Cell::Text("a|b\r\nc\rd\ne"),
+                ],
+                vec![Cell::Text(" "), Cell::Null, Cell::Text("{bad"), Cell::Number("-1.5"), Cell::Null, Cell::Text("")],
+                vec![Cell::Text("\\."), Cell::Text("'-x"), Cell::Null],
+            ]
+        };
+        let out = |format| export_to_string(format, &columns, &types, None, None, rows());
+        let joined = |cell: &dyn Fn(&str) -> String, sep: &str| -> Vec<String> {
+            rows()
+                .iter()
+                .map(|row| row.iter().map(|c| c.display().map(cell).unwrap_or_default()).collect::<Vec<_>>().join(sep))
+                .collect()
+        };
+        let csv = joined(&|s| escape_csv(&defuse_csv_formula(s)), ",");
+        assert_eq!(out(ExportFormat::Csv), format!("a,2,doc,n,f,x|y\n{}", csv.join("\n")));
+        let md = joined(&|s| s.replace('|', "\\|").replace("\r\n", " ").replace(['\r', '\n'], " "), " | ");
+        let md: Vec<String> = md.iter().map(|row| format!("| {row} |")).collect();
+        assert_eq!(
+            out(ExportFormat::Markdown),
+            format!("| a | 2 | doc | n | f | x\\|y |\n| --- | --- | --- | --- | --- | --- |\n{}", md.join("\n"))
+        );
+        assert!(csv[0].starts_with("\"'=1,\"\"q\"\"\r\n\",2,") && csv[2] == "\"\\.\",''-x,", "{csv:?}");
+        let mut object = JsonObject::default();
+        for (column, cell) in columns.iter().zip(rows()[0].clone()) {
+            let value = match cell {
+                Cell::Text(s) if column == "doc" => JsonValue::parse(s).unwrap(),
+                other => JsonValue::from_cell(other),
+            };
+            object.insert(column.clone(), value);
+        }
+        let mut want = String::new();
+        JsonValue::Object(object).write(&mut want, "");
+        let json = out(ExportFormat::Json);
+        assert!(json.starts_with(&format!("[\n  {},\n  {{\n    \"2\": null,", want.replace('\n', "\n  "))), "{json}");
+        assert!(json.ends_with("\"x|y\": null\n  }\n]"), "{json}");
+        assert_eq!(export_to_string(ExportFormat::Json, &[], &[], None, None, [vec![]]), "[\n  {}\n]");
     }
 }

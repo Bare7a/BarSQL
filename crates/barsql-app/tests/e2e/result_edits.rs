@@ -75,10 +75,17 @@ each_engine!(async fn result_edits(e) {
         assert_eq!(rows(&options, 0), [[Some("512".to_string())]], "NOCOUNT is still on");
         e.run_on_tab(&tab, "SET ROWCOUNT 0").await;
     }
-    // SQL Server traces a result only on the session it came from, which the idle sweep closes.
+    // The SETs above are state, so the idle sweep keeps this session and its trace.
     e.app.release_idle_tabs(Duration::ZERO);
     let late = e.app.result_table(&e.id, &tab, &sql, &meta(&events, 0), &Cancel::new()).await;
+    assert!(late.is_ok(), "{late:?}");
+    // SQL Server traces a result only on the session it came from, which the sweep closes for a plain tab.
+    let plain = format!("{tab}-plain");
+    let plain_events = e.run_on_tab(&plain, &sql).await;
+    e.app.release_idle_tabs(Duration::ZERO);
+    let late = e.app.result_table(&e.id, &plain, &sql, &meta(&plain_events, 0), &Cancel::new()).await;
     assert_eq!(late.is_err(), sql_server, "{late:?}");
+    e.app.cleanup_tab(&plain).await;
 
     // A view stays read-only, as in a table view.
     let view = format!("{table}_v");

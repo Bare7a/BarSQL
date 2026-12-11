@@ -1,44 +1,41 @@
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::path::Path;
 
 use barsql_core::SavedQuery;
 use barsql_core::clock::now_rfc3339;
 use barsql_core::scope::same_connection;
 
+use crate::JsonStore;
 use crate::connections::upsert;
-use crate::{load_json_file, update};
 
 pub struct SavedQueriesStore {
-    path: PathBuf,
-    queries: Mutex<Vec<SavedQuery>>,
+    store: JsonStore<Vec<SavedQuery>>,
 }
 
 impl SavedQueriesStore {
     pub fn open(data_dir: &Path) -> io::Result<Self> {
-        let path = data_dir.join("saved_queries.json");
-        let queries = load_json_file(&path)?;
-        Ok(Self { path, queries: Mutex::new(queries) })
+        Ok(Self { store: JsonStore::open(data_dir.join("saved_queries.json"))? })
     }
 
     // Queries without a connection belong to every connection.
     pub fn list(&self, connection_id: &str) -> Vec<SavedQuery> {
-        let mut out: Vec<SavedQuery> = self
-            .lock()
-            .iter()
-            .filter(|q| {
-                connection_id.is_empty()
-                    || q.connection_id.is_empty()
-                    || same_connection(&q.connection_id, connection_id)
-            })
-            .cloned()
-            .collect();
+        let mut out: Vec<SavedQuery> = self.store.read(|queries| {
+            queries
+                .iter()
+                .filter(|q| {
+                    connection_id.is_empty()
+                        || q.connection_id.is_empty()
+                        || same_connection(&q.connection_id, connection_id)
+                })
+                .cloned()
+                .collect()
+        });
         out.sort_by_cached_key(|q| q.name.to_lowercase());
         out
     }
 
     pub fn save(&self, mut query: SavedQuery) -> io::Result<SavedQuery> {
-        let mut queries = self.lock();
+        let mut queries = self.store.lock();
         let now = now_rfc3339();
         if query.id.is_empty() {
             query.id = uuid::Uuid::new_v4().to_string();
@@ -48,21 +45,17 @@ impl SavedQueriesStore {
             query.created_at = now.clone();
         }
         query.updated_at = now;
-        update(&self.path, &mut *queries, |next| upsert(next, query.clone(), |q| &q.id))?;
+        queries.update(|next| upsert(next, query.clone(), |q| &q.id))?;
         Ok(query)
     }
 
     pub fn delete(&self, id: &str) -> io::Result<bool> {
-        let mut queries = self.lock();
+        let mut queries = self.store.lock();
         if !queries.iter().any(|q| q.id == id) {
             return Ok(false);
         }
-        update(&self.path, &mut *queries, |next| next.retain(|q| q.id != id))?;
+        queries.update(|next| next.retain(|q| q.id != id))?;
         Ok(true)
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Vec<SavedQuery>> {
-        self.queries.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 

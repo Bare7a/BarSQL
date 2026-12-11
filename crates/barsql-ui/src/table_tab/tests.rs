@@ -175,13 +175,13 @@ fn the_row_count_says_how_big_the_table_is(cx: &mut TestAppContext) {
 
     view.update_in(cx, |view, window, cx| {
         view.filter.update(cx, |state, cx| state.set_value("id > 2960", window, cx));
-        view.apply_filter(window, cx);
+        view.apply_filter(cx);
     });
     settle(cx, idle(&view));
     assert_eq!(label(&view, cx), "40 rows", "all of them are loaded");
     view.update_in(cx, |view, window, cx| {
         view.filter.update(cx, |state, cx| state.set_value("id > 2800", window, cx));
-        view.apply_filter(window, cx);
+        view.apply_filter(cx);
     });
     settle(cx, idle(&view));
     assert_eq!(label(&view, cx), "100 rows loaded", "a new filter forgets the count");
@@ -196,7 +196,7 @@ fn filters_and_sorts_reload_from_the_server(cx: &mut TestAppContext) {
     let (view, cx) = open(&env, cx, "things");
     view.update_in(cx, |view, window, cx| {
         view.filter.update(cx, |state, cx| state.set_value("id > 2990", window, cx));
-        view.apply_filter(window, cx);
+        view.apply_filter(cx);
     });
     settle(cx, idle(&view));
     assert_eq!(rows(&view, cx), 10);
@@ -259,6 +259,225 @@ fn deletes_undo_redo_and_apply(cx: &mut TestAppContext) {
     assert_eq!(rows(&view, cx), 2);
 }
 
+fn applied(view: &Entity<TableTab>, cx: &mut VisualTestContext) {
+    settle(cx, |cx| cx.update(|_, cx| !view.read(cx).applying && view.read(cx).loading.is_none()));
+}
+
+fn pending(view: &Entity<TableTab>, cx: &mut VisualTestContext) -> (usize, usize) {
+    cx.update(|_, cx| view.read(cx).pending())
+}
+
+// A delete and an edit go in one transaction, so the edit's failure takes the delete back and both stay staged.
+#[gpui_kit::test]
+fn a_failed_apply_lands_nothing_and_keeps_what_was_staged(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    seed(
+        &env,
+        "CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT UNIQUE); INSERT INTO tags VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+    );
+    let (view, cx) = open(&env, cx, "tags");
+    grid_event(&view, GridEvent::ToggleDelete(2), cx);
+    grid_event(&view, GridEvent::EditCell { row: 0, column: 1, value: Some("b".into()) }, cx);
+    grid_event(&view, GridEvent::Apply, cx);
+    applied(&view, cx);
+    assert_eq!(query(&env, "SELECT count(*) FROM tags")[0][0], Value::Int(3), "the delete was taken back");
+    assert_eq!(pending(&view, cx), (1, 1));
+    assert!(cx.update(|_, cx| view.read(cx).grid.read(cx).is_deleted(2)), "still marked");
+}
+
+// An apply's success clears what was staged, so nothing stages until it's back.
+#[gpui_kit::test]
+fn edits_wait_until_an_apply_is_back(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    seed(&env, PEOPLE);
+    let (view, cx) = open(&env, cx, "people");
+    grid_event(&view, GridEvent::EditCell { row: 0, column: 1, value: Some("anna".into()) }, cx);
+    let grid = cx.update(|_, cx| view.read(cx).grid.clone());
+    cx.update(|_, cx| {
+        grid.update(cx, |_, cx| cx.emit(GridEvent::Apply));
+        grid.update(cx, |_, cx| cx.emit(GridEvent::EditCell { row: 1, column: 1, value: Some("bobby".into()) }));
+    });
+    assert_eq!(pending(&view, cx), (1, 0), "the second edit was refused");
+    assert!(!cx.update(|_, cx| view.read(cx).stageable()));
+    applied(&view, cx);
+    assert_eq!(
+        query(&env, "SELECT name FROM people WHERE id IN (1, 2) ORDER BY id"),
+        [vec![Value::Text("anna".into())], vec![Value::Text("bob".into())]]
+    );
+    grid_event(&view, GridEvent::EditCell { row: 1, column: 1, value: Some("bobby".into()) }, cx);
+    assert_eq!(pending(&view, cx), (1, 0), "editable again");
+}
+
+// While a sorted page arrives the grid shows its rows, and an edit made then stages under the row it was made on.
+#[gpui_kit::test]
+fn an_edit_while_a_page_loads_stages_under_the_row_shown(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    seed(&env, PEOPLE);
+    let (view, cx) = open(&env, cx, "people");
+    let grid = cx.update(|_, cx| view.read(cx).grid.clone());
+    let fired = Rc::new(std::cell::Cell::new(false));
+    let (flag, target) = (fired.clone(), grid);
+    cx.update(|_, cx| {
+        cx.observe(&view, move |view, cx| {
+            let tab = view.read(cx);
+            let grid = tab.grid.read(cx);
+            let first = (grid.set().rows() > 0).then(|| grid.shown(0, 0).display().map(str::to_string)).flatten();
+            if tab.loading.is_some() && first.as_deref() == Some("3") && !flag.replace(true) {
+                let edit = GridEvent::EditCell { row: 0, column: 1, value: Some("x".into()) };
+                target.update(cx, |_, cx| cx.emit(edit));
+            }
+        })
+        .detach()
+    });
+    grid_event(&view, GridEvent::SortRequested(0), cx);
+    settle(cx, idle(&view));
+    assert!(fired.get(), "the edit landed mid-load");
+    let keys: Vec<String> = cx.update(|_, cx| view.read(cx).staging.pending.edits.keys().cloned().collect());
+    assert_eq!(keys, ["{\"id\":3}"]);
+    assert_eq!(cell(&view, 0, 1, cx).as_deref(), Some("x"));
+}
+
+// Edits are keyed by primary key, so a filter, a sort, a value filter or emptying the filter keeps them and their
+// undo history.
+#[gpui_kit::test]
+fn staged_edits_outlast_filters_and_sorts(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    seed(&env, PEOPLE);
+    let (view, cx) = open(&env, cx, "people");
+    grid_event(&view, GridEvent::EditCell { row: 0, column: 1, value: Some("anna".into()) }, cx);
+    view.update_in(cx, |view, window, cx| {
+        view.filter.update(cx, |state, cx| state.set_value("id > 1", window, cx));
+        view.apply_filter(cx);
+    });
+    settle(cx, idle(&view));
+    assert_eq!((rows(&view, cx), pending(&view, cx)), (2, (1, 0)), "a filter");
+    grid_event(&view, GridEvent::SortRequested(0), cx);
+    settle(cx, idle(&view));
+    assert_eq!(pending(&view, cx), (1, 0), "a sort");
+    grid_event(&view, GridEvent::FilterBy { row: 0, column: 0 }, cx);
+    settle(cx, idle(&view));
+    assert_eq!((rows(&view, cx), pending(&view, cx)), (1, (1, 0)), "a value filter");
+    view.update_in(cx, |view, window, cx| view.filter.update(cx, |state, cx| state.clean(window, cx)));
+    settle(cx, idle(&view));
+    assert_eq!((rows(&view, cx), pending(&view, cx)), (3, (1, 0)), "an emptied filter");
+    assert_eq!(cell(&view, 2, 1, cx).as_deref(), Some("anna"), "shown on its row, last in descending order");
+    grid_event(&view, GridEvent::Undo, cx);
+    assert_eq!(pending(&view, cx), (0, 0));
+}
+
+// A rename keeps staged edits. Pointing the connection elsewhere drops them and reloads, and edits staged after
+// that apply.
+#[gpui_kit::test]
+fn a_connection_pointed_elsewhere_drops_staged_edits_and_reloads(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    seed(&env, PEOPLE);
+    let (view, cx) = open(&env, cx, "people");
+    grid_event(&view, GridEvent::EditCell { row: 0, column: 1, value: Some("anna".into()) }, cx);
+    let renamed = barsql_core::ConnectionConfig { name: "Renamed".into(), ..env.connection.clone() };
+    view.update(cx, |view, cx| view.set_connection(renamed.clone(), cx));
+    assert_eq!(pending(&view, cx), (1, 0), "a rename keeps them");
+    assert!(cx.update(|_, cx| view.read(cx).loading.is_none()));
+    let moved = barsql_core::ConnectionConfig { database: "elsewhere".into(), ..renamed };
+    view.update(cx, |view, cx| view.set_connection(moved, cx));
+    assert_eq!(pending(&view, cx), (0, 0));
+    assert!(cx.update(|_, cx| view.read(cx).loading.is_some()), "the rows reload");
+    settle(cx, idle(&view));
+    grid_event(&view, GridEvent::EditCell { row: 1, column: 1, value: Some("bobby".into()) }, cx);
+    grid_event(&view, GridEvent::Apply, cx);
+    applied(&view, cx);
+    assert_eq!(query(&env, "SELECT name FROM people WHERE id = 2")[0][0], Value::Text("bobby".into()));
+}
+
+// The viewer's save names a row by index, which a reload since it opened gives to another record.
+#[gpui_kit::test]
+fn a_viewer_save_after_a_reload_stages_nothing(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    seed(&env, PEOPLE);
+    let (view, cx) = open(&env, cx, "people");
+    let grid = cx.update(|_, cx| view.read(cx).grid.clone());
+    let save = cx.update(|_, cx| super::viewer_save(&grid, 0, 1, cx));
+    cx.update(|window, cx| save(Some("anna".into()), window, cx));
+    cx.run_until_parked();
+    assert_eq!(pending(&view, cx), (1, 0), "saved while the rows stand");
+    let stale = cx.update(|_, cx| super::viewer_save(&grid, 1, 1, cx));
+    grid_event(&view, GridEvent::SortRequested(0), cx);
+    settle(cx, idle(&view));
+    assert_eq!(cell(&view, 1, 0, cx).as_deref(), Some("2"));
+    cx.update(|window, cx| stale(Some("x".into()), window, cx));
+    cx.run_until_parked();
+    assert_eq!(pending(&view, cx), (1, 0), "the row it opened on may be elsewhere now");
+}
+
+#[test]
+fn a_filter_with_any_or_gets_parenthesised() {
+    for filter in ["a = 1 OR b = 2", "a = 1\tor b = 2", "(a = 1)or(b = 2)", "a = 1 OR(b = 2)", "a = 1 || b = 2"] {
+        assert!(super::has_or(filter), "{filter}");
+    }
+    for filter in ["a = 1 AND b = 2", "color = 'orange'", "x_or = 1", "order_id = 3"] {
+        assert!(!super::has_or(filter), "{filter}");
+    }
+}
+
+#[gpui_kit::test]
+fn filter_by_value_keeps_an_or_without_spaces_together(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    seed(&env, PEOPLE);
+    let (view, cx) = open(&env, cx, "people");
+    view.update_in(cx, |view, window, cx| {
+        view.filter.update(cx, |state, cx| state.set_value("id = 1 OR(id = 2)", window, cx));
+        view.apply_filter(cx);
+    });
+    settle(cx, idle(&view));
+    grid_event(&view, GridEvent::FilterBy { row: 1, column: 1 }, cx);
+    settle(cx, idle(&view));
+    let filter = cx.update(|_, cx| view.read(cx).applied_filter().to_string());
+    assert!(filter.starts_with("(id = 1 OR(id = 2)) AND "), "{filter}");
+    assert_eq!(rows(&view, cx), 1);
+}
+
+// Refresh reloads the first page, so the pages below it must still load while edits are staged on them.
+#[gpui_kit::test]
+fn edits_staged_below_the_first_page_show_again_after_a_refresh(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    seed(
+        &env,
+        "CREATE TABLE many (id INTEGER PRIMARY KEY, v TEXT);
+         INSERT INTO many WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 250) SELECT i, 'x' FROM n",
+    );
+    let (view, cx) = open(&env, cx, "many");
+    grid_event(&view, GridEvent::LoadMore, cx);
+    settle(cx, idle(&view));
+    grid_event(&view, GridEvent::EditCell { row: 150, column: 1, value: Some("y".into()) }, cx);
+    grid_event(&view, GridEvent::Refresh, cx);
+    settle(cx, idle(&view));
+    assert_eq!(rows(&view, cx), 100);
+    grid_event(&view, GridEvent::LoadMore, cx);
+    settle(cx, idle(&view));
+    assert_eq!(rows(&view, cx), 200, "more pages load with edits staged");
+    assert_eq!(cell(&view, 150, 1, cx).as_deref(), Some("y"));
+    assert_eq!(pending(&view, cx), (1, 0));
+}
+
+// A dropped count stops on the server too, and a count stopped on purpose isn't an error.
+#[gpui_kit::test]
+fn a_dropped_or_stopped_count_ends_quietly(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (view, cx) = open(&env, cx, "things");
+    let key = format!("{}:count", cx.update(|_, cx| view.read(cx).id.clone()));
+    env.runtime.block_on(env.bar.begin_transaction(&env.connection.id, "holder")).unwrap();
+    // Dropped before it reached the runtime, it never starts; the holder would keep a started one waiting.
+    let job = super::CountJob { bar: env.bar.clone(), key: key.clone(), stopped: Default::default() };
+    let count = job.count(env.connection.id.clone(), "main".into(), "things".into(), String::new());
+    drop(job);
+    assert!(env.runtime.block_on(count).is_err_and(|error| error.cancelled));
+    view.update(cx, |view, cx| view.count_total(cx));
+    settle(cx, |_| env.bar.cancel_query(&key));
+    env.runtime.block_on(env.bar.rollback_transaction("holder")).unwrap();
+    settle(cx, |cx| cx.update(|_, cx| !matches!(view.read(cx).total, super::Total::Counting { .. })));
+    assert!(cx.update(|_, cx| matches!(view.read(cx).total, super::Total::Unknown)));
+    assert!(cx.update(|_, cx| crate::toast::messages(cx)).is_empty(), "no error for a stopped count");
+}
+
 #[gpui_kit::test]
 fn pasted_cells_stage_as_one_step(cx: &mut TestAppContext) {
     let env = Env::new(cx);
@@ -298,6 +517,41 @@ fn foreign_keys_open_the_referenced_row(cx: &mut TestAppContext) {
     grid_event(&view, GridEvent::OpenForeignKey { row: 0, column: 2 }, cx);
     settle(cx, |_| opened.borrow().len() == 2);
     assert_eq!(*opened.borrow(), [("authors".to_string(), "id = 7".to_string()), ("authors".into(), "id = 7".into())]);
+}
+
+// A key into another schema opens the table there, not the same-named one beside the tab's.
+#[gpui_kit::test]
+fn a_foreign_key_into_another_schema_opens_the_table_there(cx: &mut TestAppContext) {
+    use barsql_core::ColumnInfo;
+
+    let env = Env::new(cx);
+    seed(&env, BOOKS);
+    let (view, cx) = open(&env, cx, "books");
+    let key = |name: &str, schema: &str| ColumnInfo {
+        name: name.into(),
+        is_foreign: true,
+        foreign_schema: schema.into(),
+        foreign_table: "authors".into(),
+        foreign_column: "id".into(),
+        ..Default::default()
+    };
+    let catalog = [ColumnInfo { name: "id".into(), is_primary: true, ..Default::default() }, key("author_id", "lib")];
+    view.update(cx, |tab, _| tab.take_catalog(&catalog));
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let sink = opened.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, event: &TableTabEvent, _| {
+            if let TableTabEvent::OpenTable { schema, table, .. } = event {
+                sink.borrow_mut().push((schema.clone(), table.clone()));
+            }
+        })
+        .detach()
+    });
+    grid_event(&view, GridEvent::OpenForeignKey { row: 0, column: 1 }, cx);
+    view.update(cx, |tab, _| tab.take_catalog(&[key("author_id", "")]));
+    grid_event(&view, GridEvent::OpenForeignKey { row: 0, column: 1 }, cx);
+    settle(cx, |_| opened.borrow().len() == 2);
+    assert_eq!(*opened.borrow(), [("lib".to_string(), "authors".to_string()), ("main".into(), "authors".into())]);
 }
 
 #[gpui_kit::test]

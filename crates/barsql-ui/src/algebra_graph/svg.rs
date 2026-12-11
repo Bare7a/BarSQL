@@ -6,10 +6,10 @@ use gpui_kit::Hsla;
 
 use super::{
     AND_W, BODY_PAD, Body, Flat, HEADER_H, INNER_W, LINE_GAP, LINE_H, Layout, NODE_W, PILL_GAP, PILL_H, is_count,
-    join_parts, line_count,
+    line_count,
 };
 use crate::er_diagram::ALIAS_W;
-use crate::er_diagram::svg::{FONT, MARGIN, REM, escape, fit, hex, inner, link, paint};
+use crate::er_diagram::svg::{Frame, REM, document, escape, fit, frame, icon, link, paint, text};
 
 // The canvas' spacing and type sizes in px at 100%.
 const PAD: f32 = 0.615 * REM;
@@ -36,28 +36,15 @@ pub struct Look<'a> {
 }
 
 pub fn render(layout: &Layout, titles: &[String], rows: &[Option<String>], look: &Look) -> String {
-    let (width, height) = (layout.width * REM + MARGIN * 2., layout.height * REM + MARGIN * 2.);
-    let mut out = String::new();
-    let _ = write!(
-        out,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width:.0}" height="{height:.0}" viewBox="0 0 {width:.0} {height:.0}" font-family="{FONT}">"#
-    );
-    let _ = write!(
-        out,
-        r#"<defs><symbol id="table" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{}</g></symbol></defs>"#,
-        inner(look.table_icon)
-    );
-    let _ = write!(out, r#"<rect width="100%" height="100%" {}/>"#, paint("fill", look.background));
-    let _ = write!(out, r#"<g transform="translate({MARGIN} {MARGIN})">"#);
-    edges(&mut out, layout, look.edge);
-    for (ix, flat) in layout.flat.iter().enumerate() {
-        let tone = look.tones.get(ix).copied().unwrap_or(look.muted);
-        let title = titles.get(ix).map_or("", String::as_str);
-        let rows = rows.get(ix).and_then(Option::as_deref);
-        node(&mut out, ix, flat, layout.boxes[ix], (title, rows), tone, look);
-    }
-    out.push_str("</g></svg>\n");
-    out
+    document((layout.width, layout.height), &[("table", look.table_icon)], look.background, |out| {
+        edges(out, layout, look.edge);
+        for (ix, flat) in layout.flat.iter().enumerate() {
+            let tone = look.tones.get(ix).copied().unwrap_or(look.muted);
+            let title = titles.get(ix).map_or("", String::as_str);
+            let rows = rows.get(ix).and_then(Option::as_deref);
+            node(out, ix, flat, layout.boxes[ix], (title, rows), tone, look);
+        }
+    })
 }
 
 fn edges(out: &mut String, layout: &Layout, color: Hsla) {
@@ -76,43 +63,44 @@ fn node(
     tone: Hsla,
     look: &Look,
 ) {
-    let (title, rows) = says;
     let (x, y, w, h) = (at.0 * REM, at.1 * REM, NODE_W * REM, at.2 * REM);
     let header = HEADER_H * REM;
+    let shell = Frame {
+        id: format!("node{ix}"),
+        at: (x, y, w, h),
+        header,
+        fill: look.background,
+        header_fill: look.header,
+        border: look.border,
+        rounded: false,
+        divider: !matches!(flat.body, Body::None),
+        dashed: false,
+    };
+    frame(out, &shell, |out| header_and_body(out, flat, (x, y, w), says, tone, look));
+}
+
+fn header_and_body(
+    out: &mut String,
+    flat: &Flat,
+    (x, y, w): (f32, f32, f32),
+    says: (&str, Option<&str>),
+    tone: Hsla,
+    look: &Look,
+) {
+    let (title, rows) = says;
+    let header = HEADER_H * REM;
     let node = &flat.node;
-    // Clipped like the canvas' box, so the header's corners round with it.
-    let _ = write!(
-        out,
-        r#"<clipPath id="node{ix}"><rect x="{x}" y="{y}" width="{w}" height="{h}" rx="6"/></clipPath><g clip-path="url(#node{ix})">"#
-    );
-    let _ = write!(out, r#"<rect x="{x}" y="{y}" width="{w}" height="{h}" {}/>"#, paint("fill", look.background));
-    let _ = write!(out, r#"<rect x="{x}" y="{y}" width="{w}" height="{header}" {}/>"#, paint("fill", look.header));
-    if !matches!(flat.body, Body::None) {
-        let _ = write!(
-            out,
-            r#"<line x1="{x}" y1="{}" x2="{}" y2="{}" {}/>"#,
-            y + header,
-            x + w,
-            y + header,
-            paint("stroke", look.border)
-        );
-    }
     let middle = y + header / 2.;
     let mut left = x + PAD;
     if node.symbol.is_empty() {
-        let _ = write!(
-            out,
-            r##"<use href="#table" x="{left}" y="{}" width="{ICON}" height="{ICON}" color="{}"/>"##,
-            middle - ICON / 2.,
-            hex(look.muted)
-        );
+        icon(out, "table", (left, middle - ICON / 2.), ICON, look.muted);
         left += ICON + GAP;
     } else {
         text(out, left, middle + TITLE * 0.35, TITLE, tone, r#" font-weight="600""#, node.symbol);
         left += (look.measure)(node.symbol, TITLE, true).max(ICON) + GAP;
     }
     let mut right = x + w - PAD;
-    if let Some(tag) = (node.symbol == "⋈").then(|| join_parts(&node.detail).0).flatten() {
+    if let Some(tag) = node.op.join_tag() {
         let (tag_w, tag_h) = ((look.measure)(tag, TINY, false) + 2. * GAP, TINY + 6.);
         let _ = write!(
             out,
@@ -139,17 +127,6 @@ fn node(
         text(out, after, middle + SMALL * 0.35, SMALL, look.muted, "", &alias);
     }
     body(out, &flat.body, x, y + header + BODY_PAD * REM, look);
-    out.push_str("</g>");
-    // GPUI draws a box's border inside it, over what it holds.
-    let _ = write!(
-        out,
-        r#"<rect x="{}" y="{}" width="{}" height="{}" rx="5.5" fill="none" {}/>"#,
-        x + 0.5,
-        y + 0.5,
-        w - 1.,
-        h - 1.,
-        paint("stroke", look.border)
-    );
 }
 
 // What a node holds under its header, from `top`.
@@ -209,15 +186,6 @@ fn body(out: &mut String, body: &Body, x: f32, top: f32, look: &Look) {
             }
         }
     }
-}
-
-fn text(out: &mut String, x: f32, base: f32, size: f32, color: Hsla, extra: &str, body: &str) {
-    let _ = write!(
-        out,
-        r#"<text x="{x}" y="{base}" font-size="{size}"{extra} {}>{}</text>"#,
-        paint("fill", color),
-        escape(body)
-    );
 }
 
 // Up to `lines` lines of `room` px, broken at spaces; the last keeps the rest.

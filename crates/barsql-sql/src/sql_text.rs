@@ -1,3 +1,6 @@
+use crate::lex::prim::skip_trivia;
+use crate::lex::{HashComment, LexRules};
+
 // Characters that uppercase to more than one char, like German sharp s, are left as is.
 pub fn to_upper(s: &str) -> String {
     if s.is_ascii() {
@@ -17,35 +20,21 @@ pub fn to_upper(s: &str) -> String {
 // Parentheses are skipped so `(SELECT 1) UNION (SELECT 2)` resolves to SELECT.
 pub fn first_keyword(stmt: &str) -> String {
     let stmt = stmt.trim().trim_start_matches(|c: char| c == '(' || c.is_whitespace());
-    stmt.split_whitespace().next().map(to_upper).unwrap_or_default()
+    let word = stmt.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or_default();
+    // A comment or symbol right after the word, as in DROP/**/TABLE, ends it.
+    match word.is_empty() {
+        true => stmt.split_whitespace().next().map(to_upper).unwrap_or_default(),
+        false => to_upper(word),
+    }
 }
 
 // Also strips leading whitespace, so the first keyword is visible for prefix dispatch.
 pub fn strip_leading_comments(sql: &str) -> &str {
-    let b = sql.as_bytes();
-    let n = b.len();
-    let mut i = 0;
-    while i < n {
-        match b[i] {
-            b' ' | b'\t' | b'\n' | b'\r' => i += 1,
-            b'-' if b.get(i + 1) == Some(&b'-') => {
-                i += 2;
-                while i < n && b[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < n && !(b[i] == b'*' && b[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = if i + 1 < n { i + 2 } else { n };
-            }
-            _ => break,
-        }
-    }
-    &sql[i..]
+    &sql[skip_trivia(sql, 0, &LEADING)..]
 }
+
+// No statement starts with `#`, so it is always MySQL's line comment there.
+const LEADING: LexRules = LexRules { hash_comments: HashComment::Always, exec_comments: false, ..LexRules::COMMON };
 
 #[cfg(test)]
 mod tests {
@@ -61,6 +50,27 @@ mod tests {
         assert_eq!(first_keyword("  (( select 1"), "SELECT");
         assert_eq!(first_keyword("(SELECT 1) UNION (SELECT 2)"), "SELECT");
         assert_eq!(first_keyword("((("), "");
+    }
+
+    #[test]
+    fn first_keyword_ends_at_a_comment_or_symbol() {
+        assert_eq!(first_keyword("DROP/**/TABLE t"), "DROP");
+        assert_eq!(first_keyword("drop-- x\nTABLE t"), "DROP");
+        assert_eq!(first_keyword("SELECT*FROM t"), "SELECT");
+        assert_eq!(first_keyword("@x"), "@X");
+    }
+
+    #[test]
+    fn mysql_hash_comments_are_skipped() {
+        assert_eq!(strip_leading_comments("# note\nDROP TABLE t"), "DROP TABLE t");
+        assert_eq!(strip_leading_comments("#a\n -- b\n#c\nSELECT 1"), "SELECT 1");
+        assert_eq!(first_keyword(strip_leading_comments("# note\nDROP/**/TABLE t")), "DROP");
+    }
+
+    #[test]
+    fn unicode_spaces_before_a_comment_are_skipped() {
+        assert_eq!(first_keyword(strip_leading_comments("\u{a0}-- c\nATTACH 'x' AS y")), "ATTACH");
+        assert_eq!(strip_leading_comments("\u{feff}/* b */\u{2003}SELECT 1"), "SELECT 1");
     }
 
     #[test]

@@ -34,14 +34,15 @@ pub(crate) fn boundaries(sql: &str, rules: &LexRules, mode: Mode) -> Vec<Boundar
     let mut trigger = Complete::Start;
     let mut blocks = Blocks::default();
     let mut body = Body::default();
+    let mut parens = 0u32;
     let semicolons = !(rules.batch_separators && mode == Mode::ExecutionUnits);
     let mut i = 0;
     while i < n {
         let c = b[i];
         if rules.client_delimiters
             && (c == b'd' || c == b'D')
-            && at_line_start(sql, i)
             && let Some((token, consumed)) = delimiter_line(&sql[i..])
+            && at_line_start(sql, i)
         {
             out.push(Boundary::DelimiterLine { at: i, end: i + consumed });
             delimiter = token;
@@ -50,8 +51,8 @@ pub(crate) fn boundaries(sql: &str, rules: &LexRules, mode: Mode) -> Vec<Boundar
         }
         if rules.batch_separators
             && (c == b'g' || c == b'G')
-            && at_line_start(sql, i)
             && let Some((repeat, consumed)) = go_line(&sql[i..])
+            && at_line_start(sql, i)
         {
             out.push(Boundary::BatchSeparator { at: i, end: i + consumed, repeat });
             blocks = Blocks::default();
@@ -80,7 +81,8 @@ pub(crate) fn boundaries(sql: &str, rules: &LexRules, mode: Mode) -> Vec<Boundar
             let inside_trigger = rules.trigger_bodies && trigger != Complete::Start;
             let inside_block = rules.block_depth && mode == Mode::Statements && !blocks.ends_at_semicolon();
             let inside_body = rules.atomic_bodies && body.is_open();
-            if !inside_trigger && !inside_block && !inside_body {
+            let inside_parens = rules.paren_depth && parens > 0;
+            if !inside_trigger && !inside_block && !inside_body && !inside_parens {
                 out.push(Boundary::Terminator { at: i, len: delimiter.len(), custom: delimiter != ";" });
                 trigger = Complete::Start;
                 blocks = Blocks::default();
@@ -102,6 +104,11 @@ pub(crate) fn boundaries(sql: &str, rules: &LexRules, mode: Mode) -> Vec<Boundar
             track(&mut trigger, &mut blocks, rules, None);
             if rules.atomic_bodies {
                 body.punct(c);
+            }
+            match c {
+                b'(' => parens += 1,
+                b')' => parens = parens.saturating_sub(1),
+                _ => {}
             }
         }
         i += 1;
@@ -374,6 +381,21 @@ mod tests {
                 Boundary::BatchSeparator { at: 31, end: 36, repeat: 2 },
             ]
         );
+    }
+
+    #[test]
+    fn separator_checks_stay_linear_on_long_lines() {
+        use super::super::prim::LINE_START_SCANS;
+        let line = format!("INSERT INTO t VALUES (0x{})", "dDgG0a".repeat(20_000));
+        for rules in [LexRules::MYSQL, LexRules::TSQL] {
+            LINE_START_SCANS.with(|n| n.set(0));
+            assert!(cuts(&line, &rules, Mode::ExecutionUnits).is_empty());
+            assert_eq!(LINE_START_SCANS.with(|n| n.get()), 0);
+        }
+        let sql = format!("{}\n   GO\n", "x".repeat(10_000));
+        LINE_START_SCANS.with(|n| n.set(0));
+        assert_eq!(cuts(&sql, &LexRules::TSQL, Mode::ExecutionUnits).len(), 1);
+        assert_eq!(LINE_START_SCANS.with(|n| n.get()), 4);
     }
 
     #[test]

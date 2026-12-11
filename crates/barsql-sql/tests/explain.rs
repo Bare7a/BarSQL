@@ -207,6 +207,38 @@ fn postgres_self_metrics_never_go_negative() {
 }
 
 #[test]
+fn postgres_parallel_workers_share_their_time() {
+    let raw = r#"[{"Plan":{
+        "Node Type":"Gather","Workers Launched":2,"Actual Total Time":10.0,"Actual Rows":300,"Actual Loops":1,
+        "Plans":[{"Node Type":"Seq Scan","Parent Relationship":"Outer","Parallel Aware":true,
+            "Actual Total Time":8.0,"Actual Rows":100,"Actual Loops":3}]
+    }}]"#;
+    let plan = fixture(&PG, true, raw);
+    let gather = &plan.nodes[0];
+    near("gather self time", gather.self_time_ms, 2.0);
+    near("scan time", gather.children[0].time_ms, 8.0);
+    near("scan rows", gather.children[0].rows_actual, 300.0);
+}
+
+#[test]
+fn deep_postgres_plans_parse() {
+    let depth = 300;
+    let mut raw = r#"{"Node Type":"Seq Scan","Actual Total Time":1.0,"Actual Loops":1}"#.to_string();
+    for _ in 1..depth {
+        raw = format!(r#"{{"Node Type":"Nested Loop","Actual Total Time":1.0,"Actual Loops":1,"Plans":[{raw}]}}"#);
+    }
+    let plan = fixture(&PG, true, &format!(r#"[{{"Plan":{raw},"Execution Time":2.5}}]"#));
+    near("execution ms", plan.execution_ms, 2.5);
+    let mut node = &plan.nodes[0];
+    let mut seen = 1;
+    while let Some(child) = node.children.first() {
+        node = child;
+        seen += 1;
+    }
+    assert_eq!((seen, node.label.as_str()), (depth, "Seq Scan"));
+}
+
+#[test]
 fn unusable_output_is_rejected() {
     let garbage = PlanRows { columns: vec!["QUERY PLAN".into()], rows: vec![vec![Value::Text("not json".into())]] };
     assert!(parse_plan(&PG, "SELECT 1", "EXPLAIN …", false, &garbage).is_err());
@@ -395,10 +427,20 @@ fn detect(driver: &DriverType, stmt: &str) -> Option<(String, bool)> {
 
 #[test]
 fn detects_postgres_plan_requests() {
-    let cases: [(&str, Option<(&str, bool)>); 14] = [
+    let cases: [(&str, Option<(&str, bool)>); 18] = [
         ("EXPLAIN SELECT 1", Some(("EXPLAIN (FORMAT JSON) SELECT 1", false))),
         ("EXPLAIN ANALYZE SELECT 1", Some(("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT 1", true))),
-        ("explain analyze verbose select 1", Some(("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) select 1", true))),
+        ("explain analyze verbose select 1", Some(("EXPLAIN (ANALYZE, VERBOSE, BUFFERS, FORMAT JSON) select 1", true))),
+        ("EXPLAIN (GENERIC_PLAN) SELECT $1", Some(("EXPLAIN (GENERIC_PLAN, FORMAT JSON) SELECT $1", false))),
+        (
+            "EXPLAIN (ANALYZE, TIMING  OFF, WAL) SELECT 1;",
+            Some(("EXPLAIN (ANALYZE, TIMING OFF, WAL, BUFFERS, FORMAT JSON) SELECT 1", true)),
+        ),
+        (
+            "EXPLAIN (ANALYZE, BUFFERS OFF) SELECT 1",
+            Some(("EXPLAIN (ANALYZE, BUFFERS OFF, FORMAT JSON) SELECT 1", true)),
+        ),
+        ("EXPLAIN (VERBOSE, SETTINGS) SELECT 1", Some(("EXPLAIN (VERBOSE, SETTINGS, FORMAT JSON) SELECT 1", false))),
         ("EXPLAIN (ANALYZE, BUFFERS) SELECT 1", Some(("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT 1", true))),
         ("EXPLAIN (FORMAT JSON) SELECT 1", Some(("EXPLAIN (FORMAT JSON) SELECT 1", false))),
         ("EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1", Some(("EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1", true))),
@@ -417,6 +459,12 @@ fn detects_postgres_plan_requests() {
     for (stmt, want) in cases {
         assert_eq!(detect(&PG, stmt), want.map(|(s, a)| (s.to_string(), a)), "{stmt}");
     }
+}
+
+#[test]
+fn postgres_legacy_options_follow_the_server_grammar() {
+    assert_eq!(detect(&PG, "EXPLAIN VERBOSE ANALYZE SELECT 1"), None);
+    assert_eq!(detect(&PG, "EXPLAIN ANALYZE ANALYZE SELECT 1"), None);
 }
 
 #[test]

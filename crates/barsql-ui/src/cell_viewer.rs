@@ -3,9 +3,9 @@ use std::rc::Rc;
 use barsql_io::{ArrayKind, array_json, array_kind};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{Disableable, Icon, Sizable, WindowExt, h_flex, v_flex};
+use gpui_kit::component::{Disableable, Icon, RopeExt as _, Sizable, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -26,6 +26,7 @@ pub type OnSave = Rc<dyn Fn(Option<String>, &mut Window, &mut App)>;
 pub struct CellViewer {
     editor: Entity<EditorState>,
     _occurrences: Entity<OccurrenceMarks>,
+    _typing: Subscription,
     kind: Kind,
     null: bool,
     lines: usize,
@@ -66,7 +67,7 @@ impl CellViewer {
         let array = json.as_ref().and_then(|_| array_kind(&type_name));
         let (text, kind) = match json {
             Some(json) => (json, Kind::Array),
-            None => cell_content::initial(&raw, null),
+            None => cell_content::initial(&raw, null, on_save.is_none()),
         };
         let lines = line_count(&text);
         let editor = cx.new(|cx| {
@@ -78,7 +79,26 @@ impl CellViewer {
                 .default_value(text)
         });
         let occurrences = cx.new(|cx| OccurrenceMarks::new(&editor, cx));
-        Self { editor, _occurrences: occurrences, kind, null, lines, error: None, on_save, type_name, array, raw }
+        let typing = cx.subscribe(&editor, |this, editor, event: &InputEvent, cx| {
+            let lines = editor.read(cx).text().lines_len();
+            if matches!(event, InputEvent::Change) && lines != this.lines {
+                this.lines = lines;
+                cx.notify();
+            }
+        });
+        Self {
+            editor,
+            _occurrences: occurrences,
+            _typing: typing,
+            kind,
+            null,
+            lines,
+            error: None,
+            on_save,
+            type_name,
+            array,
+            raw,
+        }
     }
 
     fn editable(&self) -> bool {
@@ -435,6 +455,54 @@ mod tests {
             viewer.save(Some(value), window, cx)
         });
         assert_eq!(*saved.borrow(), Some(Some("{1,".to_string())));
+    }
+
+    // Opened to edit, JSON and markup keep their own text, so a Save without edits leaves the cell as it was.
+    #[gpui_kit::test]
+    fn an_editable_json_or_markup_cell_opens_raw(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let cx = window(cx);
+        let json = r#"{"b":1,"10":2,"price":10.0}"#;
+        let saved = Rc::new(RefCell::new(None));
+        let on_save: OnSave = {
+            let saved = saved.clone();
+            Rc::new(move |value, _, _| *saved.borrow_mut() = Some(value))
+        };
+        cx.update(|window, cx| open_editor("data".into(), "JSON".into(), Some(json.into()), on_save, window, cx));
+        let viewer = opened(cx);
+        assert_eq!(shown(&viewer, cx), (Kind::Json, json.into()));
+        let save = cx.debug_bounds("cell-viewer-save").expect("a Save button");
+        cx.simulate_click(save.center(), gpui_kit::Modifiers::none());
+        assert_eq!(*saved.borrow(), Some(Some(json.to_string())));
+
+        cx.update(|window, cx| open("data".into(), "JSON".into(), Some(json.into()), window, cx));
+        let viewer = opened(cx);
+        assert_eq!(shown(&viewer, cx).0, Kind::Json);
+        assert!(shown(&viewer, cx).1.contains("\n  "), "a read-only one shows it beautified");
+        cx.update(|window, cx| window.close_dialog(cx));
+
+        let markup = "<note><to>X</to></note>";
+        let on_save: OnSave = Rc::new(|_, _, _| {});
+        cx.update(|window, cx| open_editor("doc".into(), "TEXT".into(), Some(markup.into()), on_save, window, cx));
+        assert_eq!(shown(&opened(cx), cx), (Kind::Xml, markup.into()));
+    }
+
+    #[gpui_kit::test]
+    fn the_line_count_follows_typing(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let cx = window(cx);
+        let on_save: OnSave = Rc::new(|_, _, _| {});
+        cx.update(|window, cx| open_editor("note".into(), "TEXT".into(), Some("a".into()), on_save, window, cx));
+        let viewer = opened(cx);
+        assert_eq!(viewer.read_with(cx, |viewer, _| viewer.lines()), 1);
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("b");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            viewer.read_with(cx, |viewer, cx| (viewer.lines(), viewer.hint(cx).to_string())),
+            (3, "3 lines".into())
+        );
     }
 
     #[gpui_kit::test]

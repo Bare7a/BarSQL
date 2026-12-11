@@ -45,6 +45,8 @@ pub struct LexRules {
     pub block_depth: bool,
     // Postgres: `;` inside a routine's BEGIN ATOMIC ... END doesn't end it.
     pub atomic_bodies: bool,
+    // Postgres: as in psql, `;` inside parentheses doesn't end a statement.
+    pub paren_depth: bool,
     // `->` is one operator (ClickHouse lambdas).
     pub arrow_op: bool,
 }
@@ -71,11 +73,17 @@ impl LexRules {
         trigger_bodies: false,
         block_depth: false,
         atomic_bodies: false,
+        paren_depth: false,
         arrow_op: false,
     };
 
-    pub const POSTGRES: Self =
-        Self { nested_block_comments: true, dollar_in_words: true, atomic_bodies: true, ..Self::COMMON };
+    pub const POSTGRES: Self = Self {
+        nested_block_comments: true,
+        dollar_in_words: true,
+        atomic_bodies: true,
+        paren_depth: true,
+        ..Self::COMMON
+    };
 
     pub const MYSQL: Self = Self {
         hash_comments: HashComment::Always,
@@ -91,6 +99,8 @@ impl LexRules {
     pub const SQLITE: Self = Self {
         bracket_idents: true,
         escape_strings: false,
+        // `$a$` is a bind parameter.
+        dollar_quotes: false,
         dollar_in_words: true,
         trigger_bodies: true,
         ..Self::COMMON

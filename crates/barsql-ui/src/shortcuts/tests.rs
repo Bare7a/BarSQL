@@ -4,7 +4,7 @@ use gpui_kit::{Keystroke, TestAppContext};
 
 use super::{
     Binding, SHORTCUTS, binding_from_keystroke, binding_key, effective, find, find_conflict, format_binding,
-    keystrokes, reset_all, reset_binding, set_binding,
+    keystrokes, refusal, reset_all, reset_binding, set_binding, shown,
 };
 use crate::actions::{OpenQueryBuilder, QuickSearch, ZoomIn};
 use crate::test_support::Env;
@@ -130,4 +130,44 @@ fn a_default_another_shortcut_saved_stays_unset(cx: &mut TestAppContext) {
     cx.update(|cx| reset_binding("commandPalette", cx));
     assert_eq!(cx.update(|cx| effective(builder, cx)), binding("b", true, true, false));
     assert!(bound(cx) > 0);
+}
+
+#[test]
+fn every_shortcut_binds_its_own_action() {
+    for def in &SHORTCUTS {
+        let mut id = def.id.chars();
+        let first = id.next().unwrap().to_ascii_uppercase();
+        assert_eq!(def.action().name(), format!("barsql::{first}{}", id.as_str()), "{}", def.id);
+    }
+}
+
+#[test]
+fn a_single_key_needs_a_modifier_unless_it_is_a_function_key() {
+    assert_eq!(refusal(&binding("Enter", false, false, false)), Some("shortcuts.needsModifier"));
+    assert_eq!(refusal(&binding("a", false, true, false)), Some("shortcuts.needsModifier"));
+    assert_eq!(refusal(&binding("contextmenu", true, false, false)), Some("shortcuts.unbindable"));
+    assert_eq!(refusal(&binding("F5", false, false, false)), None);
+    assert_eq!(refusal(&binding("Enter", true, false, false)), None);
+    assert_eq!(refusal(&binding("k", false, false, true)), None);
+}
+
+#[gpui_kit::test]
+fn a_conflict_counts_the_plus_alias(cx: &mut TestAppContext) {
+    let _env = Env::new(cx);
+    let run_all = binding("=", true, true, false);
+    assert_eq!(cx.update(|cx| find_conflict("runAll", &run_all, cx).map(|d| d.id)), Some("zoomIn"));
+    for def in &SHORTCUTS {
+        let conflict = cx.update(|cx| find_conflict(def.id, &def.default_binding(), cx).map(|d| d.id));
+        assert_eq!(conflict, None, "{} shares a keystroke with another default", def.id);
+    }
+}
+
+#[gpui_kit::test]
+fn menus_read_the_overrides_parsed_once_per_change(cx: &mut TestAppContext) {
+    let _env = Env::new(cx);
+    cx.update(|cx| set_binding("quickSearch", &binding("k", true, false, false), cx));
+    let before = super::PARSES.with(std::cell::Cell::get);
+    let shown = cx.update(|cx| (0..10).map(|_| shown("quickSearch", cx)).collect::<Vec<_>>());
+    assert_eq!(super::PARSES.with(std::cell::Cell::get), before);
+    assert!(shown.iter().all(|label| label.ends_with('K')), "{shown:?}");
 }

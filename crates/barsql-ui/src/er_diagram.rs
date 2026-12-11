@@ -12,16 +12,17 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use barsql_app::{DiagramRef, EditorTab};
-use barsql_core::{ColumnInfo, ConnectionConfig};
+use barsql_core::{ColumnInfo, ConnectionConfig, SqlDialect};
 use barsql_sql::display_type;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollbarAxis;
-use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Selectable, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Selectable, StyledExt, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use self::layout::{BODY_PAD, BOX_W, ErTable, HEADER_H, Layout, arrange, find, key_count};
+use self::link::Link;
 use self::search::Search;
 use self::zoom::Viewport;
 use crate::assets::icon_svg;
@@ -37,6 +38,27 @@ pub const MAX_TABLES: usize = 200;
 // Boxes away from the picked table fade to this.
 pub(crate) const FADED: f32 = 0.3;
 pub(crate) const ALIAS_W: f32 = 4.615;
+// Boxes are built this many views beyond each side of the view, so a pan shows no gap before the next frame.
+pub(crate) const CULL_SPARE: f32 = 0.5;
+
+// A box's text, worked out once per table.
+struct Labels {
+    name: SharedString,
+    // Each column's name and type, in the table's order.
+    columns: Vec<(SharedString, SharedString)>,
+}
+
+fn labels(tables: &[ErTable], dialect: Option<SqlDialect>) -> Rc<Vec<Labels>> {
+    let label = |table: &ErTable| Labels {
+        name: table.name.clone().into(),
+        columns: table
+            .columns
+            .iter()
+            .map(|column| (column.name.clone().into(), display_type(dialect, &column.data_type).into()))
+            .collect(),
+    };
+    Rc::new(tables.iter().map(label).collect())
+}
 
 enum State {
     Loading,
@@ -74,13 +96,14 @@ pub(crate) fn alias_label(alias: impl Into<SharedString>, cx: &App) -> Div {
     div().flex_none().max_w(rems(ALIAS_W)).truncate().text_size(TEXT_XS).text_color(muted).child(alias.into())
 }
 
-// Asks where to save `text` as `name`.svg, and says how that went.
-pub(crate) fn save_svg(text: String, name: &str, cx: &App) {
+// Asks where to save `name`.svg, builds it once a path is picked, and says how that went.
+pub(crate) fn save_svg(name: &str, build: impl FnOnce(&App) -> Option<String> + 'static, cx: &App) {
     let picked = file_dialogs::pick_save_path(&format!("{name}.svg"), cx);
     cx.spawn(async move |cx| {
         let Some(path) = picked.await else { return };
+        let Some(text) = cx.update(|cx| build(cx)) else { return };
         let file_name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-        let written = std::fs::write(&path, text);
+        let written = cx.background_spawn(async move { std::fs::write(&path, text) }).await;
         cx.update(|cx| match written {
             Ok(()) => toast::success(t_with(cx, "toast.savedFile", &[("fileName", &file_name)]), cx),
             Err(error) => toast::error(format!("{}: {error}", t(cx, "errors.exportFailed")), cx),
@@ -101,6 +124,8 @@ pub struct ErDiagram {
     total: usize,
     keys_only: bool,
     layout: Rc<Layout>,
+    links: Rc<Vec<(Link, zoom::Rect)>>,
+    labels: Rc<Vec<Labels>>,
     viewport: Viewport,
     hovered: Option<usize>,
     selected: Option<usize>,
@@ -155,6 +180,8 @@ impl ErDiagram {
             keys_only: false,
             viewport: Viewport::new(layout.width, layout.height),
             layout: Rc::new(layout),
+            links: Rc::default(),
+            labels: Rc::default(),
             hovered: None,
             selected: None,
             search,
@@ -170,7 +197,13 @@ impl ErDiagram {
         schema::load_sizes(&self.connection.id, &self.schema, cx);
         let load = schema::load_schema_columns(&self.connection.id, &self.schema, MAX_TABLES, cx);
         self._load = cx.spawn(async move |this, cx| {
-            let loaded = load.await;
+            // A table whose columns failed still shows, without them.
+            let loaded = load.await.map(|(total, tables)| {
+                (
+                    total,
+                    tables.into_iter().map(|(name, columns)| (name, columns.unwrap_or_default())).collect::<Vec<_>>(),
+                )
+            });
             let _ = this.update(cx, |this, cx| {
                 match loaded {
                     Err(error) => this.state = State::Failed(error),
@@ -182,7 +215,7 @@ impl ErDiagram {
                             .filter(|(name, _)| schema::is_view(id, schema, name, cx))
                             .map(|(name, _)| name.clone())
                             .collect();
-                        this.set_tables_with_views(total, tables, views);
+                        this.set_tables_with_views(total, tables, views, cx);
                     }
                 }
                 cx.notify();
@@ -191,11 +224,17 @@ impl ErDiagram {
     }
 
     #[cfg(test)]
-    fn set_tables(&mut self, total: usize, tables: Vec<(String, Vec<ColumnInfo>)>) {
-        self.set_tables_with_views(total, tables, HashSet::new());
+    fn set_tables(&mut self, total: usize, tables: Vec<(String, Vec<ColumnInfo>)>, cx: &App) {
+        self.set_tables_with_views(total, tables, HashSet::new(), cx);
     }
 
-    fn set_tables_with_views(&mut self, total: usize, tables: Vec<(String, Vec<ColumnInfo>)>, views: HashSet<String>) {
+    fn set_tables_with_views(
+        &mut self,
+        total: usize,
+        tables: Vec<(String, Vec<ColumnInfo>)>,
+        views: HashSet<String>,
+        cx: &App,
+    ) {
         let tables: Vec<ErTable> = tables
             .into_iter()
             .map(|(name, columns)| {
@@ -204,7 +243,9 @@ impl ErDiagram {
             })
             .collect();
         self.total = total;
+        self.labels = labels(&tables, self.connection.driver.dialect());
         self.placeholder_shown = SharedString::default();
+        self.selected = self.search.rerun(|query| find(&tables, query), cx);
         self.state = State::Ready(Rc::new(tables));
         self.relayout(true);
     }
@@ -227,6 +268,9 @@ impl ErDiagram {
     // A renamed connection or new settings. The tables stay as drawn.
     pub(crate) fn set_connection(&mut self, connection: ConnectionConfig, cx: &mut Context<Self>) {
         self.connection = connection;
+        if let State::Ready(tables) = &self.state {
+            self.labels = labels(tables, self.connection.driver.dialect());
+        }
         cx.notify();
     }
 
@@ -237,6 +281,7 @@ impl ErDiagram {
     fn relayout(&mut self, refit: bool) {
         if let State::Ready(tables) = &self.state {
             self.layout = Rc::new(arrange(tables, self.keys_only));
+            self.links = links(&self.layout);
             self.viewport.resize(self.layout.width, self.layout.height, refit);
         }
     }
@@ -251,10 +296,10 @@ impl ErDiagram {
         }
     }
 
-    fn rank(&self, query: &str, _: &App) -> Vec<usize> {
+    fn rank(&self, query: &str, _: &App) -> Option<Vec<usize>> {
         match &self.state {
-            State::Ready(tables) => find(tables, query),
-            _ => Vec::new(),
+            State::Ready(tables) => Some(find(tables, query)),
+            _ => None,
         }
     }
 
@@ -363,9 +408,14 @@ impl ErDiagram {
         Some(compact(cx, rows))
     }
 
+    fn export(&self, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        save_svg(&self.schema, move |cx| this.upgrade()?.read(cx).svg(cx), cx);
+    }
+
     // As shown, keys-only and theme colours included.
-    fn export(&mut self, cx: &mut Context<Self>) {
-        let State::Ready(tables) = &self.state else { return };
+    fn svg(&self, cx: &App) -> Option<String> {
+        let State::Ready(tables) = &self.state else { return None };
         let theme = cx.theme();
         let palette = svg::Palette {
             background: theme::opaque(theme.background),
@@ -383,8 +433,7 @@ impl ErDiagram {
         let measure = |text: &str, size: f32, heavy: bool| widths.of(usize::from(heavy), text, size);
         let look = svg::Look { palette, icons: icons.each_ref().map(String::as_str), measure: &measure };
         let rows = |table: &str| self.rows_estimate(table, cx);
-        let text = svg::render(tables, &self.layout, self.keys_only, self.connection.driver.dialect(), &look, rows);
-        save_svg(text, &self.schema, cx);
+        Some(svg::render(tables, &self.layout, self.keys_only, self.connection.driver.dialect(), &look, rows))
     }
 
     // The counts ride in the placeholder, so they never crowd what's typed.
@@ -397,23 +446,32 @@ impl ErDiagram {
         format!("{find} ({tables} · {keys})").into()
     }
 
-    fn diagram(&self, tables: &[ErTable], cx: &mut Context<Self>) -> impl IntoElement {
+    fn diagram(&self, tables: &[ErTable], window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let layout = self.layout.clone();
         let focus = self.selected.or(self.hovered);
         let (lit, near) = focus.map(|ix| layout.related(ix)).unwrap_or_default();
-        let boxes: Vec<AnyElement> =
-            tables.iter().enumerate().map(|(ix, table)| self.table_box(ix, table, focus, &near, &lit, cx)).collect();
-        let theme = cx.theme();
-        let base = link::color(theme, if focus.is_some() { 0.15 } else { 0.6 });
+        // Only boxes near the view are built, and the hovered and picked ones so they hear the pointer leave.
+        let built = self.viewport.visible(window.rem_size(), CULL_SPARE).unwrap_or(zoom::Rect::ALL);
+        let theme = cx.theme().clone();
+        let boxes: Vec<AnyElement> = tables
+            .iter()
+            .enumerate()
+            .filter(|&(ix, _)| {
+                built.meets(&layout.boxes[ix].rect()) || self.hovered == Some(ix) || self.selected == Some(ix)
+            })
+            .map(|(ix, table)| self.table_box(ix, table, focus, (&near, &lit), &theme, cx))
+            .collect();
+        let base = link::color(&theme, if focus.is_some() { 0.15 } else { 0.6 });
         let accent = theme.primary;
-        let (all, picked) = (layout.clone(), layout.clone());
+        let (links, picked) = (self.links.clone(), self.links.clone());
         let content = div()
             .relative()
             .flex_none()
             .w(rems(layout.width))
             .h(rems(layout.height))
+            .child(zoom::culled(built))
             .child(
-                canvas(|_, _, _| {}, move |bounds, _, window, _| paint_edges(&all, None, bounds, base, window))
+                canvas(|_, _, _| {}, move |bounds, _, window, _| paint_edges(&links, None, bounds, base, window))
                     .absolute()
                     .inset_0(),
             )
@@ -436,12 +494,12 @@ impl ErDiagram {
         ix: usize,
         table: &ErTable,
         focus: Option<usize>,
-        near: &[usize],
-        lit: &[usize],
+        (near, lit): (&[usize], &[usize]),
+        theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = cx.theme().clone();
         let at = self.layout.boxes[ix];
+        let labels = &self.labels[ix];
         let focused = focus == Some(ix);
         let marked = near.contains(&ix) || self.search.matches.contains(&ix);
         let faded = focus.is_some() && !focused && !near.contains(&ix);
@@ -453,7 +511,7 @@ impl ErDiagram {
             .filter_map(|(_, row)| row)
             .collect();
         let shown = table.shown(self.keys_only);
-        let rows = shown.iter().enumerate().map(|(row, column)| {
+        let rows = shown.iter().zip(&labels.columns).enumerate().map(|(row, (column, (name, kind)))| {
             let key = match (column.is_primary, column.is_foreign) {
                 (true, _) => Some(Icon::new(Lucide::KeyRound).size(ICON_XS).text_color(theme.warning)),
                 (false, true) => Some(Icon::new(Lucide::Link).size(ICON_XS).text_color(theme.primary)),
@@ -468,7 +526,7 @@ impl ErDiagram {
                 .gap(rems(0.462))
                 .when(lit_rows.contains(&row), |el| el.bg(theme.primary.opacity(TINT)))
                 .child(div().flex_none().w(ICON_XS).children(key))
-                .child(div().flex_1().min_w_0().truncate().child(column.name.clone()))
+                .child(div().flex_1().min_w_0().truncate().child(name.clone()))
                 .child(
                     div()
                         .flex_none()
@@ -476,7 +534,7 @@ impl ErDiagram {
                         .truncate()
                         .text_size(TEXT_XS)
                         .text_color(theme.muted_foreground)
-                        .child(display_type(self.connection.driver.dialect(), &column.data_type)),
+                        .child(kind.clone()),
                 )
         });
         let border = match () {
@@ -497,7 +555,7 @@ impl ErDiagram {
                 true => Icon::new(Lucide::View).size(ICON_XS).text_color(theme.primary),
                 false => Icon::new(Lucide::Table2).size(ICON_XS).text_color(theme.muted_foreground),
             })
-            .child(div().flex_1().min_w_0().truncate().font_semibold().child(table.name.clone()))
+            .child(div().flex_1().min_w_0().truncate().font_semibold().child(labels.name.clone()))
             .children(rows_estimate.map(|rows| {
                 div()
                     .debug_selector(move || format!("er-rows-{ix}"))
@@ -535,12 +593,9 @@ impl ErDiagram {
             .text_size(TEXT_SM)
             .cursor_pointer()
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                match (*hovered, this.hovered == Some(ix)) {
-                    (true, _) => this.hovered = Some(ix),
-                    (false, true) => this.hovered = None,
-                    (false, false) => return,
+                if track_hover(&mut this.hovered, ix, *hovered) {
+                    cx.notify();
                 }
-                cx.notify();
             }))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 cx.stop_propagation();
@@ -570,6 +625,16 @@ pub(crate) fn header_button(id: impl Into<ElementId>, icon: impl Into<Icon>) -> 
     Button::new(id).ghost().tool_icon(icon, ICON_XS).w(rems(form::TOOL_REM)).px_0().mr(rems(-inset))
 }
 
+// A box's enter or leave; leaving one that isn't the hovered box changes nothing.
+pub(crate) fn track_hover(slot: &mut Option<usize>, ix: usize, hovered: bool) -> bool {
+    match (hovered, *slot == Some(ix)) {
+        (true, _) => *slot = Some(ix),
+        (false, true) => *slot = None,
+        (false, false) => return false,
+    }
+    true
+}
+
 // Doubling the spacing keeps zoomed-out dots from crowding.
 pub(crate) fn paint_dots(bounds: Bounds<Pixels>, offset: Point<Pixels>, zoom: f32, color: Hsla, window: &mut Window) {
     let mut step = 20. * zoom;
@@ -592,11 +657,24 @@ pub(crate) fn paint_dots(bounds: Bounds<Pixels>, offset: Point<Pixels>, zoom: f3
     }
 }
 
-// `only` draws just those edges, lit.
-fn paint_edges(layout: &Layout, only: Option<&[usize]>, bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
-    for (ix, edge) in layout.edges.iter().enumerate() {
-        if only.is_none_or(|only| only.contains(&ix)) {
-            link::paint(&layout.path(edge), color, only.is_some(), bounds, window);
+// The edges' lines, with the room each takes, as laid out.
+pub(crate) fn links(layout: &Layout) -> Rc<Vec<(Link, zoom::Rect)>> {
+    let links = layout.edges.iter().map(|edge| layout.path(edge)).map(|link| (link, link.rect()));
+    Rc::new(links.collect())
+}
+
+// `only` draws just those edges, lit. Lines out of sight aren't built.
+fn paint_edges(
+    links: &[(Link, zoom::Rect)],
+    only: Option<&[usize]>,
+    bounds: Bounds<Pixels>,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let shown = zoom::Rect::shown(bounds, window);
+    for (ix, (link, room)) in links.iter().enumerate() {
+        if only.is_none_or(|only| only.contains(&ix)) && shown.meets(room) {
+            link::paint(link, color, only.is_some(), bounds, window);
         }
     }
 }
@@ -643,7 +721,7 @@ impl Render for ErDiagram {
             self.viewport.fit_once(window);
         }
         let body = match &self.state {
-            State::Ready(tables) => self.diagram(&tables.clone(), cx).into_any_element(),
+            State::Ready(tables) => self.diagram(&tables.clone(), window, cx).into_any_element(),
             State::Failed(error) => form::error(error.clone(), cx).m_auto().max_w(rems(40.)).into_any_element(),
             State::Empty => form::empty_state(None, t(cx, "erDiagram.empty"), cx).m_auto().into_any_element(),
             _ => form::loading_state(t(cx, "erDiagram.loading"), cx).m_auto().into_any_element(),
@@ -657,20 +735,12 @@ impl Render for ErDiagram {
                 }
             }))
             .child(body);
-        let (scroll, zoom, dot) = (self.viewport.scroll.clone(), self.viewport.zoom, theme.border);
-        let dots =
-            canvas(|_, _, _| {}, move |bounds, _, window, _| paint_dots(bounds, scroll.offset(), zoom, dot, window))
-                .absolute()
-                .inset_0();
-        v_flex().size_full().track_focus(&self.focus).bg(theme.background).child(self.toolbar(window, cx)).child(
-            div()
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .child(dots)
-                .child(area)
-                .child(zoom::wheel_zoom(Self::viewport, cx))
-                .hover_scrollbar(&self.viewport.scroll, ScrollbarAxis::Both),
-        )
+        let canvas = zoom::canvas(&self.viewport, Self::viewport, theme.border, area, cx);
+        v_flex()
+            .size_full()
+            .track_focus(&self.focus)
+            .bg(theme.background)
+            .child(self.toolbar(window, cx))
+            .child(canvas.flex_1().min_h_0().hover_scrollbar(&self.viewport.scroll, ScrollbarAxis::Both))
     }
 }

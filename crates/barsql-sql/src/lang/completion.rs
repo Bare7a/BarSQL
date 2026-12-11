@@ -7,7 +7,7 @@ use super::catalog::{Catalog, TableBinding};
 use super::context::{Clause, CursorSlot, SqlCursor, StatementShape, analyze_cursor};
 use super::functions::{CallForm, FunctionDoc, KindMask};
 use super::query::{ParsedQuery, QueryTableRef, resolve_dot_completion};
-use super::quoting::{column_cache_key, format_sql_identifier, unquote_ident};
+use super::quoting::{column_cache_key, format_sql_identifier};
 use super::suggestions::{
     CompletionContext, CompletionItem, ItemKind, keyword_item, keywords_for_shape, rank, suggest_columns_for_table,
     suggest_columns_in_scope, suggest_cte_items, suggest_query_table_refs, suggest_schemas, suggest_tables,
@@ -152,11 +152,11 @@ pub fn bindings_needing_columns(before: &str, parsed: &ParsedQuery, catalog: Opt
     match &cursor.slot {
         CursorSlot::None | CursorSlot::Table { .. } | CursorSlot::Limit { .. } => {}
         CursorSlot::Dot { segments, .. } => {
-            if !is_virtual(&unquote_ident(&segments[0])) {
+            if !is_virtual(&segments[0]) {
                 match catalog {
                     // Full resolution handles schema.table.column and tables outside the FROM clause.
                     Some(catalog) => add(resolve_dot_completion(segments, parsed, catalog)),
-                    None => add(parsed.bindings.get(&unquote_ident(&segments[0]).to_lowercase()).cloned()),
+                    None => add(parsed.bindings.get(&segments[0].to_lowercase()).cloned()),
                 }
             }
         }
@@ -205,7 +205,7 @@ pub fn fk_join_items(ctx: &CompletionContext, query_tables: &[QueryTableRef]) ->
     let mut items = Vec::new();
     for (fi, from) in refs.iter().enumerate() {
         let Some(cols) = ctx.columns_by_table.get(&column_cache_key(&from.schema, &from.table)) else { continue };
-        for col in cols {
+        for col in cols.iter() {
             if col.foreign_table.is_empty() || col.foreign_column.is_empty() {
                 continue;
             }
@@ -255,7 +255,7 @@ fn in_scope_virtual_column_items(
 fn dot_items(ctx: &CompletionContext, segments: &[String], prefix: &str, parsed: &ParsedQuery) -> Vec<CompletionItem> {
     let prefix = prefix.to_lowercase();
     if segments.len() == 1 {
-        let name_lc = unquote_ident(&segments[0]).to_lowercase();
+        let name_lc = segments[0].to_lowercase();
         if let Some(cols) = parsed.virtual_columns.get(&name_lc) {
             return suggest_virtual_columns(cols, &prefix, ctx.driver(), &virtual_detail(ctx, parsed, &name_lc));
         }
@@ -264,9 +264,9 @@ fn dot_items(ctx: &CompletionContext, segments: &[String], prefix: &str, parsed:
         return suggest_columns_for_table(ctx, &binding, &prefix);
     }
     if segments.len() == 1 {
-        let schema = unquote_ident(&segments[0]);
-        if !ctx.catalog.tables_in_schema(&schema).is_empty() {
-            return suggest_tables(ctx, &prefix, Some(&schema));
+        let schema = &segments[0];
+        if !ctx.catalog.tables_in_schema(schema).is_empty() {
+            return suggest_tables(ctx, &prefix, Some(schema));
         }
     }
     Vec::new()

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use barsql_core::DriverType;
 
 use super::catalog::{Catalog, OrderedMap, TableBinding};
-use super::quoting::{is_alias_stop_word, unquote_ident};
+use super::quoting::is_alias_stop_word;
 use super::tokens::{Token, TokenKind, is_keyword, is_punct, next_code_token, prev_code_token, tokenize};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +77,79 @@ fn read_table_ref(tokens: &[Token], at: usize, allow_alias: bool) -> Option<RawR
         }
     }
     Some(RawRef { name1: at, name2, alias, last })
+}
+
+// A keyword like SET, ON or SELECT where a table name would go, as in `DO UPDATE SET`.
+fn is_table_name_start(tokens: &[Token], at: usize) -> bool {
+    let t = &tokens[at];
+    t.kind == TokenKind::Quoted || (t.kind == TokenKind::Ident && !is_alias_stop_word(&t.lower))
+}
+
+// The FROM of EXTRACT(YEAR FROM x), TRIM(BOTH ' ' FROM x) or SUBSTRING(x FROM 2): inside parens that
+// don't hold a statement.
+fn in_function_args(tokens: &[Token], at: usize) -> bool {
+    let mut depth = 0;
+    for o in (0..at).rev() {
+        let t = &tokens[o];
+        if t.is_punct(")") {
+            depth += 1;
+        } else if t.is_punct("(") {
+            if depth == 0 {
+                let first = next_code_token(tokens, Some(o)).map(|k| &tokens[k]);
+                return !first.is_some_and(|f| {
+                    f.is_punct("(")
+                        || ["select", "with", "values", "table", "delete", "update", "insert", "merge"]
+                            .iter()
+                            .any(|w| f.is_keyword(w))
+                });
+            }
+            depth -= 1;
+        }
+    }
+    false
+}
+
+fn statement_head<'t>(tokens: &'t [Token], at: usize) -> Option<&'t Token<'t>> {
+    let start = (0..at).rev().find(|&k| tokens[k].is_punct(";"));
+    next_code_token(tokens, start).filter(|&k| k <= at).map(|k| &tokens[k])
+}
+
+// UPDATE as an action rather than a statement: FOR UPDATE, ON UPDATE CASCADE, ON DUPLICATE KEY UPDATE,
+// triggers' BEFORE UPDATE OF and GRANT UPDATE.
+const NON_STATEMENT_UPDATE_PREV: [&str; 10] =
+    ["for", "on", "do", "key", "of", "or", "before", "after", "grant", "revoke"];
+
+// System catalogs and temporary tables that the loaded catalog never lists.
+fn is_builtin_table(name: &str, schema: Option<&str>) -> bool {
+    let name = name.to_lowercase();
+    let schema = schema.map(str::to_lowercase);
+    name.starts_with(['#', '@'])
+        || name.starts_with("pg_")
+        || name.starts_with("sqlite_")
+        || schema.as_deref().is_some_and(|s| {
+            ["information_schema", "pg_catalog", "sys", "mysql", "performance_schema", "system", "temp"].contains(&s)
+        })
+        || (schema.is_none() && name == "dual")
+}
+
+// A set-returning call like generate_series(1, 3) [AS] g[(n)]: the last token it consumed.
+fn function_source_end(tokens: &[Token], raw: &RawRef) -> Option<usize> {
+    if raw.alias.is_some() {
+        return None;
+    }
+    let open = next_code_token(tokens, Some(raw.last)).filter(|&o| tokens[o].is_punct("("))?;
+    let mut last = match_paren(tokens, open).unwrap_or(tokens.len() - 1);
+    let mut next = next_code_token(tokens, Some(last));
+    if next.is_some_and(|k| tokens[k].is_keyword("as")) {
+        next = next_code_token(tokens, next);
+    }
+    if let Some(alias) = next.filter(|&k| is_table_name_start(tokens, k)) {
+        last = alias;
+        if let Some(cols) = next_code_token(tokens, Some(alias)).filter(|&k| tokens[k].is_punct("(")) {
+            last = match_paren(tokens, cols).unwrap_or(tokens.len() - 1);
+        }
+    }
+    Some(last)
 }
 
 fn match_paren(tokens: &[Token], open: usize) -> Option<usize> {
@@ -232,7 +305,8 @@ fn parse_uncached(sql: &str, catalog: &Catalog) -> ParsedQuery {
             .filter(|a| !a.is_empty() && !is_alias_stop_word(&a.to_lowercase()));
         // A lone name matching a schema is a qualifier still being typed, like `FROM public.`, not a typo.
         let known = catalog.lookup_table(&name, schema_hint.as_deref()).is_some()
-            || (raw.name2.is_none() && catalog.has_schema_of_tables(&name.to_lowercase()));
+            || (raw.name2.is_none() && catalog.has_schema_of_tables(&name.to_lowercase()))
+            || is_builtin_table(&name, schema_hint.as_deref());
         query_tables.push(QueryTableRef {
             schema: binding.schema,
             table: binding.table,
@@ -252,13 +326,20 @@ fn parse_uncached(sql: &str, catalog: &Catalog) -> ParsedQuery {
         match t.lower.as_str() {
             "from" | "join" => {
                 // The FROM of `IS [NOT] DISTINCT FROM` is a comparison operator, not a table source.
-                if t.lower == "from" && is_keyword(prev_code_token(&tokens, i).map(|p| &tokens[p]), "distinct") {
+                if t.lower == "from"
+                    && (is_keyword(prev_code_token(&tokens, i).map(|p| &tokens[p]), "distinct")
+                        || in_function_args(&tokens, i)
+                        || is_keyword(statement_head(&tokens, i), "revoke"))
+                {
                     continue;
                 }
                 let join = t.lower == "join";
                 // FROM takes a comma list, JOIN a single ref.
                 let mut at = next_code_token(&tokens, Some(i));
                 loop {
+                    if at.is_some_and(|a| tokens[a].is_keyword("lateral")) {
+                        at = next_code_token(&tokens, at);
+                    }
                     if let Some(open) = at.filter(|&a| tokens[a].is_punct("(")) {
                         // Derived table `(SELECT ...) alias`. The main loop still walks the body for its
                         // inner refs.
@@ -287,20 +368,33 @@ fn parse_uncached(sql: &str, catalog: &Catalog) -> ParsedQuery {
                         at = next_code_token(&tokens, Some(comma));
                         continue;
                     }
-                    let Some(raw) = at.and_then(|a| read_table_ref(&tokens, a, true)) else { break };
-                    push_ref(&mut query_tables, t.start, &raw);
+                    let Some(a) = at.filter(|&a| is_table_name_start(&tokens, a)) else { break };
+                    let Some(raw) = read_table_ref(&tokens, a, true) else { break };
+                    let last = match function_source_end(&tokens, &raw) {
+                        Some(last) => last,
+                        None => {
+                            push_ref(&mut query_tables, t.start, &raw);
+                            raw.last
+                        }
+                    };
                     if join {
                         break;
                     }
-                    let Some(comma) = next_code_token(&tokens, Some(raw.last)).filter(|&c| tokens[c].is_punct(","))
-                    else {
+                    let Some(comma) = next_code_token(&tokens, Some(last)).filter(|&c| tokens[c].is_punct(",")) else {
                         break;
                     };
                     at = next_code_token(&tokens, Some(comma));
                 }
             }
             "update" => {
-                if let Some(raw) = next_code_token(&tokens, Some(i)).and_then(|a| read_table_ref(&tokens, a, true)) {
+                let prev = prev_code_token(&tokens, i).map(|p| &tokens[p]);
+                if prev.is_some_and(|p| p.is_punct(",") || NON_STATEMENT_UPDATE_PREV.iter().any(|w| p.is_keyword(w))) {
+                    continue;
+                }
+                if let Some(raw) = next_code_token(&tokens, Some(i))
+                    .filter(|&a| is_table_name_start(&tokens, a))
+                    .and_then(|a| read_table_ref(&tokens, a, true))
+                {
                     push_ref(&mut query_tables, t.start, &raw);
                 }
             }
@@ -361,11 +455,10 @@ pub fn resolve_qualifier_to_table(qualifier: &str, parsed: &ParsedQuery, catalog
     Some(catalog.resolve_table_name(qualifier, None))
 }
 
-// `segments` are raw tokens before the dot, either [qualifier] or [schema, table].
+// `segments` are the unquoted names before the dot, either [qualifier] or [schema, table].
 pub fn resolve_dot_completion(segments: &[String], parsed: &ParsedQuery, catalog: &Catalog) -> Option<TableBinding> {
     if segments.len() == 2 {
-        let (schema, table) = (unquote_ident(&segments[0]), unquote_ident(&segments[1]));
-        return Some(catalog.resolve_table_name(&table, Some(&schema)));
+        return Some(catalog.resolve_table_name(&segments[1], Some(&segments[0])));
     }
-    resolve_qualifier_to_table(&unquote_ident(segments.first()?), parsed, catalog)
+    resolve_qualifier_to_table(segments.first()?, parsed, catalog)
 }

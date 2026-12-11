@@ -110,6 +110,27 @@ fn a_csv_previews_then_loads_into_a_new_table(cx: &mut TestAppContext) {
     );
 }
 
+// The workspace hears which table rows landed in, so a tab already showing it reloads.
+#[gpui_kit::test]
+fn rows_landing_name_their_table_to_the_workspace(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let heard = Rc::new(RefCell::new(Vec::new()));
+    let sink = heard.clone();
+    cx.update(|cx| {
+        cx.set_global(super::TableImported(Rc::new(
+            move |id: &str, schema: &str, table: &str, _: &mut gpui_kit::App| {
+                sink.borrow_mut().push((id.to_string(), schema.to_string(), table.to_string()))
+            },
+        )))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(&dir, "crew.csv", "name\nann\n");
+    let (f, cx) = open(&env, cx);
+    choose(&f, cx, &path);
+    run(&f, cx);
+    assert_eq!(*heard.borrow(), [(env.connection.id.clone(), "main".to_string(), "crew".to_string())]);
+}
+
 #[gpui_kit::test]
 fn a_json_file_loads_its_nested_values_into_a_json_column(cx: &mut TestAppContext) {
     let env = Env::new(cx);
@@ -264,6 +285,90 @@ fn a_file_dropped_on_the_dialog_is_chosen(cx: &mut TestAppContext) {
     assert_eq!(f.dialog.read_with(cx, |d, _| d.path.clone()), path.display().to_string());
 }
 
+fn imports_running(cx: &mut VisualTestContext) -> usize {
+    cx.update(|_, cx| cx.try_global::<crate::workspace::RunningImports>().map_or(0, |running| running.0))
+}
+
+// The workspace asks before quitting while the count is above 0.
+#[gpui_kit::test]
+fn a_running_import_is_counted_until_it_ends_however_it_ends(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let (good, clash) = (file(&dir, "fresh.csv", "id\n1\n"), file(&dir, "things.csv", "id,name\n1,ann\n"));
+    let (f, cx) = open(&env, cx);
+    let start = |f: &Fixture, cx: &mut VisualTestContext| {
+        f.dialog.update_in(cx, |dialog, window, cx| dialog.run(window, cx));
+        assert_eq!(imports_running(cx), 1);
+    };
+    let ended = |f: &Fixture, cx: &mut VisualTestContext| {
+        settle(cx, |cx| f.dialog.read_with(cx, |d, _| d.running.is_none()));
+        assert_eq!(imports_running(cx), 0);
+    };
+    // Finished.
+    choose(&f, cx, &good);
+    start(&f, cx);
+    ended(&f, cx);
+    // Failed: the new table already exists.
+    choose(&f, cx, &clash);
+    start(&f, cx);
+    ended(&f, cx);
+    assert!(f.dialog.read_with(cx, |d, _| d.error.is_some()));
+    // Stopped.
+    choose(&f, cx, &good);
+    start(&f, cx);
+    f.dialog.update_in(cx, |dialog, window, cx| dialog.dismiss(window, cx));
+    ended(&f, cx);
+    // Dropped mid-import.
+    let hooks = Hooks { imported: Rc::new(|_| ()), open: Rc::new(|_, _, _, _| ()) };
+    let connection = env.connection.clone();
+    let dropped = cx.update(|window, cx| {
+        cx.new(|cx| ImportDialog::new(connection, "main".into(), vec![], None, hooks, window, cx))
+    });
+    let path = good.display().to_string();
+    dropped.update_in(cx, |dialog, window, cx| dialog.choose(path, window, cx));
+    settle(cx, |cx| dropped.read_with(cx, |d, _| !d.previewing && d.preview.is_some()));
+    dropped.update_in(cx, |dialog, window, cx| dialog.run(window, cx));
+    assert_eq!(imports_running(cx), 1);
+    let weak = dropped.downgrade();
+    drop(dropped);
+    // Releases happen when effects flush.
+    cx.update(|_, _| ());
+    cx.run_until_parked();
+    assert!(weak.upgrade().is_none(), "the dialog is gone");
+    assert_eq!(imports_running(cx), 0);
+}
+
+#[gpui_kit::test]
+fn a_draw_keeps_the_table_list_it_has(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (f, cx) = open(&env, cx);
+    f.dialog.update(cx, |dialog, _| dialog.target = Target::Existing);
+    draw(cx);
+    let before = f.dialog.read_with(cx, |d, _| d.tables.clone());
+    draw(cx);
+    let after = f.dialog.read_with(cx, |d, _| d.tables.clone());
+    assert!(Rc::ptr_eq(&before, &after), "{before:?} {after:?}");
+    assert_eq!(*after, ["things"]);
+}
+
+#[gpui_kit::test]
+fn a_file_picked_after_an_import_started_is_ignored(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let (first, later) = (file(&dir, "first.csv", "id\n1\n"), file(&dir, "later.csv", "id\n2\n"));
+    let (f, cx) = open(&env, cx);
+    choose(&f, cx, &first);
+    f.dialog.update(cx, |dialog, _| dialog.step = Step::Import);
+    cx.update(|_, cx| cx.set_global(crate::file_dialogs::Stub(Some(later))));
+    f.dialog.update_in(cx, |dialog, window, cx| {
+        dialog.pick(window, cx);
+        dialog.running = Some(gpui_kit::Task::ready(()));
+    });
+    cx.run_until_parked();
+    let (path, step) = f.dialog.read_with(cx, |d, _| (d.path.clone(), d.step));
+    assert_eq!((path, step), (first.display().to_string(), Step::Import));
+}
+
 #[gpui_kit::test]
 fn open_table_opens_the_table_the_rows_went_into(cx: &mut TestAppContext) {
     let env = Env::new(cx);
@@ -344,6 +449,108 @@ fn ticking_a_run_option_keeps_the_mapping(cx: &mut TestAppContext) {
     settle(cx, |cx| f.dialog.read_with(cx, |d, _| !d.previewing));
     let mapped = f.dialog.read_with(cx, |d, cx| (d.stop_on_error, d.mapping_values(cx)));
     assert_eq!(mapped, (true, vec!["id".to_string(), String::new()]));
+}
+
+// Options that read the file the same way keep the columns as mapped and typed. NULL text doesn't read it at all.
+#[gpui_kit::test]
+fn preview_options_keep_the_mapping_when_the_columns_stay(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(&dir, "people.csv", "id,name\n1, ann\n");
+    let (f, cx) = open(&env, cx);
+    choose(&f, cx, &path);
+    f.dialog.update_in(cx, |dialog, window, cx| {
+        dialog.mapping[1].update(cx, |input, cx| input.set_value("", window, cx));
+        dialog.column_types[0] = "text".into();
+    });
+    let typed =
+        |cx: &mut VisualTestContext| f.dialog.read_with(cx, |d, cx| (d.mapping_values(cx), d.column_types.clone()));
+    let want = (vec!["id".to_string(), String::new()], vec!["text".to_string(), "text".to_string()]);
+    assert_eq!(typed(cx), want);
+    // Emptied, so a re-read would show by filling them again.
+    f.dialog.update_in(cx, |dialog, window, cx| {
+        dialog.preview.as_mut().unwrap().rows.clear();
+        dialog.null_literal.update(cx, |input, cx| input.replace_all("NA", window, cx));
+    });
+    cx.executor().advance_clock(super::PREVIEW_DEBOUNCE * 2);
+    settle(cx, |cx| f.dialog.read_with(cx, |d, _| !d.previewing));
+    assert!(f.dialog.read_with(cx, |d, _| d.preview.as_ref().unwrap().rows.is_empty()), "NULL text reads nothing");
+    f.dialog.update_in(cx, |dialog, window, cx| {
+        dialog.trim_space = true;
+        dialog.schedule_preview(window, cx);
+    });
+    cx.executor().advance_clock(super::PREVIEW_DEBOUNCE * 2);
+    settle(cx, |cx| {
+        f.dialog.read_with(cx, |d, _| !d.previewing && d.preview.as_ref().is_some_and(|p| p.rows[0][1] == "ann"))
+    });
+    assert_eq!(typed(cx), want);
+}
+
+// A failed import stays open on Enter: its steps can still be fixed and the import run again.
+#[gpui_kit::test]
+fn enter_after_a_failed_import_walks_the_steps(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(&dir, "things.csv", "id,name\n1,ann\n");
+    let (f, cx) = open(&env, cx);
+    choose(&f, cx, &path);
+    f.dialog.update_in(cx, |dialog, window, cx| dialog.run(window, cx));
+    settle(cx, |cx| f.dialog.read_with(cx, |d, _| d.running.is_none() && d.error.is_some()));
+    f.dialog.update(cx, |dialog, cx| dialog.go(Step::File, cx));
+    assert_eq!(f.dialog.read_with(cx, |d, _| d.error.clone()), None, "moving on clears the error");
+    enter(&f, cx);
+    assert_eq!(step(&f, cx), Step::Preview);
+}
+
+// The rows that landed before an error are counted, and the tree catches up with them.
+#[gpui_kit::test]
+fn a_failed_import_says_what_landed_before_the_error(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (f, cx) = open(&env, cx);
+    f.dialog.update(cx, |dialog, cx| {
+        dialog.step = Step::Import;
+        let partial = ImportResult { inserted: 500, ..Default::default() };
+        let done =
+            ImportDone { error: "UNIQUE constraint failed".into(), partial: Some(partial), ..Default::default() };
+        dialog.apply(ImportEvent::Done(done), cx);
+    });
+    assert_eq!(f.imported.get(), 1);
+    draw(cx);
+    assert!(cx.debug_bounds("import-partial").is_some());
+    let landed = f.dialog.read_with(cx, |d, cx| d.landed(d.partial.as_ref().unwrap(), cx));
+    assert_eq!(landed.as_ref(), "500 rows were imported before the error.");
+    let nothing =
+        ImportDone { error: "no such table".into(), partial: Some(ImportResult::default()), ..Default::default() };
+    f.dialog.update(cx, |dialog, cx| dialog.apply(ImportEvent::Done(nothing), cx));
+    assert_eq!(f.imported.get(), 1, "nothing landed, so nothing to reload");
+}
+
+// Another file starts without the delete, which would empty what the last file loaded.
+#[gpui_kit::test]
+fn another_file_doesnt_delete_the_rows_first(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    for sql in ["CREATE TABLE crew (id INTEGER, name TEXT)", "INSERT INTO crew VALUES (1, 'old')"] {
+        env.runtime.block_on(env.bar.execute_query(&env.connection.id, sql)).unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (f, cx) = open(&env, cx);
+    f.dialog.update_in(cx, |dialog, window, cx| {
+        dialog.set_target(Target::Existing, window, cx);
+        dialog.set_existing("crew".into(), window, cx);
+        dialog.truncate = true;
+    });
+    choose(&f, cx, &file(&dir, "january.csv", "id,name\n2,jan\n"));
+    assert_eq!(run(&f, cx).inserted, 1);
+    f.dialog.update_in(cx, |dialog, window, cx| dialog.again(window, cx));
+    assert!(!f.dialog.read_with(cx, |d, _| d.truncate));
+    choose(&f, cx, &file(&dir, "february.csv", "id,name\n3,feb\n"));
+    assert_eq!(run(&f, cx).inserted, 1);
+    assert_eq!(query(&env, "SELECT count(*) FROM crew")[0][0], Value::Int(2));
+    f.dialog.update_in(cx, |dialog, window, cx| {
+        dialog.truncate = true;
+        dialog.set_existing("things".into(), window, cx);
+    });
+    assert!(!f.dialog.read_with(cx, |d, _| d.truncate), "a new target starts without the delete");
 }
 
 // What a column's sampled values look like against the type of the column they load into.

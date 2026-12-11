@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::input::{InputBaseState, InputModeKind};
-use gpui_kit::component::input::{CompletionProvider, InputEvent};
+use gpui_kit::component::input::{CompletionProvider, EditorMode, EditorState, InputEvent};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme, Icon, Rope, RopeExt, Theme, h_flex};
@@ -15,7 +15,7 @@ use lsp_types::{
 };
 
 use crate::scrollbars::HoverScrollbar as _;
-use crate::sql_language::{continues_word, word_start};
+use crate::sql_language::continues_word;
 use crate::tokens::RADIUS;
 use crate::{form, theme};
 
@@ -59,7 +59,7 @@ pub fn init(cx: &mut App) {
 }
 
 // A key the list doesn't use, or one that arrives after it closed, goes on to the editor's own binding.
-fn when_open<M: InputModeKind>(
+fn when_open<M: RangeEdit>(
     completion: &Entity<Completion<M>>,
     window: &mut Window,
     cx: &mut App,
@@ -70,7 +70,7 @@ fn when_open<M: InputModeKind>(
     }
 }
 
-pub fn handlers<E: InteractiveElement, M: InputModeKind>(el: E, completion: &Entity<Completion<M>>) -> E {
+pub fn handlers<E: InteractiveElement, M: RangeEdit>(el: E, completion: &Entity<Completion<M>>) -> E {
     let on = || completion.clone();
     let step = |by: isize| {
         let completion = on();
@@ -135,6 +135,29 @@ pub fn handlers<E: InteractiveElement, M: InputModeKind>(el: E, completion: &Ent
     })
 }
 
+// Only the code editor can replace a range without selecting it first, which undo would bring back.
+pub trait RangeEdit: InputModeKind {
+    fn replace_range(
+        state: &mut InputBaseState<Self>,
+        range: Range<usize>,
+        new: String,
+        window: &mut Window,
+        cx: &mut Context<InputBaseState<Self>>,
+    );
+}
+
+impl RangeEdit for EditorMode {
+    fn replace_range(
+        state: &mut EditorState,
+        range: Range<usize>,
+        new: String,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        crate::editor_commands::replace_range(state, range, new, window, cx);
+    }
+}
+
 struct Suggestion {
     item: CompletionItem,
     matched: Vec<Range<usize>>,
@@ -147,7 +170,7 @@ pub struct Completion<M: InputModeKind> {
     selected: usize,
     start: usize,
     open: bool,
-    text: String,
+    text: Rope,
     // The caret after the last edit. Moving it any other way closes the list.
     cursor: usize,
     shown_at: usize,
@@ -163,7 +186,7 @@ pub struct Completion<M: InputModeKind> {
     _subscriptions: Vec<Subscription>,
 }
 
-impl<M: InputModeKind> Completion<M> {
+impl<M: RangeEdit> Completion<M> {
     pub fn new(
         editor: Entity<InputBaseState<M>>,
         provider: Option<Rc<dyn CompletionProvider>>,
@@ -187,7 +210,7 @@ impl<M: InputModeKind> Completion<M> {
         ];
         let (text, cursor) = {
             let state = editor.read(cx);
-            (state.value().to_string(), state.cursor())
+            (state.text().clone(), state.cursor())
         };
         Self {
             editor,
@@ -239,9 +262,9 @@ impl<M: InputModeKind> Completion<M> {
     fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (text, cursor, focused) = {
             let state = self.editor.read(cx);
-            (state.value().to_string(), state.cursor(), state.focus_handle(cx).is_focused(window))
+            (state.text().clone(), state.cursor(), state.focus_handle(cx).is_focused(window))
         };
-        if text == self.text && cursor == self.cursor {
+        if cursor == self.cursor && text == self.text {
             return;
         }
         // Written from elsewhere, like a builder tab's canvas, so not typed.
@@ -257,19 +280,21 @@ impl<M: InputModeKind> Completion<M> {
             } else {
                 removed > 0 && (self.cursor == cursor + removed || self.cursor == cursor)
             };
-        let typed = (grown > 0).then(|| text.get(cursor.saturating_sub(grown)..cursor)).flatten();
-        let single = typed.and_then(|typed| {
+        let from = cursor.saturating_sub(grown);
+        let typed = (grown > 0 && cursor <= text.len() && text.is_char_boundary(from))
+            .then(|| text.slice(from..cursor).to_string());
+        let single = typed.as_deref().and_then(|typed| {
             let mut chars = typed.chars();
             chars.next().filter(|_| chars.next().is_none())
         });
-        let refresh = match typed {
+        let refresh = match &typed {
             Some(typed) => {
                 self.provider.as_ref().is_some_and(|provider| provider.is_completion_trigger(cursor, typed, cx))
                     || (was_open && single.is_some_and(continues_word))
             }
             None if removed > 0 => {
-                let start = word_start(&text, cursor);
-                let in_word = start < cursor || text[..cursor].ends_with('.');
+                let (start, after_dot) = word_before(&text, cursor);
+                let in_word = start < cursor || after_dot;
                 in_word && (was_open || self.no_match == Some(start))
             }
             None => false,
@@ -297,12 +322,12 @@ impl<M: InputModeKind> Completion<M> {
         self.invoked |= invoked;
         let (text, cursor) = {
             let state = self.editor.read(cx);
-            (state.value().to_string(), state.cursor())
+            (state.text().clone(), state.cursor())
         };
         let trigger_kind =
             if invoked { CompletionTriggerKind::INVOKED } else { CompletionTriggerKind::TRIGGER_CHARACTER };
         let context = CompletionContext { trigger_kind, trigger_character: typed.map(String::from) };
-        let task = provider.completions(&Rope::from(text.as_str()), cursor, context, window, cx);
+        let task = provider.completions(&text, cursor, context, window, cx);
         self.request = cx.spawn(async move |this, cx| {
             let items = match task.await {
                 Ok(CompletionResponse::Array(items)) => items,
@@ -313,13 +338,13 @@ impl<M: InputModeKind> Completion<M> {
         });
     }
 
-    fn show(&mut self, text: &str, cursor: usize, items: Vec<CompletionItem>, cx: &mut Context<Self>) {
+    fn show(&mut self, text: &Rope, cursor: usize, items: Vec<CompletionItem>, cx: &mut Context<Self>) {
         let state = self.editor.read(cx);
-        if state.value().as_ref() != text || state.cursor() != cursor {
+        if state.cursor() != cursor || state.text() != text {
             return;
         }
-        let start = word_start(text, cursor);
-        let word = &text[start..cursor];
+        let start = word_before(text, cursor).0;
+        let word = &text.slice(start..cursor).to_string();
         let mut ranked: Vec<(u8, usize, Suggestion)> = items
             .into_iter()
             .enumerate()
@@ -336,7 +361,7 @@ impl<M: InputModeKind> Completion<M> {
         self.no_match = (!self.open && start < cursor).then_some(start);
         self.picked = false;
         self.invoked &= self.open;
-        self.text = text.to_string();
+        self.text = text.clone();
         self.cursor = cursor;
         self.shown_at = cursor;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -373,8 +398,8 @@ impl<M: InputModeKind> Completion<M> {
     fn replacement(&self, ix: usize, cx: &App) -> Option<(Range<usize>, String, usize)> {
         let item = &self.items.get(ix)?.item;
         let state = self.editor.read(cx);
-        let (text, cursor) = (state.value(), state.cursor());
-        let (range, new_text) = edit(item, self.start.min(cursor)..cursor, &text);
+        let cursor = state.cursor();
+        let (range, new_text) = edit(item, self.start.min(cursor)..cursor, state.text());
         // Items a key behind end where they were asked for, so the word now runs to the caret.
         let range = range.start.min(cursor)..if range.end == self.shown_at { cursor } else { range.end };
         let (new_text, caret) = if item.insert_text_format == Some(InsertTextFormat::SNIPPET) {
@@ -391,8 +416,7 @@ impl<M: InputModeKind> Completion<M> {
         self.hide(cx);
         let at = range.start + caret;
         self.editor.update(cx, |state, cx| {
-            state.set_selected_range(range, cx);
-            state.replace(new_text, window, cx);
+            M::replace_range(state, range, new_text, window, cx);
             state.set_selected_range(at..at, cx);
         });
         self.sync(cx);
@@ -401,7 +425,7 @@ impl<M: InputModeKind> Completion<M> {
     // After an edit of the list's own, so the change it causes doesn't read as typing.
     fn sync(&mut self, cx: &App) {
         let state = self.editor.read(cx);
-        (self.text, self.cursor) = (state.value().to_string(), state.cursor());
+        (self.text, self.cursor) = (state.text().clone(), state.cursor());
     }
 
     fn row(&self, ix: usize, metrics: &Metrics, cx: &mut Context<Self>) -> AnyElement {
@@ -550,6 +574,20 @@ fn fuzzy(label: &str, word: &str) -> Option<(u8, Vec<Range<usize>>)> {
     })
 }
 
+// `word_start` read off the rope without copying it, and whether a `.` comes right before `cursor`.
+fn word_before(text: &Rope, cursor: usize) -> (usize, bool) {
+    let mut chars = text.chars_at(cursor);
+    let (mut start, mut after_dot) = (cursor, false);
+    while let Some(c) = chars.prev() {
+        after_dot |= start == cursor && c == '.';
+        if !continues_word(c) {
+            break;
+        }
+        start -= c.len_utf8();
+    }
+    (start, after_dot)
+}
+
 // Only the final tab stop, `$0`, which marks the caret. `\$`, `\\` and `\}` are escapes. The caret is a byte
 // offset into the expanded text, at its end when there's no `$0`.
 fn expand_snippet(snippet: &str) -> (String, usize) {
@@ -572,8 +610,7 @@ fn expand_snippet(snippet: &str) -> (String, usize) {
 
 // Matches how GPUI Kit's editor applies a completion. Text edit first, else insert text at the caret, else the
 // label over the word typed so far.
-fn edit(item: &CompletionItem, word: Range<usize>, text: &str) -> (Range<usize>, String) {
-    let rope = Rope::from(text);
+fn edit(item: &CompletionItem, word: Range<usize>, rope: &Rope) -> (Range<usize>, String) {
     let span = |range: &lsp_types::Range| rope.position_to_offset(&range.start)..rope.position_to_offset(&range.end);
     match (&item.text_edit, &item.insert_text) {
         (Some(CompletionTextEdit::Edit(edit)), _) => (span(&edit.range), edit.new_text.clone()),
@@ -583,7 +620,7 @@ fn edit(item: &CompletionItem, word: Range<usize>, text: &str) -> (Range<usize>,
     }
 }
 
-impl<M: InputModeKind> Render for Completion<M> {
+impl<M: RangeEdit> Render for Completion<M> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.is_open(cx) {
             return div().absolute().into_any_element();
@@ -697,7 +734,7 @@ impl<M: InputModeKind> Element for AtCursor<M> {
     }
 }
 
-impl<M: InputModeKind> Completion<M> {
+impl<M: RangeEdit> Completion<M> {
     // For BARSQL_SNAPSHOT_PANEL=suggest=<text>. Types the text, then asks for suggestions as Ctrl+Space does.
     pub fn preview(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.editor.update(cx, |state, cx| {
@@ -722,7 +759,7 @@ pub(crate) fn take_placements() -> Vec<Pixels> {
 }
 
 #[cfg(test)]
-impl<M: InputModeKind> Completion<M> {
+impl<M: RangeEdit> Completion<M> {
     pub(crate) fn labels(&self, cx: &App) -> Vec<String> {
         if self.is_open(cx) {
             self.items.iter().map(|suggestion| suggestion.item.label.clone()).collect()
@@ -741,7 +778,17 @@ mod tests {
     use gpui_kit::component::{Theme, ThemeMode};
     use lsp_types::CompletionItemKind;
 
-    use super::{expand_snippet, fuzzy, kind_icon, match_style, palette};
+    use super::{expand_snippet, fuzzy, kind_icon, match_style, palette, word_before};
+
+    #[test]
+    fn the_word_before_the_caret_matches_word_start() {
+        for (text, at) in [("SELECT us", 9), ("SELECT u.na", 11), ("SELECT naïve", 13), ("SELECT ", 7), ("", 0)] {
+            let rope = gpui_kit::component::Rope::from(text);
+            let after_dot = text[..at].ends_with('.');
+            assert_eq!(word_before(&rope, at), (crate::sql_language::word_start(text, at), after_dot), "{text}");
+        }
+        assert_eq!(word_before(&gpui_kit::component::Rope::from("a.b."), 4), (4, true));
+    }
 
     #[test]
     fn matched_letters_keep_the_rows_font() {

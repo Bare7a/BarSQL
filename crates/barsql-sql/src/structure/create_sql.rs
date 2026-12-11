@@ -58,6 +58,18 @@ pub fn names_in(sql: &str) -> HashSet<String> {
     names.map(|t| t.ident_text().to_lowercase()).collect()
 }
 
+// Drops `--` comments, which would swallow whatever is joined after them on the same line.
+pub fn without_line_comments(text: &str) -> String {
+    let tokens = tokenize(text, Some(&DriverType::Sqlite));
+    let (mut out, mut at) = (String::new(), 0);
+    for token in tokens.iter().filter(|t| t.kind == TokenKind::Comment && t.text.starts_with("--")) {
+        out.push_str(&text[at..token.start]);
+        at = token.end;
+    }
+    out.push_str(&text[at..]);
+    out.trim().to_string()
+}
+
 // What the first top-level parentheses hold, like a generated column's expression.
 pub fn paren_body(text: &str) -> Option<&str> {
     let tokens = tokenize(text, Some(&DriverType::Sqlite));
@@ -147,6 +159,15 @@ mod tests {
     fn names_in_lists_identifiers_but_not_strings() {
         let names = names_in("SELECT \"Nick\" FROM e2e_people WHERE note = 'e2e_orgs'");
         assert!(names.contains("nick") && names.contains("e2e_people") && !names.contains("e2e_orgs"), "{names:?}");
+    }
+
+    #[test]
+    fn line_comments_go_but_strings_and_names_keep_their_dashes() {
+        assert_eq!(without_line_comments("created_at TEXT -- when created"), "created_at TEXT");
+        assert_eq!(without_line_comments("-- lead\n  id INTEGER"), "id INTEGER");
+        assert_eq!(without_line_comments("UNIQUE -- why\n  CHECK (a > 0)"), "UNIQUE \n  CHECK (a > 0)");
+        let kept = "note TEXT DEFAULT '-- not a comment' /* block */ COLLATE \"a--b\"";
+        assert_eq!(without_line_comments(kept), kept);
     }
 
     #[test]

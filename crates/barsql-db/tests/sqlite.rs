@@ -92,9 +92,70 @@ async fn read_only_sets_query_only_and_paths_drop_their_query() {
         let res = engine.session().await.unwrap().buffered("PRAGMA query_only", &Cancel::new()).await.unwrap();
         assert_eq!(res.text(0, 0), Some(want), "read_only={read_only}");
     }
-    let mut cfg = config(std::path::Path::new("/tmp/db.sqlite"), false);
+    let mut cfg = config(std::path::Path::new("FILE:/tmp/db.sqlite"), false);
     cfg.file_path.push_str("?mode=ro&_pragma=journal_mode(MEMORY)");
-    assert_eq!(SqliteConnectOptions::from_config(&cfg).path, std::path::PathBuf::from("/tmp/db.sqlite"));
+    assert_eq!(SqliteConnectOptions::from_config(&cfg).path, std::path::PathBuf::from("FILE:/tmp/db.sqlite"));
+    for plain in ["/data/what?.db", r"\\?\C:\data\db.sqlite"] {
+        let cfg = config(std::path::Path::new(plain), false);
+        assert_eq!(SqliteConnectOptions::from_config(&cfg).path, std::path::PathBuf::from(plain));
+    }
+}
+
+#[tokio::test]
+async fn only_a_writable_connection_creates_the_file_and_a_non_database_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("typo.db");
+    assert!(Engine::test(&config(&missing, true)).await.is_err());
+    assert!(!missing.exists(), "read-only made no file");
+    Engine::test(&config(&missing, false)).await.expect("a new database");
+    assert!(missing.exists());
+    let text = dir.path().join("notes.txt");
+    std::fs::write(&text, "these are not the pages of a database, just some text that is long enough").unwrap();
+    for read_only in [false, true] {
+        let err = Engine::test(&config(&text, read_only)).await.expect_err("not a database");
+        assert!(err.message.starts_with("file is not a database"), "{}", err.message);
+    }
+}
+
+#[tokio::test]
+async fn only_sqlites_own_tables_are_hidden() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(&dir.path().join("names.db"), false).await;
+    for name in ["sqlitex", "sqlite3_stats", "SQLiteCache"] {
+        exec(&engine, &format!("CREATE TABLE {name} (id INTEGER)")).await;
+    }
+    exec(&engine, "CREATE TABLE seq (id INTEGER PRIMARY KEY AUTOINCREMENT)").await;
+    exec(&engine, "INSERT INTO seq DEFAULT VALUES").await;
+    exec(&engine, "ANALYZE").await;
+    let names: Vec<String> = engine.list_tables("main").await.unwrap().into_iter().map(|t| t.name).collect();
+    assert_eq!(names, ["SQLiteCache", "seq", "sqlite3_stats", "sqlitex"]);
+}
+
+#[tokio::test]
+async fn a_column_named_in_another_encoding_still_browses() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("latin1.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let sql = b"CREATE TABLE t (\"caf\xe9\" T\xe9XT); INSERT INTO t VALUES ('x');\0";
+    // SAFETY: a live handle and a NUL-terminated script.
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_exec(
+            conn.handle(),
+            sql.as_ptr().cast(),
+            None,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, rusqlite::ffi::SQLITE_OK);
+    drop(conn);
+    let engine = engine(&path, false).await;
+    let res = engine.session().await.unwrap().buffered("SELECT * FROM t", &Cancel::new()).await.unwrap();
+    let column = &res.columns[0];
+    assert_eq!(
+        (column.name.as_str(), column.type_name.as_str(), res.text(0, 0)),
+        ("caf\u{fffd}", "T\u{fffd}XT", Some("x"))
+    );
 }
 
 #[tokio::test]
@@ -356,6 +417,78 @@ async fn a_cancelled_stream_or_buffered_read_stops() {
     assert_eq!(after.text(0, 0), Some("3000"), "the session keeps working");
 }
 
+// The index list keeps SQLite's order, the structure editor sorts by name; both read one grouping.
+#[tokio::test]
+async fn indexes_and_foreign_keys_read_alike_everywhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(&dir.path().join("ix.db"), false).await;
+    for sql in [
+        "CREATE TABLE p (a INTEGER, b INTEGER, PRIMARY KEY (a, b))",
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, x INTEGER, y INTEGER, n TEXT UNIQUE, \
+         FOREIGN KEY (x, y) REFERENCES p (a, b) ON DELETE CASCADE, FOREIGN KEY (id) REFERENCES p)",
+        "CREATE INDEX b_ix ON c (y, x)",
+        "CREATE INDEX a_ix ON c (lower(n))",
+        "CREATE INDEX c_ix ON c (x) WHERE x > 0",
+    ] {
+        exec(&engine, sql).await;
+    }
+    let listed = engine
+        .session()
+        .await
+        .unwrap()
+        .buffered("SELECT name FROM pragma_index_list('c') ORDER BY seq", &Cancel::new())
+        .await
+        .unwrap();
+    let pragma_order: Vec<String> = (0..listed.rows()).map(|i| listed.text(i, 0).unwrap().to_string()).collect();
+    let indexes = engine.list_indexes("main", "c").await.unwrap();
+    let names: Vec<&str> = indexes.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, pragma_order);
+    let b = indexes.iter().find(|i| i.name == "b_ix").unwrap();
+    assert_eq!(b.columns, ["y", "x"]);
+    assert!(indexes.iter().find(|i| i.name == "a_ix").unwrap().columns.is_empty());
+
+    let structure = engine.table_structure("main", "c").await.unwrap();
+    let named: Vec<(&str, &str, bool)> =
+        structure.indexes.iter().map(|i| (i.name.as_str(), i.definition.as_str(), i.constraint)).collect();
+    assert_eq!(
+        named,
+        [
+            ("a_ix", "CREATE INDEX a_ix ON c (lower(n))", false),
+            ("b_ix", "", false),
+            ("c_ix", "CREATE INDEX c_ix ON c (x) WHERE x > 0", false),
+            ("sqlite_autoindex_c_1", "", true),
+        ]
+    );
+    let keys: Vec<(&str, &[String], &[String])> =
+        structure.foreign_keys.iter().map(|k| (k.ref_table.as_str(), &k.columns[..], &k.ref_columns[..])).collect();
+    assert_eq!(keys.len(), 2);
+    let constraints = engine.list_constraints("main", "c").await.unwrap();
+    let fks: Vec<(&str, &[String], &[String])> = constraints
+        .iter()
+        .filter(|c| c.kind == "FOREIGN KEY")
+        .map(|c| (c.ref_table.as_str(), &c.columns[..], &c.ref_columns[..]))
+        .collect();
+    assert_eq!(fks, keys);
+    assert!(keys.contains(&("p", &["x".to_string(), "y".to_string()][..], &["a".to_string(), "b".to_string()][..])));
+    assert!(keys.contains(&("p", &["id".to_string()][..], &[][..])));
+    let cascade = structure.foreign_keys.iter().find(|k| k.columns.len() == 2).unwrap();
+    assert_eq!(cascade.on_delete, barsql_core::RefAction::Cascade);
+}
+
+#[tokio::test]
+async fn a_streamed_page_gives_the_connection_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = seeded(&dir).await;
+    let mut held = engine.session().await.unwrap();
+    let (tx, _rx) = async_channel::unbounded();
+    held.stream("SELECT * FROM t LIMIT 10", &tx, &Cancel::new()).await.unwrap();
+    let mut other = engine.session().await.unwrap();
+    let count = tokio::time::timeout(std::time::Duration::from_secs(5), other.buffered("SELECT 1", &Cancel::new()))
+        .await
+        .expect("the first session no longer holds the file's connection");
+    assert_eq!(count.unwrap().text(0, 0), Some("1"));
+}
+
 #[tokio::test]
 async fn a_long_statement_stops_when_cancelled_mid_run() {
     let dir = tempfile::tempdir().unwrap();
@@ -474,4 +607,50 @@ async fn a_check_step_with_rows_fails_the_plan() {
     let mut session = engine.session().await.unwrap();
     let steps = [Step { sql: "SELECT 1".into(), expect_no_rows: true }];
     assert!(barsql_db::structure::apply(&mut session, &steps, &Cancel::new()).await.is_err());
+}
+
+// The grid keys an edit by the value it shows.
+#[tokio::test]
+async fn rows_keyed_by_a_date_or_a_text_blob_edit_by_what_the_grid_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(&dir.path().join("keys.db"), false).await;
+    exec(&engine, "CREATE TABLE days (k DATE PRIMARY KEY, note TEXT)").await;
+    exec(&engine, "INSERT INTO days VALUES ('2024-02-29', 'a')").await;
+    exec(&engine, "CREATE TABLE docs (k BLOB PRIMARY KEY, note TEXT)").await;
+    exec(&engine, "INSERT INTO docs VALUES (CAST('{\"a\":1}' AS BLOB), 'a')").await;
+    let mut session = engine.session().await.unwrap();
+    for (table, display) in [("days", "2024-02-29"), ("docs", "\\x7b2261223a317d")] {
+        let shown = session.buffered(&format!("SELECT k FROM {table}"), &Cancel::new()).await.unwrap();
+        assert_eq!(shown.text(0, 0), Some(display));
+        let update = RowUpdate {
+            schema: "main".into(),
+            table: table.into(),
+            primary_key: row(&[("k", Value::from(display))]),
+            changes: row(&[("note", Value::from("b"))]),
+        };
+        engine.update_row(&update).await.unwrap_or_else(|e| panic!("{table}: {e:?}"));
+    }
+    let docs = session.buffered("SELECT typeof(k), note FROM docs", &Cancel::new()).await.unwrap();
+    assert_eq!((docs.text(0, 0), docs.text(0, 1)), (Some("blob"), Some("b")));
+}
+
+#[tokio::test]
+async fn a_later_table_page_reuses_the_columns_already_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine(&dir.path().join("pages.db"), false).await;
+    exec(&engine, "CREATE TABLE paged (id INTEGER PRIMARY KEY, name TEXT)").await;
+    let first =
+        barsql_core::TableDataRequest { schema: "main".into(), table: "paged".into(), limit: 50, ..Default::default() };
+    let read = engine.table_query(&first).await.unwrap();
+    // Gone from the catalog, so a second read would find no columns.
+    exec(&engine, "DROP TABLE paged").await;
+    let next = barsql_core::TableDataRequest { offset: 50, ..first.clone() };
+    let reused = engine.table_query_over(&next, read.columns.clone()).unwrap();
+    assert_eq!((reused.columns, reused.primary_keys), (read.columns, read.primary_keys));
+    assert_eq!(reused.sql, read.sql.replace("OFFSET 0", "OFFSET 50"));
+    assert!(
+        engine
+            .table_query_over(&barsql_core::TableDataRequest { filter: "1; DROP TABLE x".into(), ..next }, Vec::new())
+            .is_err()
+    );
 }

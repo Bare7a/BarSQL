@@ -1,13 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 
 use barsql_core::ConnectionConfig;
 use serde::{Deserialize, Serialize};
 
-use crate::{load_json_file, update};
+use crate::{JsonStore, load_json_file};
 
 pub const DEFAULT_COLOR: &str = "#3b82f6";
 
@@ -35,51 +35,48 @@ pub fn load_connections(data_dir: &Path) -> io::Result<ConnectionsFile> {
 type Stamp = Option<Vec<u8>>;
 
 pub struct ConnectionStore {
-    path: PathBuf,
-    state: Mutex<ConnectionsFile>,
+    store: JsonStore<ConnectionsFile>,
     reloaded: Mutex<Option<Stamp>>,
 }
 
 impl ConnectionStore {
     pub fn open(data_dir: &Path) -> io::Result<Self> {
         fs::create_dir_all(data_dir)?;
-        let path = data_dir.join("connections.json");
-        let state = load_json_file(&path)?;
-        Ok(Self { path, state: Mutex::new(state), reloaded: Mutex::default() })
+        Ok(Self { store: JsonStore::open(data_dir.join("connections.json"))?, reloaded: Mutex::default() })
     }
 
     pub fn list(&self) -> Vec<ConnectionConfig> {
-        self.lock().connections.clone()
+        self.store.read(|state| state.connections.clone())
     }
 
     pub fn get(&self, id: &str) -> Option<ConnectionConfig> {
-        self.lock().connections.iter().find(|c| c.id == id).cloned()
+        self.store.read(|state| state.connections.iter().find(|c| c.id == id).cloned())
     }
 
     pub fn save(&self, mut cfg: ConnectionConfig) -> io::Result<ConnectionConfig> {
-        let mut state = self.lock();
+        let mut state = self.store.lock();
         if cfg.id.is_empty() {
             cfg.id = uuid::Uuid::new_v4().to_string();
         }
         if cfg.color.is_empty() {
             cfg.color = DEFAULT_COLOR.into();
         }
-        update(&self.path, &mut *state, |next| upsert(&mut next.connections, cfg.clone(), |c| &c.id))?;
+        state.update(|next| upsert(&mut next.connections, cfg.clone(), |c| &c.id))?;
         Ok(cfg)
     }
 
     pub fn delete(&self, id: &str) -> io::Result<bool> {
-        let mut state = self.lock();
+        let mut state = self.store.lock();
         if !state.connections.iter().any(|c| c.id == id) {
             return Ok(false);
         }
-        update(&self.path, &mut *state, |next| next.connections.retain(|c| c.id != id))?;
+        state.update(|next| next.connections.retain(|c| c.id != id))?;
         Ok(true)
     }
 
     // Skips unknown ids. Connections missing from `ordered_ids` go last, in their current order.
     pub fn reorder(&self, ordered_ids: &[String]) -> io::Result<()> {
-        let mut state = self.lock();
+        let mut state = self.store.lock();
         if state.connections.is_empty() {
             return Ok(());
         }
@@ -93,12 +90,12 @@ impl ConnectionStore {
             }
         }
         reordered.extend(state.connections.iter().filter(|c| !seen.contains(c.id.as_str())).cloned());
-        update(&self.path, &mut *state, |next| next.connections = reordered)
+        state.update(|next| next.connections = reordered)
     }
 
     // Unlike open(), a broken file is left in place and the state kept.
     pub fn reload(&self) -> io::Result<()> {
-        let stamp = match fs::read(&self.path) {
+        let stamp = match fs::read(self.store.path()) {
             Ok(bytes) => Some(bytes),
             Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => return Err(err),
@@ -111,35 +108,31 @@ impl ConnectionStore {
             Some(bytes) => serde_json::from_slice::<Option<ConnectionsFile>>(bytes).map_err(io::Error::other)?,
             None => None,
         };
-        *self.lock() = state.unwrap_or_default();
+        self.store.lock().commit(|current| *current = state.unwrap_or_default());
         *reloaded = Some(stamp);
         Ok(())
     }
 
     pub fn folders(&self) -> Vec<ConnectionFolder> {
-        self.lock().folders.clone()
+        self.store.read(|state| state.folders.clone())
     }
 
     pub fn save_folder(&self, mut folder: ConnectionFolder) -> io::Result<ConnectionFolder> {
-        let mut state = self.lock();
+        let mut state = self.store.lock();
         if folder.id.is_empty() {
             folder.id = uuid::Uuid::new_v4().to_string();
         }
-        update(&self.path, &mut *state, |next| upsert(&mut next.folders, folder.clone(), |f| &f.id))?;
+        state.update(|next| upsert(&mut next.folders, folder.clone(), |f| &f.id))?;
         Ok(folder)
     }
 
     pub fn delete_folder(&self, id: &str) -> io::Result<()> {
-        update(&self.path, &mut *self.lock(), |next| {
+        self.store.update(|next| {
             next.folders.retain(|f| f.id != id);
             for c in next.connections.iter_mut().filter(|c| c.folder_id == id) {
                 c.folder_id.clear();
             }
         })
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, ConnectionsFile> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 

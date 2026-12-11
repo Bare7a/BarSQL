@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use barsql_core::ColumnInfo;
 
 use super::link::{self, Link, Mark};
+use super::zoom::Rect;
 use crate::fuzzy::substring_rank;
 
 pub const BOX_W: f32 = 16.923;
@@ -75,6 +76,10 @@ impl Placed {
     pub fn center(&self) -> (f32, f32) {
         (self.x + BOX_W / 2., self.y + self.h / 2.)
     }
+
+    pub fn rect(&self) -> Rect {
+        Rect { left: self.x, top: self.y, right: self.x + BOX_W, bottom: self.y + self.h }
+    }
 }
 
 pub struct Layout {
@@ -141,13 +146,18 @@ impl Layout {
     }
 }
 
+// The diagram shows one schema, so a key into another one has no box to go to.
+fn local_key(column: &ColumnInfo) -> bool {
+    column.is_foreign && column.foreign_schema.is_empty()
+}
+
 // SQLite leaves the referenced column empty when the key references the primary key.
 fn edges(tables: &[ErTable], keys_only: bool) -> Vec<Edge> {
     let by_name: HashMap<String, usize> =
         tables.iter().enumerate().map(|(ix, t)| (t.name.to_lowercase(), ix)).collect();
     let mut out = Vec::new();
     for (from, table) in tables.iter().enumerate() {
-        for column in table.columns.iter().filter(|c| c.is_foreign && !c.foreign_table.is_empty()) {
+        for column in table.columns.iter().filter(|c| local_key(c) && !c.foreign_table.is_empty()) {
             let Some(&to) = by_name.get(&column.foreign_table.to_lowercase()) else { continue };
             let target = &tables[to];
             let to_row = match column.foreign_column.is_empty() {
@@ -165,7 +175,7 @@ pub fn key_count(tables: &[ErTable]) -> usize {
     let names: HashSet<String> = tables.iter().map(|t| t.name.to_lowercase()).collect();
     let mut keys = HashSet::new();
     for (from, table) in tables.iter().enumerate() {
-        for column in table.columns.iter().filter(|c| c.is_foreign && names.contains(&c.foreign_table.to_lowercase())) {
+        for column in table.columns.iter().filter(|c| local_key(c) && names.contains(&c.foreign_table.to_lowercase())) {
             keys.insert((from, &column.foreign_key));
         }
     }
@@ -222,7 +232,7 @@ fn arrange_with(tables: &[ErTable], keys_only: bool, sweeps: usize) -> Layout {
     let loose: Vec<usize> = by_name.into_iter().filter(|&ix| !linked[ix]).collect();
 
     let heights: Vec<f32> = tables.iter().map(|t| t.height(keys_only)).collect();
-    let stack = pick_stack(&layers, &loose, &heights);
+    let (stack, _) = pick_stack(&layers, &loose, &heights);
     let mut boxes = vec![Placed { x: 0., y: 0., h: 0. }; n];
     let mut x = MARGIN;
     let mut place = |column: &[usize], centred: bool, x: &mut f32| {
@@ -341,27 +351,47 @@ fn chunks(column: &[usize], heights: &[f32], stack: f32, even: bool) -> Vec<Vec<
 
 // The stack height that brings the whole diagram closest to its aspect. Never below the tallest box or the tallest
 // linked column when that one fits on its own.
-fn pick_stack(layers: &[Vec<usize>], loose: &[usize], heights: &[f32]) -> f32 {
+// Also gives how many heights it tried.
+fn pick_stack(layers: &[Vec<usize>], loose: &[usize], heights: &[f32]) -> (f32, usize) {
     let tallest = heights.iter().copied().fold(0f32, f32::max);
     let total = stack_height(heights.iter().copied()).max(tallest);
     let shape = |stack: f32| {
-        let columns: usize = layers.iter().map(|layer| chunks(layer, heights, stack, false).len()).sum::<usize>()
-            + chunks(loose, heights, stack, false).len();
+        let columns: usize = layers.iter().map(|layer| stack_count(layer, heights, stack)).sum::<usize>()
+            + stack_count(loose, heights, stack);
         let width = columns as f32 * (BOX_W + LINK_GAP) - LINK_GAP + 2. * MARGIN;
         let height = stack + 2. * MARGIN;
-        ((width / height) / ASPECT).ln().abs()
+        (width / height) / ASPECT
     };
     let mut best = (f32::INFINITY, total);
-    let step = ROW_H * 2.;
+    let (step, mut tried) = (ROW_H * 2., 0);
     let mut stack = tallest;
     while stack < total + step {
-        let score = shape(stack);
+        let ratio = shape(stack);
+        let score = ratio.ln().abs();
+        tried += 1;
         if score < best.0 - 1e-4 {
             best = (score, stack);
         }
+        // Taller stacks only make it narrower and taller, so further from the aspect.
+        if ratio <= 1. {
+            break;
+        }
         stack += step;
     }
-    best.1
+    (best.1, tried)
+}
+
+// How many stacks `chunks` splits a column into, unevenly.
+fn stack_count(column: &[usize], heights: &[f32], stack: f32) -> usize {
+    let (mut count, mut used) = (0, f32::INFINITY);
+    for &ix in column {
+        if used + heights[ix] > stack {
+            count += 1;
+            used = 0.;
+        }
+        used += heights[ix] + BOX_GAP;
+    }
+    count
 }
 
 // Tables whose name holds the query, ignoring case: the exact name first, then names that start with it, then the
@@ -384,7 +414,10 @@ pub fn find(tables: &[ErTable], query: &str) -> Vec<usize> {
 mod tests {
     use barsql_core::ColumnInfo;
 
-    use super::{BODY_PAD, BOX_W, ErTable, HEADER_H, Layout, ROW_H, SWEEPS, arrange, arrange_with, find, key_count};
+    use super::{
+        ASPECT, BODY_PAD, BOX_W, ErTable, HEADER_H, LINK_GAP, Layout, MARGIN, ROW_H, SWEEPS, arrange, arrange_with,
+        chunks, find, key_count, pick_stack, stack_height,
+    };
 
     fn column(name: &str, primary: bool, references: Option<&str>) -> ColumnInfo {
         ColumnInfo {
@@ -456,6 +489,23 @@ mod tests {
             ),
         ];
         assert_eq!(key_count(&tables), 3, "one key over two columns, two to users, none to a table not shown");
+    }
+
+    #[test]
+    fn a_key_into_another_schema_is_not_drawn_to_the_local_namesake() {
+        let key = |name: &str, schema: &str| ColumnInfo {
+            foreign_schema: schema.into(),
+            foreign_key: format!("fk_{name}"),
+            ..column(name, false, Some("users"))
+        };
+        let tables = vec![
+            table("users", vec![column("id", true, None)]),
+            table("posts", vec![column("id", true, None), key("author_id", ""), key("login_id", "auth")]),
+        ];
+        assert_eq!(key_count(&tables), 1);
+        let layout = arrange(&tables, false);
+        assert_eq!(layout.edges.len(), 1);
+        assert_eq!(layout.edges[0].from, (1, Some(1)));
     }
 
     #[test]
@@ -594,5 +644,55 @@ mod tests {
         assert_eq!(find(&tables, " ORDERS "), [1, 3, 2]);
         assert_eq!(find(&tables, "order"), [0, 1, 3, 2]);
         assert!(find(&tables, "  ").is_empty());
+    }
+
+    // The stack height as every height was once tried, building each split.
+    fn every_stack(layers: &[Vec<usize>], loose: &[usize], heights: &[f32]) -> (f32, usize) {
+        let tallest = heights.iter().copied().fold(0f32, f32::max);
+        let total = stack_height(heights.iter().copied()).max(tallest);
+        let shape = |stack: f32| {
+            let columns: usize = layers.iter().map(|layer| chunks(layer, heights, stack, false).len()).sum::<usize>()
+                + chunks(loose, heights, stack, false).len();
+            let width = columns as f32 * (BOX_W + LINK_GAP) - LINK_GAP + 2. * MARGIN;
+            ((width / (stack + 2. * MARGIN)) / ASPECT).ln().abs()
+        };
+        let (mut best, mut stack, mut tried) = ((f32::INFINITY, total), tallest, 0);
+        while stack < total + ROW_H * 2. {
+            let score = shape(stack);
+            tried += 1;
+            if score < best.0 - 1e-4 {
+                best = (score, stack);
+            }
+            stack += ROW_H * 2.;
+        }
+        (best.1, tried)
+    }
+
+    #[test]
+    fn the_stack_height_stays_as_trying_every_height_picked_it_with_far_fewer_tries() {
+        let mut seed = 7u32;
+        let mut next = |below: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 8) % below
+        };
+        for round in 0..60 {
+            let n = 1 + next(120) as usize;
+            let heights: Vec<f32> = (0..n).map(|_| HEADER_H + ROW_H * next(40) as f32 + 2. * BODY_PAD).collect();
+            let (mut layers, mut loose) = (vec![Vec::new(); 1 + next(4) as usize], Vec::new());
+            for ix in 0..n {
+                match next(layers.len() as u32 + 1) as usize {
+                    0 => loose.push(ix),
+                    l => layers[l - 1].push(ix),
+                }
+            }
+            assert_eq!(pick_stack(&layers, &loose, &heights).0, every_stack(&layers, &loose, &heights).0, "{round}");
+        }
+        // 200 tables of 100 columns.
+        let heights = vec![HEADER_H + ROW_H * 100. + 2. * BODY_PAD; 200];
+        let loose: Vec<usize> = (0..200).collect();
+        let (picked, tried) = pick_stack(&[], &loose, &heights);
+        let (every, all) = every_stack(&[], &loose, &heights);
+        assert_eq!(picked, every);
+        assert!(tried * 20 < all, "{tried} of {all} heights tried");
     }
 }

@@ -1,10 +1,9 @@
 use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{load_json_file, save_json_file};
+use crate::JsonStore;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,30 +106,23 @@ where
 }
 
 pub struct SessionStore {
-    path: PathBuf,
-    session: Mutex<EditorSession>,
+    store: JsonStore<EditorSession>,
 }
 
 impl SessionStore {
     pub fn open(data_dir: &Path) -> io::Result<Self> {
-        let path = data_dir.join("editor_session.json");
-        let session = load_json_file(&path)?;
-        Ok(Self { path, session: Mutex::new(session) })
+        Ok(Self { store: JsonStore::open(data_dir.join("editor_session.json"))? })
     }
 
     pub fn get(&self) -> EditorSession {
-        self.lock().clone()
+        self.store.read(EditorSession::clone)
     }
 
     pub fn save(&self, session: EditorSession) -> io::Result<()> {
-        let mut current = self.lock();
-        save_json_file(&self.path, &session)?;
-        *current = session;
+        let mut current = self.store.lock();
+        current.write(&session)?;
+        current.commit(|current| *current = session);
         Ok(())
-    }
-
-    fn lock(&self) -> MutexGuard<'_, EditorSession> {
-        self.session.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 

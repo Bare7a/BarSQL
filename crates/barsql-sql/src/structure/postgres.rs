@@ -1,6 +1,8 @@
 use barsql_core::{DriverType, Identity, PrimaryKey, SqlDialect, StructColumn, StructIndex, TableStructure};
 
-use super::{Changes, Draft, check_clause, created_constraints, created_indexes, ddl_column, foreign_key_clause};
+use super::{
+    Changes, Draft, check_clause, created_constraints, created_indexes, ddl_column, foreign_key_clause, ordered_renames,
+};
 use crate::alter::{drop_column, rename_column};
 use crate::ddl::{compose_create_table, render_column};
 use crate::quote::{quote_ident, quote_ident_list, quote_literal_in, table_ref};
@@ -24,8 +26,11 @@ pub(super) fn alter(driver: &DriverType, original: &TableStructure, changes: &Ch
     let named =
         changes.dropped_checks.iter().map(|c| &c.name).chain(changes.dropped_foreign_keys.iter().map(|k| &k.name));
     out.extend(named.map(|name| format!("ALTER TABLE {table} DROP CONSTRAINT {}", quote_ident(driver, name))));
-    for (old, new) in &changes.renamed {
-        out.push(rename_column(driver, schema, name, old, new));
+    for column in &changes.dropped {
+        out.push(drop_column(driver, schema, name, &column.name, false));
+    }
+    for (old, new) in ordered_renames(driver, original, changes) {
+        out.push(rename_column(driver, schema, name, &old, &new));
     }
     for (old, new) in &changes.modified {
         let column = quote_ident(driver, &new.name);
@@ -49,9 +54,6 @@ pub(super) fn alter(driver: &DriverType, original: &TableStructure, changes: &Ch
         if let Some(change) = identity_change(old.identity, new.identity) {
             out.push(alter(change));
         }
-    }
-    for column in &changes.dropped {
-        out.push(drop_column(driver, schema, name, &column.name, false));
     }
     for column in &changes.added {
         out.push(format!("ALTER TABLE {table} ADD COLUMN {}", render_column(driver, &ddl_column(column))));
@@ -153,16 +155,80 @@ mod tests {
             sql(&plan),
             [
                 "BEGIN",
+                r#"ALTER TABLE "public"."users" DROP COLUMN "legacy""#,
                 r#"ALTER TABLE "public"."users" RENAME COLUMN "name" TO "full_name""#,
                 r#"ALTER TABLE "public"."users" ALTER COLUMN "email" TYPE varchar(320) USING "email"::varchar(320)"#,
                 r#"ALTER TABLE "public"."users" ALTER COLUMN "email" SET NOT NULL"#,
                 r#"ALTER TABLE "public"."users" ALTER COLUMN "status" SET DEFAULT 'active'"#,
-                r#"ALTER TABLE "public"."users" DROP COLUMN "legacy""#,
                 r#"ALTER TABLE "public"."users" ADD COLUMN "age" integer DEFAULT 0 NOT NULL"#,
                 r#"COMMENT ON COLUMN "public"."users"."email" IS 'Login address'"#,
                 "COMMIT",
             ]
         );
+    }
+
+    #[test]
+    fn postgres_keeps_a_virtual_generated_column_virtual() {
+        let mut original = users();
+        let twice = StructColumn { generated: "id * 2".into(), generated_virtual: true, ..column("twice", "bigint") };
+        original.columns.push(twice.clone());
+        let draft = Draft::from_structure(&original);
+        let create = sql(&plan_create(&PG, &draft).expect("valid")).join("\n");
+        assert!(create.contains(r#""twice" bigint GENERATED ALWAYS AS (id * 2) VIRTUAL"#), "{create}");
+        let mut draft = Draft::from_structure(&users());
+        draft.columns.push(added(StructColumn { name: "thrice".into(), generated: "id * 3".into(), ..twice }));
+        let plan = plan_changes(&PG, &users(), &draft).expect("valid");
+        assert_eq!(
+            sql(&plan)[1],
+            r#"ALTER TABLE "public"."users" ADD COLUMN "thrice" bigint GENERATED ALWAYS AS (id * 3) VIRTUAL"#
+        );
+    }
+
+    #[test]
+    fn postgres_drops_before_it_renames_and_swaps_through_a_spare_name() {
+        let original = users();
+        let mut draft = Draft::from_structure(&original);
+        draft.columns[4].dropped = true;
+        draft.rename_column(1, "legacy".into());
+        let plan = plan_changes(&PG, &original, &draft).expect("valid");
+        assert_eq!(
+            sql(&plan),
+            [
+                "BEGIN",
+                r#"ALTER TABLE "public"."users" DROP COLUMN "legacy""#,
+                r#"ALTER TABLE "public"."users" RENAME COLUMN "name" TO "legacy""#,
+                "COMMIT",
+            ]
+        );
+
+        let mut draft = Draft::from_structure(&original);
+        draft.rename_column(1, "email".into());
+        draft.rename_column(2, "status".into());
+        draft.rename_column(3, "name".into());
+        let plan = plan_changes(&PG, &original, &draft).expect("valid");
+        assert_eq!(
+            sql(&plan),
+            [
+                "BEGIN",
+                r#"ALTER TABLE "public"."users" RENAME COLUMN "name" TO "barsql_tmp_name""#,
+                r#"ALTER TABLE "public"."users" RENAME COLUMN "status" TO "name""#,
+                r#"ALTER TABLE "public"."users" RENAME COLUMN "email" TO "status""#,
+                r#"ALTER TABLE "public"."users" RENAME COLUMN "barsql_tmp_name" TO "email""#,
+                "COMMIT",
+            ]
+        );
+    }
+
+    #[test]
+    fn postgres_names_differ_by_case() {
+        let mut original = users();
+        original.columns[4].name = "Email".into();
+        let mut draft = Draft::from_structure(&original);
+        draft.columns[1].column.data_type = "varchar(80)".into();
+        assert!(plan_changes(&PG, &original, &draft).is_ok());
+        draft.rename_column(1, "Email".into());
+        assert!(plan_changes(&PG, &original, &draft).is_err(), "the same name twice");
+        assert!(plan_changes(&MS, &original, &Draft::from_structure(&original)).is_err(), "SQL Server is case-blind");
     }
 
     #[test]
@@ -244,8 +310,8 @@ mod tests {
             steps[1..steps.len() - 1],
             [
                 r#"DROP INDEX "public"."users_legacy_idx""#,
-                r#"ALTER TABLE "public"."users" RENAME COLUMN "name" TO "full_name""#,
                 r#"ALTER TABLE "public"."users" DROP COLUMN "legacy""#,
+                r#"ALTER TABLE "public"."users" RENAME COLUMN "name" TO "full_name""#,
                 r#"CREATE INDEX "users_full_name_idx" ON "public"."users" ("full_name")"#,
             ]
         );

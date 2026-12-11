@@ -3,7 +3,9 @@ use std::sync::LazyLock;
 
 use barsql_core::{DriverType, SqlDialect, Value};
 use regex::Regex;
-use serde::Serialize;
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value as Json};
 
 use crate::float_format::format_float_g;
@@ -212,18 +214,54 @@ const PG_DETAIL_KEYS: &[&str] = &[
     "Conflict Filter",
 ];
 
+// A plan object with its "Plan"/"Plans" kept as raw text, so each level is parsed on its own and deep plans stay
+// under serde_json's recursion limit.
+struct PgObject {
+    fields: Map<String, Json>,
+    nested: Option<Box<RawValue>>,
+}
+
+impl<'de> Deserialize<'de> for PgObject {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> Visitor<'de> for Visit {
+            type Value = PgObject;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a plan object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<PgObject, A::Error> {
+                let mut obj = PgObject { fields: Map::new(), nested: None };
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "Plan" || key == "Plans" {
+                        obj.nested = Some(map.next_value()?);
+                    } else {
+                        obj.fields.insert(key, map.next_value()?);
+                    }
+                }
+                Ok(obj)
+            }
+        }
+        de.deserialize_map(Visit)
+    }
+}
+
+// Non-objects are skipped, as before.
+fn pg_objects(raw: &str) -> serde_json::Result<Vec<PgObject>> {
+    let items: Vec<Box<RawValue>> = serde_json::from_str(raw)?;
+    Ok(items.iter().filter_map(|item| serde_json::from_str(item.get()).ok()).collect())
+}
+
 fn parse_postgres_plan(plan: &mut QueryPlan) -> Result<(), String> {
-    let envelopes: Vec<Json> =
-        serde_json::from_str(&plan.raw).map_err(|err| format!("could not read the Postgres plan: {err}"))?;
-    for env in envelopes.iter().filter_map(Json::as_object) {
-        let Some(root) = env.get("Plan").and_then(Json::as_object) else {
+    let envelopes = pg_objects(&plan.raw).map_err(|err| format!("could not read the Postgres plan: {err}"))?;
+    for env in envelopes {
+        let Some(root) = env.nested.and_then(|raw| serde_json::from_str::<PgObject>(raw.get()).ok()) else {
             continue;
         };
-        plan.nodes.push(pg_node(root));
-        if let Some(v) = opt_float(env.get("Planning Time")) {
+        plan.nodes.push(pg_node(&root, 1.0));
+        if let Some(v) = plan_float(env.fields.get("Planning Time")) {
             plan.planning_ms = Some(v);
         }
-        if let Some(v) = opt_float(env.get("Execution Time")) {
+        if let Some(v) = plan_float(env.fields.get("Execution Time")) {
             plan.execution_ms = Some(v);
         }
     }
@@ -231,15 +269,17 @@ fn parse_postgres_plan(plan: &mut QueryPlan) -> Result<(), String> {
     Ok(())
 }
 
-fn pg_node(raw: &Map<String, Json>) -> PlanNode {
+// `workers` is how many processes share each loop below a Gather; their times overlap, so they are not added.
+fn pg_node(obj: &PgObject, workers: f64) -> PlanNode {
+    let raw = &obj.fields;
     let (detail_key, detail) = first_string_field(raw, PG_DETAIL_KEYS);
     let mut n = PlanNode {
         label: pg_label(raw),
         detail,
         relation: pg_relation(raw),
         index: plan_string(raw.get("Index Name")),
-        cost_total: opt_float(raw.get("Total Cost")),
-        rows_planned: opt_float(raw.get("Plan Rows")),
+        cost_total: plan_float(raw.get("Total Cost")),
+        rows_planned: plan_float(raw.get("Plan Rows")),
         fields: plan_fields(Some(raw), PG_FIRST_CLASS_KEYS, detail_key),
         ..Default::default()
     };
@@ -251,14 +291,25 @@ fn pg_node(raw: &Map<String, Json>) -> PlanNode {
         loops = v;
     }
     if let Some(v) = plan_float(raw.get("Actual Total Time")) {
-        n.time_ms = Some(v * loops);
+        n.time_ms = Some(v * loops / workers);
     }
     if let Some(v) = plan_float(raw.get("Actual Rows")) {
         n.rows_actual = Some(v * loops);
         let removed = plan_float(raw.get("Rows Removed by Filter")).unwrap_or(0.0);
         n.rows_read = Some((v + removed) * loops);
     }
-    n.children = object_slice(raw.get("Plans")).into_iter().map(pg_node).collect();
+    let children = match &obj.nested {
+        Some(plans) => pg_objects(plans.get()).unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let mut child_workers = workers;
+    if matches!(raw.get("Node Type").and_then(Json::as_str), Some("Gather" | "Gather Merge")) && loops > 0.0 {
+        let outer =
+            children.iter().find(|c| c.fields.get("Parent Relationship").and_then(Json::as_str) == Some("Outer"));
+        let first = outer.or(children.first()).and_then(|c| plan_float(c.fields.get("Actual Loops")));
+        child_workers = first.map_or(1.0, |child_loops| (child_loops / loops).max(1.0));
+    }
+    n.children = children.iter().map(|c| pg_node(c, child_workers)).collect();
     finalize_node(&mut n);
     n
 }
@@ -356,7 +407,7 @@ fn ch_index_summary(index: &Map<String, Json>) -> String {
     for (unit, selected, initial) in
         [("parts", "Selected Parts", "Initial Parts"), ("granules", "Selected Granules", "Initial Granules")]
     {
-        if let (Some(selected), Some(initial)) = (opt_float(index.get(selected)), opt_float(index.get(initial))) {
+        if let (Some(selected), Some(initial)) = (plan_float(index.get(selected)), plan_float(index.get(initial))) {
             parts.push(format!("{selected} of {initial} {unit}"));
         }
     }
@@ -452,14 +503,14 @@ fn mysql_node(key: &str, raw: &Map<String, Json>) -> PlanNode {
 fn mysql_cost(n: &mut PlanNode, raw: &Map<String, Json>) {
     let info = raw.get("cost_info").and_then(Json::as_object);
     n.fields.extend(plan_fields(info, &[], ""));
-    if let Some(flat) = opt_float(raw.get("cost")) {
+    if let Some(flat) = plan_float(raw.get("cost")) {
         n.cost_self = Some(flat);
         return;
     }
     let Some(info) = info else {
         return;
     };
-    n.cost_total = opt_float(info.get("query_cost"));
+    n.cost_total = plan_float(info.get("query_cost"));
     let read = plan_float(info.get("read_cost"));
     let eval = plan_float(info.get("eval_cost"));
     if read.is_some() || eval.is_some() {
@@ -469,8 +520,8 @@ fn mysql_cost(n: &mut PlanNode, raw: &Map<String, Json>) {
 
 fn mysql_rows_and_time(n: &mut PlanNode, raw: &Map<String, Json>) {
     n.rows_planned =
-        ["rows_produced_per_join", "rows_examined_per_scan", "rows"].iter().find_map(|key| opt_float(raw.get(*key)));
-    n.rows_read = opt_float(raw.get("rows_examined_per_scan"));
+        ["rows_produced_per_join", "rows_examined_per_scan", "rows"].iter().find_map(|key| plan_float(raw.get(*key)));
+    n.rows_read = plan_float(raw.get("rows_examined_per_scan"));
     // MariaDB's r_rows is per loop like Postgres, but its time counters are already totals.
     let mut loops = 1.0;
     if let Some(v) = plan_float(raw.get("r_loops")) {
@@ -481,7 +532,7 @@ fn mysql_rows_and_time(n: &mut PlanNode, raw: &Map<String, Json>) {
     if let Some(v) = plan_float(raw.get("r_rows")) {
         n.rows_actual = Some(v * loops);
     }
-    if let Some(v) = opt_float(raw.get("r_total_time_ms")) {
+    if let Some(v) = plan_float(raw.get("r_total_time_ms")) {
         n.time_ms = Some(v);
         return;
     }
@@ -742,10 +793,6 @@ fn plan_float(v: Option<&Json>) -> Option<f64> {
         Json::String(s) => parse_float(s.trim()),
         _ => None,
     }
-}
-
-fn opt_float(v: Option<&Json>) -> Option<f64> {
-    plan_float(v)
 }
 
 // Overflow like "1e999" isn't a number here, but a spelled-out "inf" is.

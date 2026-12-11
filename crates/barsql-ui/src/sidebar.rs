@@ -15,7 +15,7 @@ use crate::assets::engine_icon;
 use crate::connection_dialog::{self, ConnectionForm};
 use crate::connections_panel::{ConnectionsEvent, ConnectionsPanel, connection_subtitle, parse_color};
 use crate::database_pane::{DatabasePane, DatabasePaneEvent};
-
+use crate::dialogs;
 use crate::form;
 use crate::history_panel::{HistoryEvent, HistoryPanel};
 use crate::i18n::t;
@@ -168,11 +168,9 @@ impl Sidebar {
             cx.subscribe_in(&connections_panel, window, |this, _, event: &ConnectionsEvent, window, cx| {
                 this.connections_event(event, window, cx)
             }),
-            cx.subscribe(&history, |this, _, event: &HistoryEvent, cx| {
+            cx.subscribe_in(&history, window, |this, _, event: &HistoryEvent, window, cx| {
                 let HistoryEvent::Open { connection_id, sql } = event;
-                if let Some(connection) = this.connection(connection_id) {
-                    cx.emit(SidebarEvent::OpenSql { connection, sql: sql.clone() });
-                }
+                this.open_history(connection_id, sql, window, cx);
             }),
         ];
         let this = Self {
@@ -435,6 +433,18 @@ impl Sidebar {
         scope::resolve(&self.connections, id)
     }
 
+    fn open_history(&mut self, connection_id: &str, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match self.connection(connection_id) {
+            Some(connection) => cx.emit(SidebarEvent::OpenSql { connection, sql: sql.to_string() }),
+            None => dialogs::alert(
+                t(cx, "errors.historyConnectionGone"),
+                t(cx, "errors.historyConnectionGoneDetail"),
+                window,
+                cx,
+            ),
+        }
+    }
+
     // The database the connection last showed, so the switcher returns to it.
     fn remembered(&self, id: &str) -> String {
         let shows_all = self.connections.iter().any(|c| c.id == id && c.shows_all_databases());
@@ -508,7 +518,7 @@ impl Sidebar {
             false => self.databases.insert(base.to_string(), database.clone()).as_ref() != Some(&database),
         };
         if changed {
-            state::set_setting_json(cx, DATABASES_KEY, &self.databases);
+            crate::schema_tree::save_setting_soon(cx, DATABASES_KEY, &self.databases);
         }
     }
 
@@ -699,5 +709,23 @@ impl Render for Sidebar {
             .when(!self.connections.is_empty(), |el| el.child(self.tabs(cx)))
             .child(div().flex_1().min_h_0().child(body))
             .when(self.switcher_open && !self.connections.is_empty(), |el| el.child(self.switcher_menu(window, cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+
+    use super::Sidebar;
+    use crate::dialogs::Alerted;
+    use crate::test_support::{Env, in_root};
+
+    #[gpui_kit::test]
+    fn history_of_a_deleted_connection_says_why_it_cannot_open(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let (sidebar, cx) = in_root(cx, Sidebar::new);
+        sidebar.update_in(cx, |sidebar, window, cx| sidebar.open_history("gone", "SELECT 1", window, cx));
+        let title = cx.update(|_, cx| cx.try_global::<Alerted>().map(|alert| alert.0.to_string()));
+        assert_eq!(title.as_deref(), Some("Could not open query"));
     }
 }

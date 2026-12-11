@@ -5,8 +5,7 @@ use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::{Column, Value as MyValue};
 
 use crate::ChunkBuilder;
-use crate::display::{push_bytes, push_float, push_float_f32};
-use crate::postgres::MAX_SAFE_INTEGER;
+use crate::display::{MAX_SAFE_INTEGER, push_bytes, push_float, push_float_f32};
 use crate::temporal::parse_timestamp;
 
 const BINARY_CHARSET: u16 = 63;

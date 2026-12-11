@@ -1,10 +1,10 @@
 use std::ops::Range;
 use std::time::Duration;
 
-use gpui_kit::component::RopeExt;
 use gpui_kit::component::input::{
     EditorState, InputEvent, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
 };
+use gpui_kit::component::{Rope, RopeExt};
 use gpui_kit::*;
 
 // Marks wait for the caret to rest, so holding an arrow key doesn't flash every word it passes.
@@ -15,7 +15,8 @@ const MAX_SELECTION: usize = 200;
 const MAX_TEXT: usize = 8 << 20;
 const MAX_MARKS: usize = 10_000;
 
-fn is_word(ch: char) -> bool {
+// An identifier character. Editing moves by words with sql_language::WORD_SEPARATORS instead.
+pub fn is_word(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
@@ -107,8 +108,17 @@ pub fn end_session(cx: &mut App) {
 
 // The session for this editor and main selection. Check `holds` before trusting its ranges.
 pub fn session(editor: EntityId, main: &Range<usize>, cx: &App) -> Option<Session> {
+    current(editor, main, cx).cloned()
+}
+
+// How many selections that session holds, without copying it.
+pub fn selection_count(editor: EntityId, main: &Range<usize>, cx: &App) -> Option<usize> {
+    current(editor, main, cx).map(|session| session.ranges.len())
+}
+
+fn current<'a>(editor: EntityId, main: &Range<usize>, cx: &'a App) -> Option<&'a Session> {
     let session = cx.try_global::<CurrentSession>()?.0.as_ref()?;
-    (session.editor == editor && session.ranges.first() == Some(main)).then(|| session.clone())
+    (session.editor == editor && session.ranges.first() == Some(main)).then_some(session)
 }
 
 // Ends the editor's session unless its main selection is still `main`.
@@ -203,7 +213,11 @@ impl OccurrenceMarks {
         if target.is_some() {
             self.pending = cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(MARK_DELAY).await;
-                let _ = this.update(cx, |this, cx| this.mark(cx));
+                let Ok(Some((text, target))) = this.update(cx, |this, cx| this.search(cx)) else { return };
+                // An edit or a caret move meanwhile drops this task, so stale marks never land.
+                let search = async move { (marked(&text.to_string(), &target), target) };
+                let (ranges, target) = cx.background_executor().spawn(search).await;
+                let _ = this.update(cx, |this, cx| this.mark(target, ranges, cx));
             });
         }
     }
@@ -221,23 +235,29 @@ impl OccurrenceMarks {
         }
     }
 
-    fn mark(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.editor.upgrade() else { return };
-        let Some(target) = target(&editor, cx) else { return };
+    // What `marked` needs, taken on the UI thread. The rope is shared, not copied.
+    fn search(&self, cx: &App) -> Option<(Rope, Target)> {
+        let editor = self.editor.upgrade()?;
+        let target = target(&editor, cx)?;
         let text = editor.read(cx).text();
-        if text.len() > MAX_TEXT {
-            return;
-        }
-        let text = text.to_string();
-        let found = find_all(&text, &target.query).into_iter().filter(|range| Some(range) != target.selection.as_ref());
+        (text.len() <= MAX_TEXT).then(|| (text.clone(), target))
+    }
+
+    fn mark(&mut self, target: Target, ranges: Vec<Range<usize>>, cx: &mut Context<Self>) {
         // GPUI Kit's default fill is the editor's text colour, faint, so it follows the theme.
-        let marks = found
-            .take(MAX_MARKS)
+        let marks = ranges
+            .into_iter()
             .map(|range| RangeDecoration::new(range).with_style(RangeDecorationStyle::Fill))
             .collect();
         self.marks.set(marks, cx);
         self.shown = Some(target);
     }
+}
+
+// Runs off the UI thread.
+fn marked(text: &str, target: &Target) -> Vec<Range<usize>> {
+    let found = find_all(text, &target.query).into_iter().filter(|range| Some(range) != target.selection.as_ref());
+    found.take(MAX_MARKS).collect()
 }
 
 #[cfg(test)]
@@ -249,7 +269,28 @@ impl OccurrenceMarks {
 
 #[cfg(test)]
 mod tests {
-    use super::{Query, find_all, find_next, word_at};
+    use super::{MAX_MARKS, Query, Target, find_all, find_next, marked, word_at};
+
+    #[gpui_kit::test]
+    fn the_selection_count_reads_the_session_in_place(cx: &mut gpui_kit::TestAppContext) {
+        let editor = cx.update(|cx| gpui_kit::AppContext::new(cx, |_| ()).entity_id());
+        let ranges = vec![0..2, 4..6, 8..10];
+        let session = super::Session { editor, query: Query::word("id"), ranges };
+        cx.update(|cx| super::set_session(session, cx));
+        cx.update(|cx| {
+            assert_eq!(super::selection_count(editor, &(0..2), cx), Some(3));
+            assert_eq!(super::selection_count(editor, &(4..6), cx), None, "another main selection");
+            assert_eq!(super::session(editor, &(0..2), cx).map(|s| s.ranges.len()), Some(3));
+        });
+    }
+
+    #[test]
+    fn marks_skip_the_selection_and_stop_at_the_cap() {
+        let target = Target { query: Query::selection("id"), selection: Some(4..6) };
+        assert_eq!(marked("id, id, ID", &target), [0..2, 8..10]);
+        let many = "id ".repeat(MAX_MARKS + 5);
+        assert_eq!(marked(&many, &Target { query: Query::word("id"), selection: None }).len(), MAX_MARKS);
+    }
 
     #[test]
     fn a_caret_takes_the_word_on_either_side() {

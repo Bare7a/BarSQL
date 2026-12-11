@@ -129,6 +129,14 @@ pub struct Hooks {
     pub open: OpenTable,
 }
 
+// Set by the workspace: rows landed in this connection's schema and table, so tabs showing it reload.
+pub struct TableImported(pub RowsLanded);
+
+// Takes the connection id, schema and table.
+pub type RowsLanded = Rc<dyn Fn(&str, &str, &str, &mut App)>;
+
+impl Global for TableImported {}
+
 // Drops the extension and turns anything but ASCII letters, digits and _ into _.
 pub fn table_name_for(path: &str) -> String {
     let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
@@ -137,6 +145,12 @@ pub fn table_name_for(path: &str) -> String {
         _ => base,
     };
     stem.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect()
+}
+
+// The workspace asks before quitting while this is above 0.
+fn count_running(delta: isize, cx: &mut App) {
+    let running = &mut cx.default_global::<crate::workspace::RunningImports>().0;
+    *running = running.saturating_add_signed(delta);
 }
 
 fn format_key(format: FileFormat) -> &'static str {
@@ -158,7 +172,8 @@ fn shape_key(shape: JsonShape) -> &'static str {
 pub struct ImportDialog {
     connection: ConnectionConfig,
     schema: String,
-    tables: Vec<String>,
+    // Shared with the table menu, so a draw doesn't copy it.
+    tables: Rc<Vec<String>>,
     step: Step,
     path: String,
     // Detected, or picked in Read as. None until the file is read.
@@ -189,6 +204,8 @@ pub struct ImportDialog {
     running: Option<Task<()>>,
     progress: Option<ImportProgress>,
     result: Option<ImportResult>,
+    // Beside `error`: what landed before it.
+    partial: Option<ImportResult>,
     // The table the last run loaded, for Open table.
     loaded_table: Option<String>,
     error: Option<SharedString>,
@@ -221,14 +238,14 @@ impl ImportDialog {
                 this.schedule_preview(window, cx);
             }
         };
-        let subscriptions =
-            vec![cx.subscribe_in(&null_literal, window, reload), cx.subscribe_in(&skip_rows, window, reload)];
+        // NULL text only matters to the import, so it doesn't read the file again.
+        let subscriptions = vec![cx.subscribe_in(&skip_rows, window, reload)];
         let mut this = Self {
             connection,
             schema,
             target: if table.is_some() { Target::Existing } else { Target::New },
             existing: table.or_else(|| tables.first().cloned()).unwrap_or_default(),
-            tables,
+            tables: Rc::new(tables),
             step: Step::File,
             path: String::new(),
             format: None,
@@ -254,6 +271,7 @@ impl ImportDialog {
             running: None,
             progress: None,
             result: None,
+            partial: None,
             loaded_table: None,
             error: None,
             preview_task: None,
@@ -263,6 +281,13 @@ impl ImportDialog {
             _subscriptions: subscriptions,
         };
         this.load_target_columns(window, cx);
+        // Dropping the dialog drops its run before that run can count itself out.
+        cx.on_release(|this, cx| {
+            if this.running.take().is_some() {
+                count_running(-1, cx);
+            }
+        })
+        .detach();
         this
     }
 
@@ -271,9 +296,9 @@ impl ImportDialog {
         let Some(live) = schema::get(cx, &self.connection.id).and_then(|entry| entry.tables(&self.schema)) else {
             return;
         };
-        let names: Vec<String> = live.iter().map(|table| table.name.clone()).collect();
-        if names != self.tables {
-            self.tables = names;
+        let same = live.len() == self.tables.len() && live.iter().zip(self.tables.iter()).all(|(a, b)| a.name == *b);
+        if !same {
+            self.tables = Rc::new(live.iter().map(|table| table.name.clone()).collect());
             if self.existing.is_empty() {
                 self.existing = self.tables.first().cloned().unwrap_or_default();
             }
@@ -325,6 +350,10 @@ impl ImportDialog {
     fn go(&mut self, step: Step, cx: &mut Context<Self>) {
         let busy = self.running.is_some() || self.result.is_some();
         if !busy && self.steps().contains(&step) && self.reachable(step) {
+            if step != self.step {
+                self.error = None;
+                self.partial = None;
+            }
             self.step = step;
             cx.notify();
         }
@@ -349,6 +378,7 @@ impl ImportDialog {
         self.progress = None;
         self.result = None;
         self.error = None;
+        self.partial = None;
     }
 
     fn pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -356,6 +386,10 @@ impl ImportDialog {
         cx.spawn_in(window, async move |this, cx| {
             let Some(path) = picked.await else { return };
             this.update_in(cx, |this, window, cx| {
+                // An import may have started while the picker was open.
+                if this.running.is_some() {
+                    return;
+                }
                 if let Some(path) = path_text(&path, cx) {
                     this.choose(path, window, cx);
                 }
@@ -476,17 +510,25 @@ impl ImportDialog {
         cx.notify();
     }
 
+    // A re-read that finds the same columns keeps how the user mapped and typed them.
     fn show_preview(&mut self, preview: ImportPreview, window: &mut Window, cx: &mut Context<Self>) {
-        self.mapping = preview
-            .columns
-            .iter()
-            .map(|column| {
-                let column = column.clone();
-                cx.new(|cx| InputState::new(window, cx).placeholder(t(cx, "import.skipColumn")).default_value(column))
-            })
-            .collect();
-        self.column_types = preview.inferred_types.clone();
-        self.match_target_columns(window, cx);
+        let same_columns = self.preview.as_ref().is_some_and(|old| old.columns == preview.columns)
+            && self.mapping.len() == preview.columns.len()
+            && self.column_types.len() == preview.inferred_types.len();
+        if !same_columns {
+            self.mapping = preview
+                .columns
+                .iter()
+                .map(|column| {
+                    let column = column.clone();
+                    cx.new(|cx| {
+                        InputState::new(window, cx).placeholder(t(cx, "import.skipColumn")).default_value(column)
+                    })
+                })
+                .collect();
+            self.column_types = preview.inferred_types.clone();
+            self.match_target_columns(window, cx);
+        }
         let name = table_name_for(&self.path);
         let typed = self.new_table.read(cx).value().to_string();
         if typed.is_empty() || typed == self.suggested {
@@ -508,13 +550,20 @@ impl ImportDialog {
         if self.schema.is_empty() { table.to_string() } else { format!("{}.{table}", self.schema) }
     }
 
+    // A delete ticked for one table isn't carried to another.
     fn set_target(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        if target != self.target {
+            self.truncate = false;
+        }
         self.target = target;
         self.load_target_columns(window, cx);
         cx.notify();
     }
 
     fn set_existing(&mut self, table: String, window: &mut Window, cx: &mut Context<Self>) {
+        if table != self.existing {
+            self.truncate = false;
+        }
         self.existing = table;
         self.load_target_columns(window, cx);
         cx.notify();
@@ -614,6 +663,7 @@ impl ImportDialog {
             let request = SqlImportRequest { path: self.path.clone(), stop_on_error: self.stop_on_error };
             state::spawn(cx, async move { bar.import_sql(&connection, &id, request).await })
         };
+        count_running(1, cx);
         self.running = Some(cx.spawn_in(window, async move |this, cx| {
             match start.await {
                 Some(Ok(handle)) => {
@@ -630,7 +680,9 @@ impl ImportDialog {
                 None => {}
             }
             this.update(cx, |this, cx| {
-                this.running = None;
+                if this.running.take().is_some() {
+                    count_running(-1, cx);
+                }
                 this.import_id = None;
                 cx.notify();
             })
@@ -643,13 +695,19 @@ impl ImportDialog {
         match event {
             ImportEvent::Progress(progress) => self.progress = Some(progress),
             ImportEvent::Done(done) if done.bug => self.error = Some(t(cx, "errors.bug")),
-            ImportEvent::Done(done) if !done.error.is_empty() => self.error = Some(done.error.into()),
+            ImportEvent::Done(done) if !done.error.is_empty() => {
+                if done.partial.as_ref().is_some_and(|partial| partial.inserted > 0 || partial.statements > 0) {
+                    self.rows_landed(cx);
+                }
+                self.error = Some(done.error.into());
+                self.partial = done.partial;
+            }
             ImportEvent::Done(done) => {
                 if let Some(result) = &done.result
                     && !result.cancelled
                     && (result.inserted > 0 || result.statements > 0)
                 {
-                    (self.hooks.imported)(cx);
+                    self.rows_landed(cx);
                 }
                 self.result = done.result;
             }
@@ -657,10 +715,18 @@ impl ImportDialog {
         cx.notify();
     }
 
+    fn rows_landed(&self, cx: &mut App) {
+        (self.hooks.imported)(cx);
+        let refresh = cx.try_global::<TableImported>().map(|hook| hook.0.clone());
+        if let (Some(refresh), Some(table)) = (refresh, &self.loaded_table) {
+            refresh(&self.connection.id, &self.schema, table, cx);
+        }
+    }
+
     // Enter does what the blue button does. Once an import has finished it closes, so a second press can't import
     // the file twice.
     fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.result.is_some() || self.error.is_some() {
+        if self.result.is_some() {
             window.close_dialog(cx);
         } else if self.on_last_step() {
             self.run(window, cx);
@@ -689,7 +755,7 @@ impl ImportDialog {
         let made = self.target == Target::New && self.result.as_ref().is_some_and(|result| result.inserted > 0);
         if let Some(table) = self.loaded_table.take().filter(|_| made) {
             if !self.tables.contains(&table) {
-                self.tables.push(table.clone());
+                Rc::make_mut(&mut self.tables).push(table.clone());
             }
             self.existing = table;
             self.target = Target::Existing;
@@ -703,6 +769,7 @@ impl ImportDialog {
         self.preview_error = None;
         self.mapping.clear();
         self.column_types.clear();
+        self.truncate = false;
         self.reset_run();
         self.step = Step::File;
         cx.notify();
@@ -923,7 +990,7 @@ impl ImportDialog {
             has_header: self.has_header,
             can_run: self.can_run(cx),
             existing: (self.target == Target::Existing).then(|| self.existing.clone()),
-            tables: self.tables.clone(),
+            tables: self.tables.to_vec(),
             truncate: self.truncate,
             path: self.path.clone(),
             preview_rows: self.preview.as_ref().map(|preview| preview.total_rows as usize),

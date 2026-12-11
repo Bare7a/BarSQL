@@ -3,7 +3,7 @@ use barsql_core::TableInfo;
 use super::catalog::{Catalog, TableBinding};
 use super::functions::{CallForm, FunctionDoc};
 use super::query::{ParsedQuery, resolve_dot_completion};
-use super::quoting::{is_quote_forcing_keyword, unquote_ident};
+use super::quoting::is_quote_forcing_keyword;
 use super::tokens::{Token, TokenKind, tokenize};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,17 +92,25 @@ pub fn analyze_hover(stmt_text: &str, offset: usize, parsed: &ParsedQuery, catal
     let mut segments: Vec<String> = Vec::new();
     let mut k = idx;
     while segments.len() < 2 && k >= 2 && tokens[k - 1].is_punct(".") && tokens[k - 2].is_ident_like() {
-        segments.insert(0, tokens[k - 2].text.to_string());
+        segments.insert(0, tokens[k - 2].ident_text());
         k -= 2;
     }
     if !segments.is_empty() {
-        let qual = unquote_ident(segments.last().map_or("", String::as_str));
+        let qual = segments.last().cloned().unwrap_or_default();
         let qual_lc = qual.to_lowercase();
         if let Some(cols) = parsed.virtual_columns.get(&qual_lc) {
             if !cols.iter().any(|c| c.to_lowercase() == name_lc) {
                 return None;
             }
             return found(HoverSubject::DerivedColumn { name, source: qual, cte: parsed.is_cte(&qual_lc) });
+        }
+        // The table in `schema.table`.
+        if segments.len() == 1 && catalog.has_schema_of_tables(&qual_lc) {
+            let table = catalog
+                .tables
+                .iter()
+                .find(|t| t.schema.to_lowercase() == qual_lc && t.name.to_lowercase() == name_lc)?;
+            return found(HoverSubject::Table { table: table.clone(), alias: None });
         }
         let binding = resolve_dot_completion(&segments, parsed, catalog)?;
         return found(HoverSubject::Column(ColumnLookup { bindings: vec![binding], name: name_lc }));

@@ -1,7 +1,7 @@
 // Byte-level lexing primitives. Offsets are byte offsets into the text; helpers return None when the input
 // ends inside the construct.
 
-use super::rules::HashComment;
+use super::rules::{HashComment, LexRules};
 
 // Unicode whitespace: \t \n \v \f \r, the space separators (Zs), U+2028, U+2029 and U+FEFF.
 pub fn is_space(c: char) -> bool {
@@ -14,10 +14,6 @@ pub fn is_space(c: char) -> bool {
 
 pub fn char_at(text: &str, i: usize) -> Option<char> {
     text.get(i..).and_then(|rest| rest.chars().next())
-}
-
-pub(crate) fn trim_spaces(s: &str) -> &str {
-    s.trim_matches(is_space)
 }
 
 // MySQL only opens a `--` comment when whitespace, a control character or the end follows the dashes, so
@@ -61,6 +57,40 @@ pub(crate) fn block_comment_end(b: &[u8], from: usize, nested: bool) -> Option<u
         }
     }
     None
+}
+
+pub(crate) fn exec_comment_at(b: &[u8], i: usize) -> bool {
+    b[i..].starts_with(b"/*!") || b[i..].starts_with(b"/*M!")
+}
+
+// End of the comment starting at `i` and whether it is closed, or None when none starts there. With
+// `rules.exec_comments`, /*! … */ and /*M! … */ are code.
+pub fn comment_at(text: &str, i: usize, rules: &LexRules) -> Option<(usize, bool)> {
+    let b = text.as_bytes();
+    let dash = dash_comment_at(b, i, rules.dash_needs_space);
+    let end = if dash || hash_comment_at(b, i, rules.hash_comments) {
+        line_comment_end(b, i + if dash { 2 } else { 1 })
+    } else if b.get(i) == Some(&b'/') && b.get(i + 1) == Some(&b'*') && !(rules.exec_comments && exec_comment_at(b, i))
+    {
+        block_comment_end(b, i, rules.nested_block_comments)
+    } else {
+        return None;
+    };
+    Some((end.unwrap_or(b.len()), end.is_some()))
+}
+
+// First offset from `i` that isn't whitespace or a comment, or the text's length.
+pub fn skip_trivia(text: &str, mut i: usize, rules: &LexRules) -> usize {
+    while let Some(c) = char_at(text, i) {
+        if is_space(c) {
+            i += c.len_utf8();
+        } else if let Some((end, _)) = comment_at(text, i, rules) {
+            i = end;
+        } else {
+            return i;
+        }
+    }
+    i.min(text.len())
 }
 
 // Index past the closing quote, or None when unterminated. A doubled quote stands for one.
@@ -132,9 +162,20 @@ pub(crate) fn dollar_quoted_end(b: &[u8], i: usize) -> Option<usize> {
     b[body..].windows(tag_len).position(|w| w == tag).map(|ix| body + ix + tag_len)
 }
 
+// Reads back only over the whitespace before `i`.
 pub(crate) fn at_line_start(sql: &str, i: usize) -> bool {
-    let line_start = sql[..i].rfind('\n').map_or(0, |p| p + 1);
-    trim_spaces(&sql[line_start..i]).is_empty()
+    sql[..i].chars().rev().inspect(|_| count_line_start_scan()).take_while(|&c| c != '\n').all(is_space)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LINE_START_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline(always)]
+fn count_line_start_scan() {
+    #[cfg(test)]
+    LINE_START_SCANS.with(|n| n.set(n.get() + 1));
 }
 
 // mysql client `DELIMITER xx` line at the start of `rest`. Returns the new terminator and the line's length,
@@ -228,12 +269,29 @@ mod tests {
             ("GOTO done", None),
             ("GO2", None),
             ("GO 0", None),
+            ("GO 50000", Some((50_000, 8))),
+            ("GO 100000000", Some((100_000_000, 12))),
+            ("GO 99999999999", None),
             ("GO x", None),
             ("G", None),
         ];
         for (rest, want) in cases {
             assert_eq!(go_line(rest), *want, "{rest:?}");
         }
+    }
+
+    #[test]
+    fn trivia_follows_the_dialect() {
+        use super::super::LexRules;
+        let pg = LexRules::POSTGRES;
+        let mysql = LexRules::MYSQL;
+        assert_eq!(skip_trivia(" /* a /* b */ */\u{a0}x", 0, &pg), 18);
+        assert_eq!(skip_trivia("# n\n--x", 0, &mysql), 4);
+        assert_eq!(skip_trivia("/*!1 x */", 0, &mysql), 0);
+        assert_eq!(skip_trivia("/*!1 x */", 0, &LexRules { exec_comments: false, ..mysql }), 9);
+        assert_eq!(skip_trivia("-- x", 0, &pg), 4);
+        assert_eq!(comment_at("/* x", 0, &pg), Some((4, false)));
+        assert_eq!(comment_at("-- x\ny", 0, &pg), Some((4, true)));
     }
 
     #[test]

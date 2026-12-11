@@ -97,6 +97,44 @@ fn flags_unknown_write_targets_and_qualified_misses() {
 }
 
 #[test]
+fn keywords_function_sources_and_system_tables_are_not_flagged() {
+    for sql in [
+        "INSERT INTO users (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET id = 2",
+        "SELECT * FROM users FOR UPDATE SKIP LOCKED",
+        "CREATE TABLE t (u int REFERENCES users ON UPDATE CASCADE ON DELETE SET NULL)",
+        "SELECT EXTRACT(YEAR FROM created_at), TRIM(BOTH ' ' FROM name) FROM users",
+        "SELECT SUBSTRING(name FROM 2 FOR 3) FROM users",
+        "SELECT * FROM generate_series(1, 3) AS g(n), users",
+        "SELECT * FROM users u, LATERAL unnest(u.tags) t JOIN LATERAL json_each(u.doc) j ON true",
+        "SELECT * FROM users u CROSS JOIN LATERAL (SELECT 1 AS n) x",
+        "SELECT * FROM pg_stat_activity",
+        "SELECT * FROM information_schema.tables JOIN pg_catalog.pg_class c ON true",
+        "SELECT * FROM sqlite_master",
+        "SELECT * FROM #tmp JOIN @t v ON 1 = 1",
+        "REVOKE SELECT ON users FROM alice",
+        "GRANT SELECT, UPDATE ON users TO alice",
+        "CREATE TRIGGER tr BEFORE UPDATE ON users FOR EACH ROW EXECUTE FUNCTION f()",
+    ] {
+        let driver = if sql.contains('#') { DriverType::SqlServer } else { DriverType::Postgres };
+        let out = collect_schema_diagnostics(sql, &catalog(driver), &SqlLabels::default());
+        assert!(out.is_empty(), "{sql}: {out:?}");
+    }
+    assert_eq!(pg("SELECT * FROM generate_series(1, 3) g, users u JOIN orders o ON true"), ["users", "orders"]);
+    assert_eq!(pg("INSERT INTO users (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET id = 2"), ["users"]);
+    assert_eq!(diags("SELECT * FROM userz FOR UPDATE"), [("userz".into(), "Unknown table \"userz\"".into())]);
+}
+
+#[test]
+fn non_ascii_table_names_are_whole_words() {
+    let catalog = catalog_of(DriverType::Postgres, &["año", "заказы", "表"]);
+    for sql in ["SELECT * FROM año", "SELECT * FROM заказы z JOIN 表 ON true"] {
+        assert!(collect_schema_diagnostics(sql, &catalog, &SqlLabels::default()).is_empty(), "{sql}");
+    }
+    let out = collect_schema_diagnostics("SELECT * FROM añox", &catalog, &SqlLabels::default());
+    assert_eq!(out.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["Unknown table \"añox\""]);
+}
+
+#[test]
 fn diagnostic_offsets_are_absolute_across_statements() {
     let sql = "SELECT * FROM users;\nSELECT * FROM ghost;";
     assert_eq!(diags(sql).iter().map(|d| d.0.as_str()).collect::<Vec<_>>(), ["ghost"]);
@@ -153,6 +191,17 @@ fn detects_transaction_control() {
     }
     assert_eq!(detect_transaction_control("BEGIN", Some(&DriverType::ClickHouse)), None);
     assert_eq!(detect_transaction_control("BEGIN", Some(&DriverType::Turso)), Some(Begin));
+}
+
+#[test]
+fn transaction_control_skips_comments_as_the_dialect_lexes_them() {
+    use TxnControl::*;
+    let (pg, mysql) = (Some(&DriverType::Postgres), Some(&DriverType::MySql));
+    assert_eq!(detect_transaction_control("/* a /* b */ c */ COMMIT", pg), Some(Commit));
+    assert_eq!(detect_transaction_control("COMMIT # done", mysql), Some(Commit));
+    assert_eq!(detect_transaction_control("# go\nROLLBACK;", mysql), Some(Rollback));
+    assert_eq!(detect_transaction_control("COMMIT /* open", pg), None);
+    assert_eq!(detect_transaction_control("BEGIN /*!50000 */ WORK", mysql), Some(Begin));
 }
 
 fn locale(lang: &str) -> serde_json::Value {

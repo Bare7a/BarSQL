@@ -6,7 +6,6 @@ use barsql_core::SqlDialect;
 use barsql_db::{Cell, ResultSet};
 use barsql_sql::{TypeFamily, type_family};
 use regex::{Regex, RegexBuilder};
-use serde_json::Value as Json;
 
 use crate::array_literal::array_value;
 use crate::export::{JsonObject, JsonValue, is_space};
@@ -14,15 +13,17 @@ use crate::export::{JsonObject, JsonValue, is_space};
 // An array, map or tuple shows as its JSON. Other text starting with { or [ that parses as JSON shows as that
 // value.
 fn parse_value(cell: Cell<'_>, type_name: &str) -> JsonValue {
+    #[cfg(test)]
+    tests::PARSED.with(|parsed| parsed.set(parsed.get() + 1));
     if let Cell::Text(text) = cell {
         if let Some(value) = array_value(text, type_name) {
             return value;
         }
         let trimmed = text.trim_matches(is_space);
         if (trimmed.starts_with('{') || trimmed.starts_with('['))
-            && let Ok(json) = serde_json::from_str::<Json>(trimmed)
+            && let Some(value) = JsonValue::parse(trimmed)
         {
-            return JsonValue::from_json(json);
+            return value;
         }
     }
     JsonValue::from_cell(cell)
@@ -79,27 +80,6 @@ pub fn flag(cell: Cell, type_name: &str) -> Option<bool> {
         }
         _ => None,
     }
-}
-
-// Visible columns in display order. A repeated name keeps its first position but its last value.
-fn row_object(
-    set: &ResultSet,
-    staged: Option<&StagedCells>,
-    row: usize,
-    columns: &[usize],
-    hide_nulls: bool,
-    dialect: Option<SqlDialect>,
-) -> JsonValue {
-    let mut object = JsonObject::default();
-    for &column in columns {
-        let cell = shown_cell(set, staged, row, column, dialect);
-        if hide_nulls && matches!(cell, Cell::Null) {
-            continue;
-        }
-        let meta = &set.columns[column];
-        object.insert(meta.name.clone(), parse_value(cell, &meta.type_name));
-    }
-    JsonValue::Object(object)
 }
 
 // A `/pattern/` query is a case-insensitive regex. If it doesn't compile it matches as plain text.
@@ -181,12 +161,109 @@ pub fn row_json(
     hide_nulls: bool,
     dialect: Option<SqlDialect>,
 ) -> Option<String> {
-    let value = row_object(set, staged, row, columns, hide_nulls, dialect);
-    let matcher = Matcher::new(query);
-    let shown = if matches!(matcher, Matcher::All) { Some(value) } else { filter(&value, &matcher) }?;
-    let mut out = String::new();
-    shown.write(&mut out, "");
-    Some(out)
+    RowValues::new(set, staged, row, columns, dialect).json(query, hide_nulls)
+}
+
+struct RowValue {
+    column: usize,
+    name: String,
+    value: JsonValue,
+    null: bool,
+    // The cell's own text, for values that aren't JSON.
+    display: Option<Arc<str>>,
+}
+
+// A row's cells parsed once, for `row_json` and `row_fields` with any filter.
+pub struct RowValues {
+    values: Vec<RowValue>,
+    text_len: usize,
+}
+
+impl RowValues {
+    pub fn new(
+        set: &ResultSet,
+        staged: Option<&StagedCells>,
+        row: usize,
+        columns: &[usize],
+        dialect: Option<SqlDialect>,
+    ) -> Self {
+        let mut text_len = 0;
+        let values = columns
+            .iter()
+            .map(|&column| {
+                let cell = shown_cell(set, staged, row, column, dialect);
+                text_len += cell.display().map_or(0, str::len);
+                let meta = &set.columns[column];
+                let value = parse_value(cell, &meta.type_name);
+                let json = matches!(value, JsonValue::Object(_) | JsonValue::Array(_));
+                let display = if json { None } else { cell.display().map(Into::into) };
+                RowValue { column, name: meta.name.clone(), value, null: matches!(cell, Cell::Null), display }
+            })
+            .collect();
+        Self { values, text_len }
+    }
+
+    // Bytes of cell text the row holds.
+    pub fn text_len(&self) -> usize {
+        self.text_len
+    }
+
+    fn visible(&self, hide_nulls: bool) -> impl Iterator<Item = &RowValue> {
+        self.values.iter().filter(move |value| !(hide_nulls && value.null))
+    }
+
+    // Visible columns in display order. A repeated name keeps its first position but its last value.
+    fn object(&self, hide_nulls: bool) -> JsonValue {
+        let mut object = JsonObject::default();
+        for value in self.visible(hide_nulls) {
+            object.insert(value.name.clone(), value.value.clone());
+        }
+        JsonValue::Object(object)
+    }
+
+    // What `row_json` returns.
+    pub fn json(&self, query: &str, hide_nulls: bool) -> Option<String> {
+        let matcher = Matcher::new(query);
+        let value = self.object(hide_nulls);
+        let shown = if matches!(matcher, Matcher::All) { Some(value) } else { filter(&value, &matcher) }?;
+        let mut out = String::new();
+        shown.write(&mut out, "");
+        Some(out)
+    }
+
+    // Whether `json` is Some, without writing it.
+    pub fn matches(&self, query: &str, hide_nulls: bool) -> bool {
+        let matcher = Matcher::new(query);
+        matches!(matcher, Matcher::All) || filter(&self.object(hide_nulls), &matcher).is_some()
+    }
+
+    // What `row_fields` returns.
+    pub fn fields(&self, query: &str, hide_nulls: bool) -> Vec<RowField> {
+        let matcher = Matcher::new(query);
+        let mut fields = Vec::new();
+        for RowValue { column, name, value, null, display } in self.visible(hide_nulls) {
+            let hit = matcher.matches(name)
+                || match value {
+                    JsonValue::Object(_) => filter(value, &matcher).is_some(),
+                    _ => matcher.matches(&match_text(value)),
+                };
+            if !hit {
+                continue;
+            }
+            let shown = match display {
+                Some(text) => Some(text.clone()),
+                None if *null => None,
+                None => {
+                    let mut out = String::new();
+                    value.write(&mut out, "");
+                    Some(out.into())
+                }
+            };
+            let json = display.is_none() && shown.is_some();
+            fields.push(RowField { column: *column, value: shown, json });
+        }
+        fields
+    }
 }
 
 // `value` is None for NULL; JSON, arrays and maps come pretty-printed. Shared, as each frame draws it.
@@ -207,35 +284,7 @@ pub fn row_fields(
     hide_nulls: bool,
     dialect: Option<SqlDialect>,
 ) -> Vec<RowField> {
-    let matcher = Matcher::new(query);
-    let mut fields = Vec::new();
-    for &column in columns {
-        let cell = shown_cell(set, staged, row, column, dialect);
-        if hide_nulls && matches!(cell, Cell::Null) {
-            continue;
-        }
-        let meta = &set.columns[column];
-        let value = parse_value(cell, &meta.type_name);
-        let hit = matcher.matches(&meta.name)
-            || match &value {
-                JsonValue::Object(_) => filter(&value, &matcher).is_some(),
-                _ => matcher.matches(&match_text(&value)),
-            };
-        if !hit {
-            continue;
-        }
-        let json = matches!(value, JsonValue::Object(_) | JsonValue::Array(_));
-        let shown = match json {
-            true => {
-                let mut out = String::new();
-                value.write(&mut out, "");
-                Some(out.into())
-            }
-            false => cell.display().map(Into::into),
-        };
-        fields.push(RowField { column, value: shown, json });
-    }
-    fields
+    RowValues::new(set, staged, row, columns, dialect).fields(query, hide_nulls)
 }
 
 // Caps what a broad filter like /./ marks.
@@ -298,8 +347,30 @@ mod tests {
     use std::sync::Arc;
 
     use barsql_db::{ChunkBuilder, ColumnMeta};
+    use serde_json::Value as Json;
 
     use super::*;
+
+    thread_local! {
+        pub(super) static PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn row_values_parse_each_cell_once_for_every_view() {
+        let columns = [("id", "INT"), ("meta", "JSON"), ("gone", "TEXT"), ("meta", "JSON")];
+        let row = typed_set(&columns, &[Some("7"), Some("{\"a\":[1,2]}"), None, Some("{\"b\":true}")]);
+        let all = [0, 1, 2, 3];
+        PARSED.with(|parsed| parsed.set(0));
+        let values = RowValues::new(&row, None, 0, &all, None);
+        for (query, hide_nulls) in [("", false), ("", true), ("b", false), ("zzz", true), ("/^a/", false)] {
+            assert_eq!(values.json(query, hide_nulls), row_json(&row, None, 0, &all, query, hide_nulls, None));
+            assert_eq!(values.matches(query, hide_nulls), values.json(query, hide_nulls).is_some());
+            assert_eq!(values.fields(query, hide_nulls), row_fields(&row, None, 0, &all, query, hide_nulls, None));
+        }
+        assert_eq!(values.text_len(), 1 + 11 + 10);
+        // One RowValues plus one per row_json/row_fields call above.
+        assert_eq!(PARSED.with(|parsed| parsed.get()), 4 * (1 + 10));
+    }
 
     fn set(columns: &[&str], cells: &[Option<&str>]) -> ResultSet {
         let typed: Vec<(&str, &str)> = columns.iter().map(|name| (*name, "TEXT")).collect();
@@ -426,6 +497,13 @@ mod tests {
         assert_eq!(object(&payload, &[0], ""), Some(serde_json::json!({ "payload": { "a": 1, "b": [2, 3] } })));
         let broken = set(&["payload"], &[Some("{not valid json}")]);
         assert_eq!(object(&broken, &[0], ""), Some(serde_json::json!({ "payload": "{not valid json}" })));
+        let exact =
+            set(&["doc"], &[Some("{\"big\":1e+21,\"pi\":0.123456789012345678,\"price\":10.50,\"b\":1,\"b\":2}")]);
+        assert_eq!(
+            row_json(&exact, None, 0, &[0], "", false, None).unwrap(),
+            "{\n  \"doc\": {\n    \"big\": 1e+21,\n    \"pi\": 0.123456789012345678,\n    \"price\": 10.50,\n    \"b\": 2\n  }\n}",
+            "numbers in JSON keep their text"
+        );
         let numbered = set(&["b", "10", "2"], &[Some("x"), Some("y"), Some("z")]);
         assert_eq!(
             row_json(&numbered, None, 0, &[0, 1, 2], "", false, None).unwrap(),

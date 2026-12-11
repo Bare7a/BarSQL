@@ -36,7 +36,7 @@ fn tables(names: &[&str]) -> Vec<TableInfo> {
 }
 
 fn columns(entries: &[(&str, Vec<ColumnInfo>)]) -> ColumnMap {
-    entries.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    entries.iter().map(|(k, v)| (k.to_string(), Arc::new(v.clone()))).collect()
 }
 
 struct Setup {
@@ -219,6 +219,44 @@ fn existing_contexts_are_unchanged() {
     assert!(has_all(&labels("SELECT * FROM users "), &["WHERE", "JOIN"]));
 }
 
+#[test]
+fn bracket_quoted_qualifiers_complete() {
+    let setup = Setup::standard(DriverType::SqlServer);
+    let cols = |sql: &str| {
+        let items = setup.loaded_items(sql);
+        items.into_iter().map(|i| i.label).filter(|l| ALL_COLS.contains(&l.as_str())).collect::<Vec<_>>()
+    };
+    assert_eq!(cols("SELECT * FROM users [o] WHERE [o]."), ALL_COLS);
+    assert_eq!(cols("SELECT [public].[users]."), ALL_COLS);
+    let tables: Vec<String> = setup.items("SELECT * FROM [public].").into_iter().map(|i| i.label).collect();
+    assert!(has_all(&tables, &["users", "orders"]), "{tables:?}");
+}
+
+#[test]
+fn non_ascii_table_names_complete_past_the_first_letter() {
+    let setup = Setup::new(PG, tables(&["заказы", "año"]), ColumnMap::new());
+    let labels = |sql: &str| setup.items(sql).into_iter().map(|i| i.label).collect::<Vec<_>>();
+    assert!(has(&labels("SELECT * FROM зак"), "заказы"));
+    assert!(has(&labels("SELECT * FROM añ"), "año"));
+    assert_eq!(
+        slot("SELECT * FROM año"),
+        CursorSlot::Table { prefix: "año".into(), replace_len: 4, leading_space: false }
+    );
+}
+
+#[test]
+fn closed_subqueries_and_ctes_leave_the_outer_clauses_open() {
+    for sql in [
+        "WITH r AS (SELECT * FROM orders WHERE id = 1) SELECT * FROM users ",
+        "SELECT * FROM users u JOIN (SELECT * FROM orders WHERE id = 1) o ON true ",
+    ] {
+        assert!(has_all(&labels(sql), &["WHERE", "GROUP BY"]), "{sql}");
+    }
+    assert!(has(&labels("WITH r AS (SELECT * FROM orders WHERE id = 1) SELECT * FROM users "), "JOIN"));
+    assert!(has(&labels("WITH r AS (SELECT * FROM orders) SELECT * "), "FROM"));
+    assert!(has(&labels("SELECT * FROM users WHERE id IN (SELECT id FROM orders "), "WHERE"));
+}
+
 fn cap_setup() -> Setup {
     Setup::new(PG, vec![table("Users")], columns(&[("public.Users", user_columns())]))
 }
@@ -267,6 +305,28 @@ fn reserved_words_need_quotes() {
     assert!(identifier_needs_quote("user", &DriverType::Sqlite));
     assert!(!identifier_needs_quote("email", &PG));
     assert!(!identifier_needs_quote("created_at", &PG));
+}
+
+#[test]
+fn each_engine_quotes_its_own_reserved_words() {
+    let cases = [
+        ("to", PG, true),
+        ("window", PG, true),
+        ("current_timestamp", PG, true),
+        ("rank", PG, false),
+        ("rank", DriverType::MySql, true),
+        ("groups", DriverType::MySql, true),
+        ("interval", DriverType::MySql, true),
+        ("sql_calc_found_rows", DriverType::MySql, true),
+        ("percent", DriverType::SqlServer, true),
+        ("top", DriverType::SqlServer, true),
+        ("rank", DriverType::SqlServer, false),
+        ("transaction", DriverType::Sqlite, true),
+        ("rank", DriverType::ClickHouse, false),
+    ];
+    for (name, driver, want) in cases {
+        assert_eq!(identifier_needs_quote(name, &driver), want, "{driver}: {name}");
+    }
 }
 
 fn join_setup() -> Setup {
@@ -455,6 +515,16 @@ fn the_item_cap_keeps_the_best_ranked_matches() {
     let items = Setup::new(PG, many, ColumnMap::new()).items("SELECT * FROM tbl");
     assert_eq!(items.len(), 100);
     assert_eq!(items[0].label, "tbl_exact");
+}
+
+#[test]
+fn the_item_cap_keeps_tables_in_catalog_order() {
+    let many: Vec<TableInfo> = (0..300)
+        .flat_map(|i| [table(&format!("x_tbl_{i}")), table(&format!("tbl_{i}")), table(&format!("t_b_l{i}"))])
+        .collect();
+    let items = Setup::new(PG, many, ColumnMap::new()).items("SELECT * FROM tbl");
+    let want: Vec<String> = (0..100).map(|i| format!("tbl_{i}")).collect();
+    assert_eq!(items.into_iter().map(|i| i.label).collect::<Vec<_>>(), want);
 }
 
 const WHERE_COL: &str = "SELECT * FROM users WHERE name ";
@@ -888,4 +958,15 @@ fn spread_out_letters_find_tables_and_columns() {
     items.sort_by(|a, b| a.sort_text.cmp(&b.sort_text));
     let order: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
     assert_eq!(order, ["url_map", "user_roles"], "a prefix outranks spread letters");
+}
+
+// The editor hands over the schema cache's column lists; completion reads them in place.
+#[test]
+fn loaded_columns_are_shared_not_copied() {
+    let cached = Arc::new(user_columns());
+    let columns = ColumnMap::from([("public.users".to_string(), cached.clone())]);
+    let setup = Setup::new(PG, tables(&["users"]), columns);
+    let offered: Vec<String> = setup.items("SELECT * FROM users WHERE ").into_iter().map(|i| i.label).collect();
+    assert!(has_all(&offered, &ALL_COLS), "{offered:?}");
+    assert!(Arc::ptr_eq(&setup.columns["public.users"], &cached));
 }

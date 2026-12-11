@@ -248,8 +248,11 @@
         "SELECT $tag$c;$$;d$tag$"
       ],
       "sqlite": [
-        "SELECT $$a;b$$",
-        "SELECT $tag$c;$$;d$tag$"
+        "SELECT $$a",
+        "b$$",
+        "SELECT $tag$c",
+        "$$",
+        "d$tag$"
       ],
       "tsql": [
         "SELECT $$a;b$$; SELECT $tag$c;$$;d$tag$"
@@ -273,7 +276,8 @@
         "SELECT f()"
       ],
       "sqlite": [
-        "CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1; END $$ LANGUAGE plpgsql",
+        "CREATE FUNCTION f() RETURNS int AS $$ BEGIN RETURN 1",
+        "END $$ LANGUAGE plpgsql",
         "SELECT f()"
       ],
       "tsql": [
@@ -818,7 +822,8 @@
         "SELECT 2"
       ],
       "sqlite": [
-        "SELECT $heredoc$a;b$heredoc$",
+        "SELECT $heredoc$a",
+        "b$heredoc$",
         "SELECT 2"
       ],
       "tsql": [

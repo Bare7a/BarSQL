@@ -17,6 +17,8 @@ pub struct DdlColumn {
     pub identity: String,
     // Overrides `default`, since a generated column can't have one. SQL Server's includes PERSISTED.
     pub generated: String,
+    // PostgreSQL 18's VIRTUAL rather than STORED.
+    pub generated_virtual: bool,
 }
 
 pub fn render_column(driver: &DriverType, col: &DdlColumn) -> String {
@@ -33,7 +35,8 @@ pub fn render_column(driver: &DriverType, col: &DdlColumn) -> String {
         out.push_str(&quote_ident(driver, &col.collation));
     }
     if !col.generated.is_empty() {
-        out.push_str(&format!(" GENERATED ALWAYS AS ({}) STORED", col.generated));
+        let kind = if col.generated_virtual { "VIRTUAL" } else { "STORED" };
+        out.push_str(&format!(" GENERATED ALWAYS AS ({}) {kind}", col.generated));
     } else if !col.identity.is_empty() {
         out.push_str(&format!(" GENERATED {} AS IDENTITY", col.identity));
     } else if !col.default.is_empty() {
@@ -184,6 +187,10 @@ mod tests {
             (
                 DdlColumn { generated: "qty * price".into(), default: "ignored".into(), ..col("total", "numeric") },
                 r#""total" numeric GENERATED ALWAYS AS (qty * price) STORED"#,
+            ),
+            (
+                DdlColumn { generated: "qty * 2".into(), generated_virtual: true, ..col("twice", "int") },
+                r#""twice" int GENERATED ALWAYS AS (qty * 2) VIRTUAL"#,
             ),
             (DdlColumn { collation: "C".into(), ..col("name", "text") }, r#""name" text COLLATE "C""#),
             (col("we\"ird", "text"), r#""we""ird" text"#),

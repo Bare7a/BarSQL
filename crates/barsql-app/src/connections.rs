@@ -1,14 +1,16 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use barsql_core::scope;
 use barsql_core::{
     ColumnInfo, ConnectionConfig, ConnectionStatus, ConstraintInfo, DatabaseInfo, FunctionList, IndexInfo, ObjectRef,
-    QueryError, ReferencingKey, RoutineInfo, SchemaBundle, SchemaInfo, SchemaTables, TableInfo, TableSize, TriggerInfo,
+    QueryError, ReferencingKey, RoutineInfo, SchemaBundle, SchemaTables, TableInfo, TableSize, TriggerInfo,
 };
 use barsql_db::Engine;
 use barsql_storage::ConnectionFolder;
+use futures_util::future::BoxFuture;
 
 use crate::events::AppEvent;
 use crate::stores::storage_error;
@@ -18,6 +20,7 @@ use crate::{BarApp, CHANGE_ENGINE, PooledEngine, for_mcp, lock};
 pub(crate) const SCHEMA_TIMEOUT: Duration = Duration::from_secs(15);
 // Completion and hover call this on cache misses.
 const COLUMNS_TIMEOUT: Duration = Duration::from_secs(5);
+static COUNT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) async fn within<T>(
     limit: Duration,
@@ -71,8 +74,11 @@ impl BarApp {
     }
 
     pub(crate) async fn delete_connection_inner(&self, id: &str) -> Result<bool, QueryError> {
+        // Deleted first, so a connect queued behind the disconnect finds nothing to open.
+        let deleted = self.inner.stores.connections.delete(id).map_err(storage_error)?;
         self.disconnect(id).await;
-        self.inner.stores.connections.delete(id).map_err(storage_error)
+        self.inner.stores.shared_folders.unlink_everywhere(id).map_err(storage_error)?;
+        Ok(deleted)
     }
 
     pub fn reorder_connections(&self, ordered_ids: &[String]) -> Result<(), QueryError> {
@@ -110,18 +116,28 @@ impl BarApp {
     }
 
     pub(crate) async fn engine(&self, id: &str) -> Result<Engine, QueryError> {
-        let cfg = self.config(id)?;
-        let key = cfg.id.clone();
-        self.pooled_engine(&key, cfg).await
+        let key = self.config(id)?.id;
+        self.locked_engine(&key, || self.config(id)).await
     }
 
     // Reconnects when the connection's settings changed since the engine was opened. `key` may be a CHANGE_ENGINE one.
-    pub(crate) async fn pooled_engine(&self, key: &str, mut cfg: ConnectionConfig) -> Result<Engine, QueryError> {
+    pub(crate) async fn pooled_engine(&self, key: &str, cfg: ConnectionConfig) -> Result<Engine, QueryError> {
+        let id = key.strip_suffix(CHANGE_ENGINE).unwrap_or(key);
+        self.locked_engine(key, || self.config(id).map(|_| cfg)).await
+    }
+
+    // `resolve` runs under the connect lock, so a delete queued ahead of this call wins.
+    async fn locked_engine(
+        &self,
+        key: &str,
+        resolve: impl FnOnce() -> Result<ConnectionConfig, QueryError>,
+    ) -> Result<Engine, QueryError> {
+        let flight = self.connect_lock(key);
+        let _flight = flight.lock().await;
+        let mut cfg = resolve()?;
         cfg.normalize();
         cfg.validate().map_err(QueryError::message)?;
         let fingerprint = cfg.fingerprint();
-        let flight = self.connect_lock(key);
-        let _flight = flight.lock().await;
         let existing = lock(&self.inner.engines).get_mut(key).map(|pooled| {
             pooled.last_used = Instant::now();
             pooled.clone()
@@ -230,11 +246,6 @@ impl BarApp {
         within(SCHEMA_TIMEOUT, engine.round_trip()).await
     }
 
-    pub(crate) async fn list_schemas_inner(&self, id: &str) -> Result<Vec<SchemaInfo>, QueryError> {
-        let engine = self.engine(id).await?;
-        within(SCHEMA_TIMEOUT, engine.list_schemas()).await
-    }
-
     pub(crate) async fn list_tables_inner(&self, id: &str, schema: &str) -> Result<Vec<TableInfo>, QueryError> {
         let engine = self.engine(id).await?;
         within(SCHEMA_TIMEOUT, engine.list_tables(schema)).await
@@ -331,19 +342,30 @@ impl BarApp {
         table: &str,
         filter: &str,
     ) -> Result<i64, QueryError> {
-        let key = format!("count:{id}:{schema}.{table}");
-        let (job, cancel) = self.inner.jobs.start(&key, id);
-        let result = async {
-            let engine = self.engine(id).await?;
-            barsql_sql::validate_table_filter(&engine.driver(), filter).map_err(QueryError::message)?;
-            let sql = barsql_sql::dml::build_count(&engine.driver(), schema, table, filter);
-            let mut session = engine.session().await?;
-            let result = session.buffered(&sql, &cancel).await?;
-            result.text(0, 0).and_then(|count| count.parse().ok()).ok_or_else(|| QueryError::message("no row count"))
-        }
-        .await;
-        self.inner.jobs.end(&key, job);
-        result
+        let key = format!("count:{}", COUNT_SEQ.fetch_add(1, Ordering::Relaxed));
+        self.count_job(&key, id, schema, table, filter).await
+    }
+
+    // `job` is the caller's: cancel_query(job) stops it, and a new count with the same job replaces it.
+    pub fn count_matching_as<'a>(
+        &'a self,
+        job: &'a str,
+        id: &'a str,
+        schema: &'a str,
+        table: &'a str,
+        filter: &'a str,
+    ) -> BoxFuture<'a, Result<i64, QueryError>> {
+        Box::pin(self.count_job(job, id, schema, table, filter))
+    }
+
+    async fn count_job(&self, key: &str, id: &str, schema: &str, table: &str, filter: &str) -> Result<i64, QueryError> {
+        let job = self.inner.jobs.start(key, id);
+        let engine = self.engine(id).await?;
+        barsql_sql::validate_table_filter(&engine.driver(), filter).map_err(QueryError::message)?;
+        let sql = barsql_sql::dml::build_count(&engine.driver(), schema, table, filter);
+        let mut session = engine.session().await?;
+        let result = session.buffered(&sql, &job.cancel).await?;
+        result.text(0, 0).and_then(|count| count.parse().ok()).ok_or_else(|| QueryError::message("no row count"))
     }
 
     pub fn list_folders(&self) -> Vec<ConnectionFolder> {
@@ -489,6 +511,61 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_connect_queued_around_a_delete_opens_nothing() {
+        for connect_first in [true, false] {
+            let (app, id, _dir) = setup().await;
+            let flight = app.connect_lock(&id).lock_owned().await;
+            let connect = || {
+                let (app, id) = (app.clone(), id.clone());
+                tokio::spawn(async move { app.engine(&id).await.map(|_| ()) })
+            };
+            let pause = || tokio::time::sleep(Duration::from_millis(50));
+            let early = connect_first.then(connect);
+            pause().await;
+            let delete = tokio::spawn({
+                let (app, id) = (app.clone(), id.clone());
+                async move { app.delete_connection(&id).await }
+            });
+            pause().await;
+            let late = (!connect_first).then(connect);
+            pause().await;
+            drop(flight);
+            assert!(delete.await.unwrap().unwrap());
+            let connected = early.or(late).unwrap().await.unwrap();
+            assert!(connected.is_err(), "connect_first {connect_first}");
+            assert!(!app.is_connected(&id), "connect_first {connect_first}");
+        }
+    }
+
+    #[tokio::test]
+    async fn counts_of_one_table_run_side_by_side_and_their_caller_can_stop_one() {
+        let (app, id, _dir) = setup().await;
+        assert_eq!(
+            run_error(&app, &id, "tab", "CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1), (2)").await,
+            None
+        );
+        let flight = app.connect_lock(&id).lock_owned().await;
+        let count = |job: Option<&'static str>, filter: &'static str| {
+            let (app, id) = (app.clone(), id.clone());
+            tokio::spawn(async move {
+                match job {
+                    Some(job) => app.count_matching_as(job, &id, "main", "t", filter).await,
+                    None => app.count_matching(&id, "main", "t", filter).await,
+                }
+            })
+        };
+        let all = count(None, "");
+        let some = count(None, "a > 1");
+        let stopped = count(Some("tab:count"), "");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(app.cancel_query("tab:count"));
+        drop(flight);
+        assert_eq!(all.await.unwrap().unwrap(), 2);
+        assert_eq!(some.await.unwrap().unwrap(), 1);
+        assert!(stopped.await.unwrap().unwrap_err().cancelled);
+    }
+
+    #[tokio::test]
     async fn mcp_mode_reaches_only_shared_connections_reads_only_and_saves_nothing() {
         let (app, private, dir) = setup().await;
         let data = dir.path().join("data");
@@ -501,6 +578,8 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let shared = app.save_connection(cfg).await.unwrap().id;
+        // A read-only session doesn't create the file.
+        app.connect(&shared).await.unwrap();
         let mcp = BarApp::open_for_mcp(&data, tokio::runtime::Handle::current()).unwrap();
         let listed: Vec<_> = mcp.list_connections().into_iter().map(|cfg| (cfg.id, cfg.read_only)).collect();
         assert_eq!(listed, [(shared.clone(), true)]);

@@ -1,10 +1,12 @@
+use std::ops::Range;
 use std::rc::Rc;
 
 use barsql_core::{ColumnInfo, ConnectionConfig};
-use barsql_sql::schema_diff::{ColumnDiff, TableDiff, diff, sync_script};
+use barsql_sql::schema_diff::{ColumnDiff, TableDiff, Tables, diff, sync_script};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
+use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, StyledExt, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -12,12 +14,13 @@ use gpui_kit::*;
 use crate::form::{self, LargeButton as _};
 use crate::i18n::{t, t_count, t_with};
 use crate::modal::{self, Modal};
-use crate::schema::{self, Schemas};
+use crate::schema::{self, Schemas, TableColumns};
+use crate::scrollbars::HoverScrollbar as _;
 use crate::state;
 use crate::toast;
 use crate::tokens::{ICON_XS, TEXT_SM, TEXT_XS};
 
-// Tables a side loads.
+// Tables a side loads. The result says when a side has more.
 const MAX_TABLES: usize = 500;
 
 type OnScript = Rc<dyn Fn(ConnectionConfig, String, &mut Window, &mut App)>;
@@ -25,8 +28,22 @@ type OnScript = Rc<dyn Fn(ConnectionConfig, String, &mut Window, &mut App)>;
 enum Compare {
     Idle,
     Loading,
-    Ready { diffs: Vec<TableDiff>, script: String },
+    // `partial` says which sides had more tables than were compared. `rows` are the listed table and column
+    // indices in `diffs`.
+    Ready { diffs: Vec<TableDiff>, rows: Vec<(usize, Option<usize>)>, script: SharedString, partial: Vec<SharedString> },
     Failed(String),
+}
+
+// Each table, then each changed table's columns under it.
+fn list_rows(diffs: &[TableDiff]) -> Vec<(usize, Option<usize>)> {
+    let mut rows = Vec::new();
+    for (ix, table) in diffs.iter().enumerate() {
+        rows.push((ix, None));
+        if let TableDiff::Changed { columns, .. } = table {
+            rows.extend((0..columns.len()).map(|column| (ix, Some(column))));
+        }
+    }
+    rows
 }
 
 // Compares one schema with another of the same kind of database, and writes the SQL that brings the second up to
@@ -38,6 +55,8 @@ pub struct SchemaDiffView {
     target: usize,
     target_schema: Option<String>,
     state: Compare,
+    max_tables: usize,
+    scroll: UniformListScrollHandle,
     on_script: OnScript,
     _schemas: Subscription,
     _task: Task<()>,
@@ -59,6 +78,8 @@ impl SchemaDiffView {
             target: 0,
             target_schema: None,
             state: Compare::Idle,
+            max_tables: MAX_TABLES,
+            scroll: UniformListScrollHandle::new(),
             on_script,
             _schemas: cx.observe_global::<Schemas>(|this, cx| {
                 this.pick_default_schema(cx);
@@ -83,11 +104,23 @@ impl SchemaDiffView {
     fn set_target(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.target = ix.min(self.targets.len() - 1);
         self.target_schema = None;
-        self.state = Compare::Idle;
+        self.reset();
         let target = self.target().clone();
         schema::ensure_loaded(&target.id, target.driver.clone(), cx);
         self.pick_default_schema(cx);
         cx.notify();
+    }
+
+    fn set_target_schema(&mut self, schema: String, cx: &mut Context<Self>) {
+        self.target_schema = Some(schema);
+        self.reset();
+        cx.notify();
+    }
+
+    // Drops the result and any comparison still running, which was for the old target.
+    fn reset(&mut self) {
+        self.state = Compare::Idle;
+        self._task = Task::ready(());
     }
 
     // Another schema of the same connection, or the same-named one elsewhere.
@@ -108,7 +141,7 @@ impl SchemaDiffView {
     }
 
     // The script that syncs the target, once a comparison found differences.
-    fn script(&self) -> Option<String> {
+    fn script(&self) -> Option<SharedString> {
         match &self.state {
             Compare::Ready { script, .. } if !script.is_empty() => Some(script.clone()),
             _ => None,
@@ -119,7 +152,7 @@ impl SchemaDiffView {
         let Some(script) = self.script() else { return };
         let (on_script, target) = (self.on_script.clone(), self.target().clone());
         window.close_dialog(cx);
-        on_script(target, script, window, cx);
+        on_script(target, script.to_string(), window, cx);
     }
 
     // Enter opens the script once there is one, else compares.
@@ -136,17 +169,47 @@ impl SchemaDiffView {
         }
         let Some(target_schema) = self.target_schema.clone() else { return };
         let target = self.target().clone();
-        let source = schema::load_schema_columns(&self.source.id, &self.source_schema, MAX_TABLES, cx);
-        let other = schema::load_schema_columns(&target.id, &target_schema, MAX_TABLES, cx);
+        // Views have no table to create or alter, so neither side lists them.
+        let source = schema::load_table_columns(&self.source.id, &self.source_schema, self.max_tables, cx);
+        let other = schema::load_table_columns(&target.id, &target_schema, self.max_tables, cx);
         self.state = Compare::Loading;
         self._task = cx.spawn(async move |this, cx| {
             let (source, other) = (source.await, other.await);
             let _ = this.update(cx, |this, cx| {
+                if this.target().id != target.id || this.target_schema.as_ref() != Some(&target_schema) {
+                    return;
+                }
+                let sides =
+                    [(this.source.label(), this.source_schema.clone()), (target.label(), target_schema.clone())];
                 this.state = match (source, other) {
-                    (Ok((_, source)), Ok((_, other))) => {
-                        let diffs = diff(&source, &other);
-                        let script = sync_script(&target.driver, &target_schema, &diffs);
-                        Compare::Ready { diffs, script }
+                    (Ok((source_total, source)), Ok((other_total, other))) => {
+                        let counts = [(source.len(), source_total), (other.len(), other_total)];
+                        let partial = sides
+                            .iter()
+                            .zip(counts)
+                            .filter(|(_, (compared, total))| compared < total)
+                            .map(|((label, schema), (compared, total))| {
+                                let (compared, total) = (compared.to_string(), total.to_string());
+                                let name = format!("{label} · {schema}");
+                                let args = [
+                                    ("compared", compared.as_str()),
+                                    ("total", total.as_str()),
+                                    ("name", name.as_str()),
+                                ];
+                                t_with(cx, "schemaDiff.partial", &args)
+                            })
+                            .collect();
+                        match (complete(source), complete(other)) {
+                            (Ok(source), Ok(other)) => {
+                                let diffs = diff(&source, &other);
+                                let script = sync_script(&target.driver, &target_schema, &diffs).into();
+                                Compare::Ready { rows: list_rows(&diffs), diffs, script, partial }
+                            }
+                            (Err((table, error)), _) | (_, Err((table, error))) => {
+                                let args = [("table", table.as_str()), ("error", error.as_str())];
+                                Compare::Failed(t_with(cx, "schemaDiff.columnsFailed", &args).to_string())
+                            }
+                        }
                     }
                     (Err(error), _) | (_, Err(error)) => Compare::Failed(error),
                 };
@@ -189,11 +252,7 @@ impl SchemaDiffView {
                     let (this, name) = (this.clone(), name.clone());
                     let checked = picked.as_deref() == Some(name.as_str());
                     menu = menu.item(PopupMenuItem::new(name.clone()).checked(checked).on_click(move |_, _, cx| {
-                        let _ = this.update(cx, |view, cx| {
-                            view.target_schema = Some(name.clone());
-                            view.state = Compare::Idle;
-                            cx.notify();
-                        });
+                        let _ = this.update(cx, |view, cx| view.set_target_schema(name.clone(), cx));
                     }));
                 }
                 menu
@@ -223,23 +282,55 @@ impl SchemaDiffView {
             )
     }
 
-    fn results(&self, cx: &App) -> AnyElement {
-        let theme = cx.theme();
-        let note = |text: SharedString| form::empty_state(None, text, cx).into_any_element();
-        let Compare::Ready { diffs, .. } = &self.state else {
+    // The differences scroll in a list that builds only the rows on screen; everything else is short.
+    fn listed(&self) -> bool {
+        matches!(&self.state, Compare::Ready { diffs, .. } if !diffs.is_empty())
+    }
+
+    fn results(&self, cx: &mut Context<Self>) -> AnyElement {
+        let note = |text: SharedString, cx: &App| form::empty_state(None, text, cx).into_any_element();
+        let Compare::Ready { diffs, rows, partial, .. } = &self.state else {
             return match &self.state {
                 Compare::Loading => form::loading_state(t(cx, "schemaDiff.loading"), cx).into_any_element(),
                 Compare::Failed(error) => form::error(error.clone(), cx).m(rems(1.231)).into_any_element(),
-                _ => note(t(cx, "schemaDiff.hint")),
+                _ => note(t(cx, "schemaDiff.hint"), cx),
             };
         };
+        let partial = (!partial.is_empty()).then(|| {
+            v_flex()
+                .debug_selector(|| "diff-partial".into())
+                .flex_none()
+                .mx(rems(1.231))
+                .mt(rems(0.769))
+                .gap(rems(0.231))
+                .text_size(TEXT_XS)
+                .text_color(cx.theme().warning)
+                .children(partial.iter().cloned())
+        });
         if diffs.is_empty() {
-            return note(t(cx, "schemaDiff.same"));
+            return v_flex().children(partial).child(note(t(cx, "schemaDiff.same"), cx)).into_any_element();
         }
+        let list = uniform_list("diff-rows", rows.len(), cx.processor(Self::render_rows))
+            .track_scroll(&self.scroll)
+            .size_full()
+            .px(rems(1.231))
+            .py(rems(0.769));
+        let area =
+            div().relative().flex_1().min_h_0().child(list).hover_scrollbar(&self.scroll, ScrollbarAxis::Vertical);
+        v_flex().flex_1().min_h_0().children(partial).child(area).into_any_element()
+    }
+
+    fn render_rows(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Compare::Ready { diffs, rows, .. } = &self.state else { return Vec::new() };
+        #[cfg(test)]
+        BUILT.set(BUILT.get() + range.len());
+        let theme = cx.theme();
         let target = self.target_schema.clone().unwrap_or_default();
         let (added, removed, changed) = (theme.success, theme.danger, theme.warning);
         let line = |icon: Lucide, color: Hsla, text: String, detail: String, indent: bool| {
             h_flex()
+                .w_full()
+                .text_size(TEXT_SM)
                 .gap(rems(0.462))
                 .py(rems(0.231))
                 .when(indent, |el| el.pl(rems(1.538)))
@@ -248,50 +339,59 @@ impl SchemaDiffView {
                 .child(div().flex_none().text_size(TEXT_XS).text_color(theme.muted_foreground).child(detail))
         };
         let type_of = |c: &ColumnInfo| c.data_type.to_lowercase();
-        let mut rows: Vec<Div> = Vec::new();
-        for table in diffs {
-            match table {
-                TableDiff::Missing { name, columns } => rows.push(line(
-                    Lucide::Plus,
-                    added,
-                    name.clone(),
-                    t_with(
-                        cx,
-                        "schemaDiff.missingTable",
-                        &[("schema", &target), ("count", &columns.len().to_string())],
-                    )
+        let row = |table: &TableDiff, column: Option<usize>| match (table, column) {
+            (TableDiff::Missing { name, columns }, _) => line(
+                Lucide::Plus,
+                added,
+                name.clone(),
+                t_with(cx, "schemaDiff.missingTable", &[("schema", &target), ("count", &columns.len().to_string())])
                     .to_string(),
-                    false,
-                )),
-                TableDiff::Extra { name } => rows.push(line(
-                    Lucide::Minus,
-                    removed,
-                    name.clone(),
-                    t_with(cx, "schemaDiff.extraTable", &[("schema", &target)]).to_string(),
-                    false,
-                )),
-                TableDiff::Changed { name, columns } => {
-                    let count = t_count(cx, "schemaDiff.changedTable", columns.len() as i64, &[]).to_string();
-                    rows.push(line(Lucide::Pencil, changed, name.clone(), count, false));
-                    for column in columns {
-                        rows.push(match column {
-                            ColumnDiff::Missing(c) => line(Lucide::Plus, added, c.name.clone(), type_of(c), true),
-                            ColumnDiff::Extra(c) => line(Lucide::Minus, removed, c.name.clone(), type_of(c), true),
-                            ColumnDiff::Changed { source, target } => line(
-                                Lucide::Pencil,
-                                changed,
-                                source.name.clone(),
-                                format!("{} → {}", describe(target), describe(source)),
-                                true,
-                            ),
-                        });
-                    }
-                }
+                false,
+            ),
+            (TableDiff::Extra { name }, _) => line(
+                Lucide::Minus,
+                removed,
+                name.clone(),
+                t_with(cx, "schemaDiff.extraTable", &[("schema", &target)]).to_string(),
+                false,
+            ),
+            (TableDiff::Changed { name, columns }, None) => {
+                let count = t_count(cx, "schemaDiff.changedTable", columns.len() as i64, &[]).to_string();
+                line(Lucide::Pencil, changed, name.clone(), count, false)
             }
-        }
-        let rows = rows.into_iter().enumerate().map(|(ix, row)| row.debug_selector(move || format!("diff-row-{ix}")));
-        v_flex().px(rems(1.231)).py(rems(0.769)).text_size(TEXT_SM).children(rows).into_any_element()
+            (TableDiff::Changed { columns, .. }, Some(column)) => match &columns[column] {
+                ColumnDiff::Missing(c) => line(Lucide::Plus, added, c.name.clone(), type_of(c), true),
+                ColumnDiff::Extra(c) => line(Lucide::Minus, removed, c.name.clone(), type_of(c), true),
+                ColumnDiff::Changed { source, target } => line(
+                    Lucide::Pencil,
+                    changed,
+                    source.name.clone(),
+                    format!("{} → {}", describe(target), describe(source)),
+                    true,
+                ),
+            },
+        };
+        range
+            .filter_map(|ix| {
+                let (table, column) = rows.get(ix).copied()?;
+                let row = row(&diffs[table], column).debug_selector(move || format!("diff-row-{ix}"));
+                Some(row.into_any_element())
+            })
+            .collect()
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Every table with its columns, or the first whose columns failed and why: an empty list would read as all dropped.
+fn complete(tables: TableColumns) -> Result<Tables, (String, String)> {
+    tables
+        .into_iter()
+        .map(|(name, columns)| columns.map(|columns| (name.clone(), columns)).map_err(|e| (name, e)))
+        .collect()
 }
 
 fn describe(column: &ColumnInfo) -> String {
@@ -302,15 +402,29 @@ fn describe(column: &ColumnInfo) -> String {
     if column.is_primary {
         text.push_str(" pk");
     }
+    if column.is_identity {
+        text.push_str(" identity");
+    }
+    // Catalogs that give a generated column's expression give it as the default.
+    match (column.default_val.trim(), column.is_computed) {
+        ("", true) => text.push_str(" generated"),
+        (expression, true) => text.push_str(&format!(" generated ({expression})")),
+        ("", false) => {}
+        (default, false) => text.push_str(&format!(" default {default}")),
+    }
     text
 }
 
 impl Render for SchemaDiffView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let script = self.script();
-        let body = v_flex().child(self.results(cx));
-        let (copy, open) = (script.clone(), script.is_some());
-        modal::scroll_content().child(self.pickers(cx)).child(modal::scroll_body(body)).child(
+        let copy = self.script();
+        let open = copy.is_some();
+        let results = self.results(cx);
+        let body = match self.listed() {
+            true => v_flex().flex_auto().min_h_0().child(results).into_any_element(),
+            false => modal::scroll_body(v_flex().child(results)).into_any_element(),
+        };
+        modal::scroll_content().child(self.pickers(cx)).child(body).child(
             modal::footer(cx)
                 .child(
                     Button::new("diff-copy-script")
@@ -318,7 +432,7 @@ impl Render for SchemaDiffView {
                         .disabled(copy.is_none())
                         .on_click(move |_, _, cx| {
                             if let Some(script) = &copy {
-                                cx.write_to_clipboard(ClipboardItem::new_string(script.clone()));
+                                cx.write_to_clipboard(ClipboardItem::new_string(script.to_string()));
                                 toast::success(t(cx, "toast.copiedClipboard"), cx);
                             }
                         }),
@@ -377,5 +491,132 @@ impl SchemaDiffView {
 
     pub(crate) fn target_schema(&self) -> Option<&str> {
         self.target_schema.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+
+    use barsql_core::ColumnInfo;
+    use barsql_sql::schema_diff::TableDiff;
+
+    use super::{BUILT, Compare, SchemaDiffView, describe, list_rows};
+    use crate::schema;
+    use crate::test_support::{Env, in_root, settle};
+
+    // SQLite has the one schema, so `main` is compared with itself. Its tables are in before a compare, whose wait
+    // for them runs on a timer the test clock doesn't advance.
+    fn open<'a>(env: &Env, cx: &'a mut TestAppContext) -> (Entity<SchemaDiffView>, &'a mut VisualTestContext) {
+        let cx = cx.add_empty_window();
+        let (source, id) = (env.connection.clone(), env.connection.id.clone());
+        let view =
+            cx.update(|_, cx| cx.new(|cx| SchemaDiffView::new(source, "main".into(), Rc::new(|_, _, _, _| {}), cx)));
+        view.update(cx, |view, cx| view.set_target_schema("main".into(), cx));
+        settle(cx, |cx| cx.update(|_, cx| schema::get(cx, &id).is_some_and(|e| e.tables("main").is_some())));
+        (view, cx)
+    }
+
+    // Until every table of `main` has finished loading its columns, whichever way it went.
+    fn columns_settled(env: &Env, cx: &mut VisualTestContext) {
+        let id = env.connection.id.clone();
+        let tables: Vec<String> = cx.update(|_, cx| {
+            schema::get(cx, &id).unwrap().tables("main").unwrap().iter().map(|t| t.name.clone()).collect()
+        });
+        cx.update(|_, cx| tables.iter().for_each(|table| drop(schema::columns(&id, "main", table, cx))));
+        settle(cx, |cx| {
+            cx.update(|_, cx| tables.iter().all(|t| !schema::get(cx, &id).unwrap().columns_loading("main", t)))
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn a_comparison_for_an_old_target_is_dropped(cx: &mut TestAppContext) {
+        let env = Env::new(cx);
+        let (view, cx) = open(&env, cx);
+        view.update(cx, |view, cx| {
+            view.compare(cx);
+            view.set_target_schema("other".into(), cx);
+        });
+        columns_settled(&env, cx);
+        let (idle, script) = view.read_with(cx, |view, _| (matches!(view.state, Compare::Idle), view.script()));
+        assert!(idle && script.is_none(), "the result for `main` isn't offered against `other`");
+    }
+
+    // A table whose columns fail isn't compared as one without columns, which would script dropping them all. SQLite
+    // fails only a view's columns, and views aren't compared, so this takes the loaded lists as they come.
+    #[test]
+    fn a_failed_column_load_fails_the_comparison() {
+        let column = barsql_core::ColumnInfo { name: "a".into(), ..Default::default() };
+        let loaded = vec![("fine".to_string(), Ok(vec![column])), ("broken".to_string(), Err("no such table".into()))];
+        assert_eq!(super::complete(loaded).unwrap_err(), ("broken".to_string(), "no such table".to_string()));
+    }
+
+    // A broken view would fail the comparison if it were compared as a table. One table of two is loaded, which
+    // each side says.
+    #[gpui_kit::test]
+    fn views_are_left_out_and_a_side_with_more_tables_says_so(cx: &mut TestAppContext) {
+        let env = Env::new(cx);
+        let id = env.connection.id.clone();
+        let seed = ["CREATE TABLE gone (a INTEGER)", "CREATE VIEW broken AS SELECT a FROM gone", "DROP TABLE gone"];
+        for sql in seed.into_iter().chain(["CREATE TABLE more (a INTEGER)"]) {
+            env.runtime.block_on(env.bar.execute_query(&id, sql)).unwrap();
+        }
+        let (view, cx) = open(&env, cx);
+        view.update(cx, |view, cx| {
+            view.max_tables = 1;
+            view.compare(cx);
+        });
+        settle(cx, |cx| view.read_with(cx, |view, _| !matches!(view.state, Compare::Loading)));
+        let partial = view.read_with(cx, |view, _| match &view.state {
+            Compare::Ready { partial, .. } => partial.iter().map(|note| note.to_string()).collect::<Vec<_>>(),
+            Compare::Failed(error) => panic!("{error}"),
+            _ => panic!("the comparison didn't finish"),
+        });
+        assert_eq!(partial.len(), 2, "{partial:?}");
+        assert!(partial.iter().all(|note| note.contains("first 1 of the 2 tables")), "{partial:?}");
+    }
+
+    #[test]
+    fn a_changed_column_shows_what_differs() {
+        let column = |data_type: &str| ColumnInfo {
+            name: "a".into(),
+            data_type: data_type.into(),
+            is_nullable: true,
+            ..Default::default()
+        };
+        let pairs = [
+            (ColumnInfo { default_val: "'x'".into(), ..column("text") }, column("text")),
+            (ColumnInfo { is_identity: true, ..column("integer") }, column("integer")),
+            (ColumnInfo { is_computed: true, default_val: "b * 2".into(), ..column("integer") }, column("integer")),
+        ];
+        for (source, target) in &pairs {
+            assert_ne!(describe(source), describe(target));
+        }
+        assert_eq!(describe(&pairs[0].0), "text default 'x'");
+        assert_eq!(describe(&pairs[1].0), "integer identity");
+        assert_eq!(describe(&pairs[2].0), "integer generated (b * 2)");
+    }
+
+    // Two thousand differences build only the rows on screen.
+    #[gpui_kit::test]
+    fn the_differences_build_only_the_rows_on_screen(cx: &mut TestAppContext) {
+        let env = Env::new(cx);
+        let source = env.connection;
+        let (view, cx) = in_root(cx, |_, cx| SchemaDiffView::new(source, "main".into(), Rc::new(|_, _, _, _| {}), cx));
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            let diffs: Vec<TableDiff> = (0..2000).map(|ix| TableDiff::Extra { name: format!("t{ix}") }).collect();
+            let rows = list_rows(&diffs);
+            view.state = Compare::Ready { diffs, rows, script: "DROP".into(), partial: Vec::new() };
+            cx.notify();
+        });
+        BUILT.set(0);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let first = BUILT.get();
+        assert!(first > 0 && first < 200, "{first}");
+        assert!(cx.debug_bounds("diff-row-0").is_some() && cx.debug_bounds("diff-row-1999").is_none());
     }
 }

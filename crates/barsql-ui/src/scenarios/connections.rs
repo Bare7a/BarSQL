@@ -48,7 +48,7 @@ fn names(app: &Driver) -> Vec<String> {
 
 fn selected(app: &mut Driver) -> Option<String> {
     let sidebar = app.sidebar();
-    app.cx.update(|_, cx| sidebar.read(cx).selected().map(|c| c.name.clone()))
+    app.cx.update(|_, cx| sidebar.read(cx).selected().map(|c| c.name))
 }
 
 #[gpui_kit::test]

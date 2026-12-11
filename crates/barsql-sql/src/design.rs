@@ -8,8 +8,10 @@ use crate::lex::LexRules;
 use crate::select::{self, Expr, ExprKind, Ident, OrderKey, ParseError, SetExpr, SetOp, TableFactor};
 
 // A SELECT as the visual builder edits it; what it can't take apart stays as written.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Design {
+    // How the SQL kept as written is read.
+    pub dialect: SqlDialect,
     pub tables: Vec<Table>,
     // Empty for `*`.
     pub items: Vec<Item>,
@@ -20,6 +22,23 @@ pub struct Design {
     pub order_by: Vec<Sort>,
     pub limit: Option<String>,
     pub offset: Option<String>,
+}
+
+impl Default for Design {
+    fn default() -> Self {
+        Self {
+            dialect: SqlDialect::Postgres,
+            tables: vec![],
+            items: vec![],
+            distinct: false,
+            filters: vec![],
+            group_by: vec![],
+            having: vec![],
+            order_by: vec![],
+            limit: None,
+            offset: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,23 +183,23 @@ impl Operand {
     }
 
     // An aggregate the builder took apart, or SQL that calls one.
-    fn aggregates(&self) -> bool {
+    fn aggregates(&self, dialect: SqlDialect) -> bool {
         match self {
             Self::Aggregate { .. } => true,
-            Self::Expr(text) => calls_aggregate(text),
+            Self::Expr(text) => calls_aggregate(&select::code_tokens(text, LexRules::of(dialect))),
             _ => false,
         }
     }
 
     // What GROUP BY can take: no aggregate, window, constant or position.
-    fn groups(&self) -> bool {
+    fn groups(&self, dialect: SqlDialect) -> bool {
         match self {
             Self::Column(_) => true,
             Self::Expr(text) => {
-                let tokens = select::code_tokens(text, LexRules::of(SqlDialect::Postgres));
+                let tokens = select::code_tokens(text, LexRules::of(dialect));
                 let constant =
                     matches!(tokens.as_slice(), [one] if matches!(one.kind, TokenKind::Number | TokenKind::String));
-                !constant && !calls_aggregate(text) && !tokens.iter().any(|t| t.is_keyword("over"))
+                !constant && !calls_aggregate(&tokens) && !tokens.iter().any(|t| t.is_keyword("over"))
             }
             Self::Aggregate { .. } | Self::Alias(_) => false,
         }
@@ -263,8 +282,7 @@ const AGGREGATES: &[&str] = &[
 ];
 
 // A call to an aggregate that isn't a window function's.
-fn calls_aggregate(text: &str) -> bool {
-    let tokens = select::code_tokens(text, LexRules::of(SqlDialect::Postgres));
+fn calls_aggregate(tokens: &[Token]) -> bool {
     (0..tokens.len()).any(|ix| {
         let token = &tokens[ix];
         if token.kind != TokenKind::Ident || !tokens.get(ix + 1).is_some_and(|t| t.is_punct("(")) {
@@ -690,13 +708,14 @@ impl Design {
 
     // Whether anything aggregates: a picked value, a group filter or a sort.
     pub fn aggregated(&self) -> bool {
+        let dialect = self.dialect;
         let having = self.having.iter().any(|condition| match condition {
-            Condition::Compare { left, .. } => left.aggregates(),
-            Condition::Raw(text) => calls_aggregate(text),
+            Condition::Compare { left, .. } => left.aggregates(dialect),
+            Condition::Raw(text) => calls_aggregate(&select::code_tokens(text, LexRules::of(dialect))),
         });
-        self.items.iter().filter_map(Item::value).any(Operand::aggregates)
+        self.items.iter().filter_map(Item::value).any(|value| value.aggregates(dialect))
             || having
-            || self.order_by.iter().any(|sort| sort.by.aggregates())
+            || self.order_by.iter().any(|sort| sort.by.aggregates(dialect))
     }
 
     // Sorts by the column, the other way round, or not at all.
@@ -720,7 +739,7 @@ impl Design {
         }
         let mut plain: Vec<Operand> = vec![];
         for value in self.items.iter().filter_map(Item::value) {
-            if value.groups() && !plain.contains(value) {
+            if value.groups(self.dialect) && !plain.contains(value) {
                 plain.push(value.clone());
             }
         }
@@ -1033,6 +1052,17 @@ pub fn import(
         SetExpr::Query(_) => return unsupported("(SELECT …)"),
     };
     let mut reader = Import { sql, dialect, tables: vec![], columns: vec![], aliases: vec![] };
+    // A comma binds looser than JOIN, except in SQLite, so `a, b RIGHT JOIN c` isn't one chain.
+    let outer = |join: &select::Join| match join.kind {
+        select::JoinKind::Right => Some("FROM …, … RIGHT JOIN"),
+        select::JoinKind::Full => Some("FROM …, … FULL JOIN"),
+        _ => None,
+    };
+    if dialect != SqlDialect::Sqlite
+        && let Some(what) = select.from.iter().skip(1).find_map(|item| item.joins.iter().find_map(outer))
+    {
+        return unsupported(what);
+    }
     let mut joins = vec![];
     for item in select.from {
         reader.table(item.factor)?;
@@ -1048,6 +1078,8 @@ pub fn import(
                 select::JoinKind::Left => Some(JoinKind::Left),
                 select::JoinKind::Right => Some(JoinKind::Right),
                 select::JoinKind::Full => Some(JoinKind::Full),
+                // MySQL and SQLite take an ON or USING on a CROSS JOIN, which makes it an inner join.
+                select::JoinKind::Cross if join.on.is_some() || !join.using.is_empty() => Some(JoinKind::Inner),
                 select::JoinKind::Cross => None,
                 select::JoinKind::Semi => return unsupported("SEMI JOIN"),
                 select::JoinKind::Anti => return unsupported("ANTI JOIN"),
@@ -1063,7 +1095,7 @@ pub fn import(
     for (at, kind, on, using) in joins {
         reader.tables[at].join = kind.and_then(|kind| reader.join(kind, on, &using));
     }
-    let mut design = Design::default();
+    let mut design = Design { dialect, ..Design::default() };
     if let Some(distinct) = select.distinct {
         if !distinct.on.is_empty() {
             return unsupported("DISTINCT ON");
@@ -1092,13 +1124,14 @@ pub fn import(
             _ => None,
         })
         .collect();
-    // Positions in the select list become what they point at.
+    // Positions in the select list become what they point at, unless a `*` before them stands for many.
     let ordinal = |operand: Operand| {
         let at = match &operand {
             Operand::Expr(text) => text.trim().parse::<usize>().ok().and_then(|n| n.checked_sub(1)),
             _ => None,
         };
-        match at.and_then(|at| design.items.get(at)) {
+        let star = |items: &[Item]| items.iter().any(|item| matches!(item, Item::All(_)));
+        match at.filter(|&at| !star(&design.items[..at.min(design.items.len())])).and_then(|at| design.items.get(at)) {
             Some(Item::Value { value, .. }) => value.clone(),
             _ => operand,
         }
@@ -1204,6 +1237,10 @@ impl Import<'_> {
 
     fn join(&self, kind: JoinKind, on: Option<Expr>, using: &[Ident]) -> Option<Join> {
         let mut join = Join { kind, on: vec![], using: using.iter().map(|c| self.name(c)).collect(), extra: vec![] };
+        if let Some(on) = on.as_ref().filter(|on| self.dialect == SqlDialect::MySql && has_or(&on.text, self.dialect)) {
+            join.extra.push(on.text.clone());
+            return Some(join);
+        }
         for term in on.map(terms).unwrap_or_default() {
             match self.pair(&term) {
                 Some(pair) => join.on.push(pair),
@@ -1323,7 +1360,11 @@ impl Import<'_> {
     fn condition(&self, expr: Expr) -> Condition {
         if let ExprKind::Compare { left, op, right } = &expr.kind {
             let left = self.operand(left);
+            // The builder brackets an IN list, which would change `IN tbl` or ClickHouse's `IN [1, 2]`.
+            let bare_in =
+                matches!(op.as_str(), "IN" | "NOT IN") && !(right.text.starts_with('(') && right.text.ends_with(')'));
             if !matches!(left, Operand::Expr(_))
+                && !bare_in
                 && let Some((op, value)) = compare(op, right)
             {
                 return Condition::Compare { left, op, value };

@@ -56,10 +56,10 @@
     "sortingKey": "id"
   },
   "plan": [
+    "ALTER TABLE `barsql_test`.`e2e_people` DROP COLUMN `legacy`",
     "ALTER TABLE `barsql_test`.`e2e_people` RENAME COLUMN `nick` TO `nickname`",
     "ALTER TABLE `barsql_test`.`e2e_people` MODIFY COLUMN `age` Int64",
     "ALTER TABLE `barsql_test`.`e2e_people` MODIFY COLUMN `email` String DEFAULT ''",
-    "ALTER TABLE `barsql_test`.`e2e_people` DROP COLUMN `legacy`",
     "ALTER TABLE `barsql_test`.`e2e_people` ADD COLUMN `created_at` Nullable(DateTime64(6))",
     "ALTER TABLE `barsql_test`.`e2e_people` COMMENT COLUMN `email` 'Login'"
   ],

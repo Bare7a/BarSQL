@@ -16,7 +16,7 @@ const SAMPLES: usize = 3;
 
 impl ImportDialog {
     pub(super) fn columns_step(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(preview) = self.preview.clone() else { return modal::scroll_body(modal::body()) };
+        let Some(preview) = self.preview.as_ref() else { return modal::scroll_body(modal::body()) };
         let theme = cx.theme().clone();
         let new_table = self.target == Target::New;
         let running = self.running.is_some();

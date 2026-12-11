@@ -2,7 +2,7 @@ use barsql_core::{DriverType, Identity, PrimaryKey, StructColumn, StructIndex, T
 
 use super::{
     Changes, Draft, NameKind, check_clause, created_constraints, created_indexes, ddl_column, foreign_key_clause,
-    suggested_name,
+    ordered_renames, suggested_name,
 };
 use crate::alter::{drop_column, rename_column};
 use crate::ddl::compose_create_table;
@@ -29,8 +29,14 @@ pub(super) fn alter(driver: &DriverType, original: &TableStructure, changes: &Ch
     }
     out.extend(changes.dropped_checks.iter().map(|check| constraint("DROP", &check.name)));
     out.extend(changes.dropped_foreign_keys.iter().map(|key| constraint("DROP", &key.name)));
-    for (old, new) in &changes.renamed {
-        out.push(rename_column(driver, schema, name, old, new));
+    for column in &changes.dropped {
+        if !column.default_name.is_empty() {
+            out.push(constraint("DROP", &column.default_name));
+        }
+        out.push(drop_column(driver, schema, name, &column.name, false));
+    }
+    for (old, new) in ordered_renames(driver, original, changes) {
+        out.push(rename_column(driver, schema, name, &old, &new));
     }
     for (old, new) in &changes.modified {
         let column = quote_ident(driver, &new.name);
@@ -50,12 +56,6 @@ pub(super) fn alter(driver: &DriverType, original: &TableStructure, changes: &Ch
             };
             out.push(format!("{} DEFAULT {} FOR {column}", constraint("ADD", &default_name), new.default));
         }
-    }
-    for column in &changes.dropped {
-        if !column.default_name.is_empty() {
-            out.push(constraint("DROP", &column.default_name));
-        }
-        out.push(drop_column(driver, schema, name, &column.name, false));
     }
     for column in &changes.added {
         out.push(format!("ALTER TABLE {table} ADD {}", added_column(driver, name, column)));
@@ -179,13 +179,13 @@ mod tests {
             [
                 "SET XACT_ABORT ON",
                 "BEGIN TRANSACTION",
+                "ALTER TABLE [dbo].[users] DROP CONSTRAINT [DF_users_legacy]",
+                "ALTER TABLE [dbo].[users] DROP COLUMN [legacy]",
                 "EXEC sp_rename N'[dbo].[users].[name]', N'full_name', 'COLUMN'",
                 "ALTER TABLE [dbo].[users] ALTER COLUMN [full_name] nvarchar(100) NULL",
                 "ALTER TABLE [dbo].[users] DROP CONSTRAINT [DF__users__status__1A2B]",
                 "ALTER TABLE [dbo].[users] ALTER COLUMN [status] nvarchar(40) NULL",
                 "ALTER TABLE [dbo].[users] ADD CONSTRAINT [DF__users__status__1A2B] DEFAULT N'active' FOR [status]",
-                "ALTER TABLE [dbo].[users] DROP CONSTRAINT [DF_users_legacy]",
-                "ALTER TABLE [dbo].[users] DROP COLUMN [legacy]",
                 "ALTER TABLE [dbo].[users] ADD [age] int CONSTRAINT [DF_users_age] DEFAULT 0 NOT NULL",
                 "COMMIT TRANSACTION",
             ]

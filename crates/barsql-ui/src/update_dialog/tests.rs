@@ -7,13 +7,13 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use barsql_app::update::{self, Asset, Release, Stage, Staged};
+use barsql_app::update::{self, Asset, Release, Stage, Staged, UpdateFailure};
 use gpui_kit::component::{Root, WindowExt};
 use gpui_kit::{AppContext as _, Context, Entity, IntoElement, Render, TestAppContext, VisualTestContext, Window, div};
 
 use super::{
-    STARTUP_DELAY, Skipped, Transfer, UpdateChip, UpdateDialog, UpdateState, check_after, chip, chip_for, flow,
-    open_in, percent_done, remember, reopen,
+    STARTUP_DELAY, Skipped, Transfer, UpdateChip, UpdateDialog, UpdateState, check_after, chip, chip_for, failure_text,
+    flow, open_in, percent_done, remember, reopen,
 };
 use crate::test_support::{Env, settle};
 
@@ -142,7 +142,7 @@ fn the_launch_check_turns_a_release_into_a_sticky_toast(cx: &mut TestAppContext)
     settle(cx, |cx| toasts(cx) == 1);
 
     cx.update(|_, cx| cx.set_global(Skipped(Some("9.9.9".into()))));
-    let url = base.clone();
+    let url = base;
     cx.update(|_, cx| check_after(url, Duration::ZERO, cx));
     cx.executor().advance_clock(Duration::from_millis(1));
     for _ in 0..40 {
@@ -386,4 +386,24 @@ fn a_bad_checksum_stops_at_verify_and_try_again_resumes_a_failed_download(cx: &m
     let UpdateState::Ready(_, staged) = state(&reopened, cx) else { panic!("{:?}", state(&reopened, cx)) };
     assert_eq!(std::fs::read_to_string(&staged.path).unwrap(), BUILD);
     let _ = std::fs::remove_dir_all(staged.dir);
+}
+
+#[gpui_kit::test]
+fn the_offer_says_why_the_last_install_failed(cx: &mut TestAppContext) {
+    let _env = Env::new(cx);
+    let cx = window(cx);
+    let offer = Some(UpdateState::Available(release_value("9.9.9")));
+    let dialog = cx.update(|window, cx| open_in(String::new(), offer, window, cx));
+    let failure = UpdateFailure { version: "9.9.9".into(), code: 19, detail: "Read-only file system".into() };
+    let text = cx.update(|_, cx| failure_text(&failure, cx));
+    assert_eq!(
+        text.as_ref(),
+        "The last try to install v9.9.9 didn’t finish: BarSQL runs from a read-only location. Move it to your \
+         Applications folder first. (Read-only file system)"
+    );
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("update-last-failure").is_none());
+    dialog.update(cx, |dialog, _| dialog.set_failure(failure));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("update-last-failure").is_some());
 }

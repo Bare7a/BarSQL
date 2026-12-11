@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use barsql_core::SqlDialect;
@@ -38,6 +39,8 @@ const RESIZE_HANDLE_PX: f32 = 5.;
 const MAX_CELL_CHARS: usize = 1000;
 // Larger results sort off the main thread, keeping the previous order until the new one is ready.
 const SYNC_SORT_ROWS: usize = 20_000;
+// So do columns holding more text than this.
+const SYNC_SORT_BYTES: usize = 4 << 20;
 // Selections larger than this get no status bar sums.
 const MAX_AGGREGATE_CELLS: usize = 500_000;
 
@@ -84,8 +87,7 @@ impl ColumnStats {
 }
 
 // What an aggregate was worked out for: the selection's shape, its ends and the rows loaded.
-type AggregateKey =
-    (Option<range::CellRange>, usize, usize, Option<usize>, Option<usize>, Option<usize>, Option<usize>, usize);
+type AggregateKey = (super::selection::Shape, usize);
 
 actions!(
     grid,
@@ -276,6 +278,9 @@ struct Editing {
     input: Entity<InputState>,
     // An enum's values to pick from, under the editor.
     picker: Option<picker::Picker>,
+    // The text, whether the picker took text, and its highlighted value at the start, so an untouched edit stages
+    // nothing.
+    opened: (String, bool, Option<Option<String>>),
     _subscription: Subscription,
 }
 
@@ -401,6 +406,8 @@ pub struct Grid {
     published: (Option<usize>, Vec<usize>, Option<usize>, u64),
     // Counts the times the rows were swapped out, since new values under a focus that stayed are news too.
     replaced: u64,
+    // Counts copies, so a background copy that a later one overtook leaves the clipboard alone.
+    copies: u64,
     pub(super) picker_open: bool,
     // Kept across renders so the column picker's list doesn't jump back to the top.
     pub(super) picker_scroll: ScrollHandle,
@@ -409,7 +416,6 @@ pub struct Grid {
     // Read while the status bar draws, before the grid renders, so it's worked out on demand.
     aggregate: std::cell::RefCell<Option<(AggregateKey, Option<Aggregate>)>>,
     load_armed: bool,
-    scrolled_to: Pixels,
     // The highest row number shown yet, which the gutter keeps room for.
     numbered: usize,
 }
@@ -449,13 +455,13 @@ impl Grid {
             menu_target: None,
             published: (None, Vec::new(), None, 0),
             replaced: 0,
+            copies: 0,
             picker_open: false,
             picker_scroll: ScrollHandle::new(),
             overlay: None,
             editing: None,
             aggregate: Default::default(),
             load_armed: true,
-            scrolled_to: px(0.),
             numbered: 0,
         }
     }
@@ -504,6 +510,11 @@ impl Grid {
         &self.set
     }
 
+    // Bumped each time the rows are swapped out, for callbacks that hold a (row, column).
+    pub fn generation(&self) -> u64 {
+        self.replaced
+    }
+
     pub fn push(&mut self, chunk: Arc<ResultChunk>, cx: &mut Context<Self>) {
         self.set.push(chunk);
         self.sync_order(cx);
@@ -518,20 +529,23 @@ impl Grid {
 
     fn sync_order(&mut self, cx: &mut Context<Self>) {
         let wanted = (self.sort, self.set.rows());
-        if self.ordered_for == wanted || self.sorting.as_ref().is_some_and(|(target, _)| *target == wanted) {
+        // Rows streaming in wait for the running sort, which sorts again for them when it's done.
+        if self.ordered_for == wanted || self.sorting.as_ref().is_some_and(|((sort, _), _)| *sort == wanted.0) {
             return;
         }
         let Some(column) = self.sort.column else {
             self.order = RowOrder::identity(wanted.1);
             self.ordered_for = wanted;
             self.sorting = None;
+            self.sync_selection();
             return;
         };
         let dir = self.sort.dir();
-        if wanted.1 <= SYNC_SORT_ROWS {
+        if wanted.1 <= SYNC_SORT_ROWS && !text_bytes_over(&self.set, column, SYNC_SORT_BYTES) {
             self.order = RowOrder::sorted(sort_order(&self.set, column, dir));
             self.ordered_for = wanted;
             self.sorting = None;
+            self.sync_selection();
             return;
         }
         let set = self.set.clone();
@@ -539,9 +553,11 @@ impl Grid {
             let order = cx.background_spawn(async move { sort_order(&set, column, dir) }).await;
             this.update(cx, |grid, cx| {
                 grid.sorting = None;
-                if (grid.sort, grid.set.rows()) == wanted {
+                if grid.sort == wanted.0 && wanted.1 <= grid.set.rows() {
                     grid.order = RowOrder::sorted(order);
                     grid.ordered_for = wanted;
+                    grid.sync_order(cx);
+                    grid.sync_selection();
                     grid.publish(cx);
                 }
                 cx.notify();
@@ -549,6 +565,11 @@ impl Grid {
             .ok();
         });
         self.sorting = Some((wanted, task));
+    }
+
+    fn sync_selection(&mut self) {
+        self.selection.sync(&View { order: &self.order, columns: &self.columns });
+        self.aggregate.take();
     }
 
     pub fn toggle_sort(&mut self, column: usize, cx: &mut Context<Self>) {
@@ -597,6 +618,7 @@ impl Grid {
         if self.selection.focus_col > last {
             self.selection.focus_col = last.max(0);
         }
+        self.sync_selection();
         self.publish(cx);
         cx.emit(GridEvent::HiddenChanged);
         cx.notify();
@@ -733,17 +755,7 @@ impl Grid {
 
     // For the status bar, with more than one cell selected.
     pub fn aggregate(&self) -> Option<Aggregate> {
-        let s = &self.selection;
-        let key = (
-            s.range,
-            s.rows.len(),
-            s.columns.len(),
-            s.rows.first().copied(),
-            s.rows.last().copied(),
-            s.columns.first().copied(),
-            s.columns.last().copied(),
-            self.set.rows(),
-        );
+        let key = (self.selection.shape(), self.set.rows());
         if let Some((cached, value)) = self.aggregate.borrow().as_ref()
             && *cached == key
         {
@@ -756,17 +768,18 @@ impl Grid {
 
     fn compute_aggregate(&self) -> Option<Aggregate> {
         let s = &self.selection;
-        if s.is_empty() {
+        let (rows, columns) = s.counts(&self.view());
+        if s.is_empty() || !(2..=MAX_AGGREGATE_CELLS).contains(&rows.saturating_mul(columns)) {
             return None;
         }
         let all_rows = || (0..self.order.len()).filter_map(|d| self.order.global_at(d)).collect::<Vec<_>>();
-        let (rows, columns): (Vec<usize>, Vec<usize>) = match &s.range {
-            Some(range) => (
+        let (rows, columns): (Vec<usize>, Vec<usize>) = match (s.range(), s.whole_rows()) {
+            (Some(range), _) => (
                 (range.r0..=range.r1).filter_map(|d| self.order.global_at(d)).collect(),
                 (range.c0..=range.c1).filter_map(|c| self.columns.get(c).copied()).collect(),
             ),
-            None if !s.rows.is_empty() => (s.rows.iter().copied().collect(), self.columns.clone()),
-            None => (all_rows(), self.columns.iter().copied().filter(|c| s.columns.contains(c)).collect()),
+            (None, Some(rows)) => (rows.iter().copied().collect(), self.columns.clone()),
+            (None, None) => (all_rows(), self.columns.iter().copied().filter(|&c| s.has_column(c)).collect()),
         };
         let cells = rows.len() * columns.len();
         if !(2..=MAX_AGGREGATE_CELLS).contains(&cells) {
@@ -797,8 +810,7 @@ impl Grid {
 
     pub fn export_source(&self) -> ExportSource {
         let order = (0..self.order.len()).filter_map(|display| self.order.global_at(display)).collect();
-        let mut selected_rows: Vec<usize> = self.selection.rows.iter().copied().collect();
-        selected_rows.sort_by_key(|&row| self.order.display_of(row));
+        let selected_rows = self.selection.rows_in_order(&self.view()).unwrap_or_default();
         ExportSource {
             set: self.set.clone(),
             staged: self.staged(),
@@ -807,7 +819,7 @@ impl Grid {
             order,
             selected_rows,
             visible: self.columns.clone(),
-            selected_columns: self.columns.iter().copied().filter(|c| self.selection.columns.contains(c)).collect(),
+            selected_columns: self.columns.iter().copied().filter(|&c| self.selection.has_column(c)).collect(),
             more_rows: false,
             name: None,
         }
@@ -823,6 +835,7 @@ impl Grid {
             let staged = self.staged();
             let text = copy::cell_text(&self.set, staged.as_ref(), row, column, self.dialect);
             let target = CopyTarget { columns: vec![column], rows: vec![row] };
+            self.copies += 1;
             cx.write_to_clipboard(copy::clipboard_item(text, None, &self.set, staged.as_ref(), &target, self.dialect));
             toast::success(t(cx, "toast.copiedCell"), cx);
             return;
@@ -855,13 +868,18 @@ impl Grid {
     ) {
         let staged = self.staged();
         let (set, table, dialect) = (self.set.clone(), self.table.clone(), self.dialect);
+        self.copies += 1;
+        let copy = self.copies;
         let item = cx.background_spawn(async move {
             let text = copy::export(&set, staged.as_ref(), format, table.as_deref(), dialect, &target);
             copy::clipboard_item(text, Some(format), &set, staged.as_ref(), &target, dialect)
         });
         cx.spawn_in(window, async move |this, cx| {
             let item = item.await;
-            this.update(cx, |_, cx| {
+            this.update(cx, |grid, cx| {
+                if grid.copies != copy {
+                    return;
+                }
                 cx.write_to_clipboard(item);
                 toast::success(t(cx, "toast.copiedClipboard"), cx);
             })
@@ -930,7 +948,7 @@ impl Grid {
             self.cancel_edit(window, cx);
             return;
         }
-        if self.selection.rows.is_empty() && self.selection.columns.is_empty() {
+        if self.selection.is_empty() {
             cx.propagate();
             return;
         }
@@ -955,7 +973,8 @@ impl Grid {
             return None;
         }
         let ix = self.col_x.partition_point(|&left| left <= x);
-        (ix >= 1 && ix < self.col_x.len()).then(|| ix - 1)
+        // `col_x` is from the last layout, which may have had more columns.
+        (ix >= 1 && ix < self.col_x.len() && ix <= self.columns.len()).then(|| ix - 1)
     }
 
     fn hit(&self, position: Point<Pixels>) -> Option<Target> {
@@ -1134,9 +1153,9 @@ impl Grid {
             Some(Press::Cells) if self.selection.dragging() => {
                 if let Some(at) = self.nearest_cell(event.position) {
                     let view = View { order: &self.order, columns: &self.columns };
-                    let before = self.selection.range;
+                    let before = self.selection.range();
                     self.selection.drag_to(at.row, at.col, &view);
-                    if self.selection.range != before {
+                    if self.selection.range() != before {
                         cx.notify();
                     }
                 }
@@ -1211,19 +1230,24 @@ fn place_row(top: Pixels, first: usize, above: Pixels, height: Pixels, row: usiz
     top - above + height * (row as f64 - first as f64) as f32
 }
 
+// Stops counting once past `limit`.
+fn text_bytes_over(set: &ResultSet, column: usize, limit: usize) -> bool {
+    let mut bytes = 0usize;
+    (0..set.rows()).any(|row| {
+        bytes += set.cell(row, column).display().map_or(0, str::len);
+        bytes > limit
+    })
+}
+
 fn grid_font(cx: &App) -> Font {
     font(cx.theme().mono_font_family.clone())
 }
 
-impl Render for Grid {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_layout(window, cx);
-        self.check_load_more(cx);
-        let entity = cx.entity();
-        let weak = entity.downgrade();
+impl Grid {
+    // Editor fills the cell inside its borders, with a 2px ring outside.
+    fn editor_overlay(&self, cx: &mut Context<Self>) -> Option<Div> {
         let m = self.metrics;
-        // Editor fills the cell inside its borders, with a 2px ring outside.
-        let editor = self.editor_bounds().map(|(input, bounds)| {
+        self.editor_bounds().map(|(input, bounds)| {
             let ring = px(2.);
             let ringed = Bounds::new(
                 point(bounds.left() - ring, bounds.top() - ring),
@@ -1264,7 +1288,16 @@ impl Render for Grid {
                         .font_family(theme.mono_font_family.clone()),
                 )
                 .children(picker)
-        });
+        })
+    }
+}
+
+impl Render for Grid {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_layout(window, cx);
+        let entity = cx.entity();
+        let weak = entity.downgrade();
+        let editor = self.editor_overlay(cx);
         let grid = div()
             .id("grid")
             .debug_selector(|| "grid".into())
@@ -1293,8 +1326,14 @@ impl Render for Grid {
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
             .on_action(cx.listener(|this, _: &Undo, _, cx| this.table_event(GridEvent::Undo, cx)))
             .on_action(cx.listener(|this, _: &Redo, _, cx| this.table_event(GridEvent::Redo, cx)))
-            .on_action(cx.listener(|this, _: &ApplyChanges, _, cx| this.table_event(GridEvent::Apply, cx)))
-            .on_action(cx.listener(|this, _: &RefreshData, _, cx| this.table_event(GridEvent::Refresh, cx)))
+            .on_action(cx.listener(|this, _: &ApplyChanges, window, cx| {
+                this.commit_edit(window, cx);
+                this.table_event(GridEvent::Apply, cx)
+            }))
+            .on_action(cx.listener(|this, _: &RefreshData, window, cx| {
+                this.commit_edit(window, cx);
+                this.table_event(GridEvent::Refresh, cx)
+            }))
             .on_action(cx.listener(|_, _: &ExportResults, _, cx| cx.emit(GridEvent::Export)))
             .on_action(cx.listener(|this, _: &Copy, window, cx| this.copy(true, window, cx)))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
@@ -1302,7 +1341,9 @@ impl Render for Grid {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::right_down))
             // Shift+F10 opens the menu on the selection, not on what was last right-clicked.
-            .capture_action(cx.listener(|this, _: &ShowContextMenu, _, _| this.menu_target = None))
+            .capture_action(
+                cx.listener(|this, _: &ShowContextMenu, _, _| this.menu_target = this.keyboard_menu_target()),
+            )
             .child(
                 canvas(
                     {
@@ -1572,294 +1613,472 @@ impl Shaper {
 }
 
 fn prepaint(entity: &Entity<Grid>, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) -> Frame {
-    let body = entity.update(cx, |grid, _| grid.lay_out(bounds));
+    let body = entity.update(cx, |grid, cx| {
+        let body = grid.lay_out(bounds);
+        grid.check_load_more(cx);
+        body
+    });
     let grid = entity.read(cx);
-    let m = grid.metrics;
-    let total_width = grid.col_x.last().copied().unwrap_or_default();
-    let rows = grid.order.len();
-    let scroll = grid.scroll.position();
-    let colors = cx.global::<GridColors>().0;
+    let sheet = Sheet::new(grid, bounds, body, window, cx);
     let base = grid_font(cx);
-    let mut plain = Shaper::new(base.clone(), m.font_size, window);
-    let mut italic = Shaper::new(Font { style: FontStyle::Italic, ..base.clone() }, m.font_size, window);
-    let mut bold = Shaper::new(Font { weight: FontWeight::SEMIBOLD, ..base }, m.font_size, window);
-
-    let (first_shown, above) = grid.first_shown();
-    let first_row = first_shown.min(rows);
-    let last_row = (first_shown + ((body.size.height + above) / m.row_height).ceil() as usize).min(rows);
-    let first_col = grid.column_at(scroll.x).unwrap_or(grid.columns.len());
-    let end_col = grid.col_x.partition_point(|&left| left < scroll.x + body.size.width).min(grid.columns.len());
-    let visible_cols = first_col..end_col.max(first_col);
-    let row_top = |row: usize| place_row(body.top(), first_shown, above, m.row_height, row);
-    let col_left = |col: usize| body.left() + grid.col_x[col] - scroll.x;
-    let columns_right = body.left() + total_width - scroll.x;
-    let rows_bottom = row_top(rows);
-
-    let view = grid.view();
-    let overlay = grid.overlay.as_ref();
-    let selection = &grid.selection;
-    let has_selection = !selection.is_empty();
-    let (band_rows, band_cols) = selection.bands(&view);
-    let focused = grid.focus_handle.is_focused(window);
-    let focus_display = selection.focus_row.and_then(|row| grid.order.display_of(row));
-    let hover_row = match grid.hover {
-        Some(Target::Cell { row, .. } | Target::Check { row, .. } | Target::Gutter { row }) => Some(row),
-        _ => None,
+    let size = sheet.m.font_size;
+    let mut shapers = Shapers {
+        plain: Shaper::new(base.clone(), size, window),
+        italic: Shaper::new(Font { style: FontStyle::Italic, ..base.clone() }, size, window),
+        bold: Shaper::new(Font { weight: FontWeight::SEMIBOLD, ..base }, size, window),
     };
-    let null = t(cx, "common.null");
-    let striped = setting_bool(cx, STRIPES_KEY, false);
-    let typed = setting_bool(cx, TYPE_COLORS_KEY, false);
-    // Foreign keys take the link colour, as they open the rows they point at.
-    let tints: Vec<Option<Hsla>> = visible_cols
-        .clone()
-        .map(|col| {
-            let column = grid.columns[col];
-            match overlay.is_some_and(|overlay| overlay.foreign.contains_key(&column)) {
-                true => Some(colors.link_text),
-                false => typed
-                    .then(|| colors.typed(type_family(grid.dialect, &grid.set.columns[column].type_name)))
-                    .flatten(),
-            }
-        })
-        .collect();
 
     let mut background = Layer::new(bounds);
-    background.quads.push(fill(bounds, colors.background));
+    background.quads.push(fill(bounds, sheet.colors.background));
+    let (cells, checks) = sheet.cells(&mut shapers, window, cx);
+    let (gutter, gutter_mask) = sheet.gutter(&mut shapers.plain, window);
+    let (header, header_mask, resize) = sheet.header(&mut shapers, window);
+    let (corner, edges) = sheet.corner_and_edges();
 
-    let editable = overlay.is_some_and(|overlay| overlay.editable);
-    // Checkboxes a click flips, which take the pointing hand.
-    let mut checks = Vec::new();
-    let mut cells = Layer::new(body);
-    for row in first_row..last_row {
-        let Some(global) = grid.order.global_at(row) else { continue };
-        let top = row_top(row);
-        let focused_row = focus_display == Some(row) && !has_selection;
-        let row_fill = if focused_row {
-            Some(colors.focused_row)
-        } else if hover_row == Some(row) {
-            Some(colors.hover)
-        } else {
-            None
+    let resizing = matches!(grid.press, Some(Press::Resize { .. }));
+    let line_height = sheet.m.line_height;
+    let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+    let pointer = [header_mask, gutter_mask.intersect(&sheet.gutter_rows())]
+        .into_iter()
+        .chain(checks.into_iter().map(|check| body.intersect(&check)))
+        .map(|area| window.insert_hitbox(area, HitboxBehavior::Normal))
+        .collect();
+    let resize = resize.into_iter().map(|area| window.insert_hitbox(area, HitboxBehavior::Normal)).collect();
+    let layers = vec![background, cells, gutter, header, corner, edges];
+    Frame { layers, hitbox, pointer, resize, line_height, resizing }
+}
+
+struct Shapers {
+    plain: Shaper,
+    italic: Shaper,
+    bold: Shaper,
+}
+
+// What every layer of a frame reads: the grid, where the body sits and which rows and columns are on screen.
+struct Sheet<'a> {
+    grid: &'a Grid,
+    colors: Colors,
+    m: Metrics,
+    bounds: Bounds<Pixels>,
+    body: Bounds<Pixels>,
+    scroll: Point<Pixels>,
+    first_shown: usize,
+    above: Pixels,
+    shown_rows: Range<usize>,
+    visible_cols: Range<usize>,
+    columns_right: Pixels,
+    rows_bottom: Pixels,
+    focused: bool,
+    has_selection: bool,
+    focus_display: Option<usize>,
+    hover_row: Option<usize>,
+}
+
+// What the cells of one row share.
+struct RowAt {
+    row: usize,
+    global: usize,
+    top: Pixels,
+    deleted: bool,
+    added: bool,
+}
+
+// Per frame, for the cells.
+struct CellStyle<'a> {
+    null: SharedString,
+    tints: Vec<Option<Hsla>>,
+    band_rows: &'a BTreeSet<usize>,
+    band_cols: &'a BTreeSet<usize>,
+    editable: bool,
+}
+
+impl<'a> Sheet<'a> {
+    fn new(grid: &'a Grid, bounds: Bounds<Pixels>, body: Bounds<Pixels>, window: &Window, cx: &App) -> Self {
+        let m = grid.metrics;
+        let total_width = grid.col_x.last().copied().unwrap_or_default();
+        let rows = grid.order.len();
+        let scroll = grid.scroll.position();
+        let (first_shown, above) = grid.first_shown();
+        let first_row = first_shown.min(rows);
+        let last_row = (first_shown + ((body.size.height + above) / m.row_height).ceil() as usize).min(rows);
+        let first_col = grid.column_at(scroll.x).unwrap_or(grid.columns.len());
+        let end_col = grid.col_x.partition_point(|&left| left < scroll.x + body.size.width).min(grid.columns.len());
+        let selection = &grid.selection;
+        let mut sheet = Self {
+            grid,
+            colors: cx.global::<GridColors>().0,
+            m,
+            bounds,
+            body,
+            scroll,
+            first_shown,
+            above,
+            shown_rows: first_row..last_row,
+            visible_cols: first_col..end_col.max(first_col),
+            columns_right: body.left() + total_width - scroll.x,
+            rows_bottom: px(0.),
+            focused: grid.focus_handle.is_focused(window),
+            has_selection: !selection.is_empty(),
+            focus_display: selection.focus_row.and_then(|row| grid.order.display_of(row)),
+            hover_row: match grid.hover {
+                Some(Target::Cell { row, .. } | Target::Check { row, .. } | Target::Gutter { row }) => Some(row),
+                _ => None,
+            },
         };
-        let row_band = Bounds::from_corners(point(body.left(), top), point(columns_right, top + m.row_height));
-        if striped && row % 2 == 1 {
-            cells.quads.push(fill(row_band, colors.stripe));
-        }
-        if let Some(color) = row_fill {
-            cells.quads.push(fill(row_band, color));
-        }
-        let deleted = grid.is_deleted(global);
-        if deleted {
-            cells.quads.push(fill(row_band, colors.deleted));
-        }
-        let added = grid.is_added(global);
-        if added {
-            cells.quads.push(fill(row_band, colors.added));
-        }
-        for col in visible_cols.clone() {
-            let column = grid.columns[col];
-            let left = col_left(col);
-            let width = grid.col_x[col + 1] - grid.col_x[col];
-            let cell = Bounds::new(point(left, top), size(width, m.row_height));
-            let edges =
-                range::highlight(row, col, selection.range.as_ref(), &band_rows, &band_cols, rows, grid.columns.len());
-            let focus_here = focus_display == Some(row) && selection.focus_col == col as isize;
-            let staged = !added && overlay.is_some_and(|overlay| overlay.staged.contains_key(&(global, column)));
-            if edges.is_some() {
-                let color = if hover_row == Some(row) { colors.selected_hover } else { colors.selected };
-                cells.quads.push(fill(cell, color));
-            } else if staged {
-                cells.quads.push(fill(cell, colors.staged));
-            } else if focus_here && !has_selection {
-                cells.quads.push(fill(cell, colors.focused_cell));
-            }
-            let value = grid.shown(global, column);
-            let jump = overlay.is_some_and(|overlay| overlay.foreign.contains_key(&column))
-                && !value.is_null()
-                && matches!(grid.hover, Some(Target::Cell { row: r, col: c } | Target::Jump { row: r, col: c }) if r == row && c == col);
-            let marks = overlay.and_then(|overlay| overlay.marks.get(&(global, column))).map_or(&[][..], Vec::as_slice);
-            let marks_width = (m.icon + m.gap) * marks.len() as f32;
-            let jump_width = if jump { m.chevron } else { px(0.) };
-            let text_width = width - m.cell_pad_x * 2. - jump_width - marks_width;
-            // Booleans are checkboxes in every grid. Only an editable table view's take clicks.
-            if let Some(on) = copy::flag(value, &grid.set.columns[column].type_name) {
-                let check = grid.check_box(row, col);
-                if editable && !deleted && !grid.locked(global, column) {
-                    checks.push(check);
+        sheet.rows_bottom = sheet.row_top(rows);
+        sheet
+    }
+
+    fn row_top(&self, row: usize) -> Pixels {
+        place_row(self.body.top(), self.first_shown, self.above, self.m.row_height, row)
+    }
+
+    fn col_left(&self, col: usize) -> Pixels {
+        self.body.left() + self.grid.col_x[col] - self.scroll.x
+    }
+
+    // Also returns the checkboxes a click flips, which take the pointing hand.
+    fn cells(&self, shapers: &mut Shapers, window: &Window, cx: &App) -> (Layer, Vec<Bounds<Pixels>>) {
+        let (grid, colors, m) = (self.grid, &self.colors, &self.m);
+        let overlay = grid.overlay.as_ref();
+        let typed = setting_bool(cx, TYPE_COLORS_KEY, false);
+        // Foreign keys take the link colour, as they open the rows they point at.
+        let tints = self
+            .visible_cols
+            .clone()
+            .map(|col| {
+                let column = grid.columns[col];
+                match overlay.is_some_and(|overlay| overlay.foreign.contains_key(&column)) {
+                    true => Some(colors.link_text),
+                    false => typed
+                        .then(|| colors.typed(type_family(grid.dialect, &grid.set.columns[column].type_name)))
+                        .flatten(),
                 }
-                match on {
-                    true => {
-                        let tick = check.inset(check.size.width * 0.15);
-                        cells.quads.push(quad(check, px(3.), colors.accent, px(0.), colors.accent, BorderStyle::Solid));
-                        cells.icons.push((tick, Lucide::Check.path(), colors.on_accent));
-                    }
-                    false => cells.quads.push(quad(
-                        check,
-                        px(3.),
-                        transparent_black(),
-                        px(1.),
-                        colors.check_border,
-                        BorderStyle::Solid,
-                    )),
-                }
+            })
+            .collect();
+        let (band_rows, band_cols) = grid.selection.bands();
+        let style = CellStyle {
+            null: t(cx, "common.null"),
+            tints,
+            band_rows,
+            band_cols,
+            editable: overlay.is_some_and(|overlay| overlay.editable),
+        };
+        let striped = setting_bool(cx, STRIPES_KEY, false);
+        let mut checks = Vec::new();
+        let mut cells = Layer::new(self.body);
+        for row in self.shown_rows.clone() {
+            let Some(global) = grid.order.global_at(row) else { continue };
+            let top = self.row_top(row);
+            let focused_row = self.focus_display == Some(row) && !self.has_selection;
+            let row_fill = if focused_row {
+                Some(colors.focused_row)
+            } else if self.hover_row == Some(row) {
+                Some(colors.hover)
             } else {
-                let number = match value {
-                    barsql_db::Cell::Number(text) => Some(shown_number(text)),
-                    _ => None,
-                };
-                let shape = |shaper: &mut Shaper, text: &str, color: Hsla| match deleted {
-                    true => shaper.shape_struck(text, colors.muted, text_width, window),
-                    false => shaper.shape(text, color, text_width, window),
-                };
-                let color = tints[col - visible_cols.start].unwrap_or(colors.text);
-                let line = match (&number, value.display()) {
-                    (Some(number), _) => shape(&mut plain, number, color),
-                    (None, Some(text)) => shape(&mut plain, &display_text(text), color),
-                    (None, None) => shape(&mut italic, &null, colors.muted),
-                };
-                // Numbers line up on their decimal point, as in a spreadsheet: a shorter fraction leaves room on the
-                // right.
-                let x = match &number {
-                    Some(number) => {
-                        let pad = m.ch * grid.fractions[column].saturating_sub(fraction_len(number)) as f32;
-                        left + m.cell_pad_x + (text_width - line.width - pad).max(px(0.))
-                    }
-                    None => left + m.cell_pad_x,
-                };
-                cells.texts.push((line, point(x, top + m.cell_pad_y)));
+                None
+            };
+            let row_band =
+                Bounds::from_corners(point(self.body.left(), top), point(self.columns_right, top + m.row_height));
+            if striped && row % 2 == 1 {
+                cells.quads.push(fill(row_band, colors.stripe));
             }
-            let inner = Bounds::new(cell.origin, size(width - px(1.), m.row_height - px(1.)));
-            if staged && edges.is_none() {
-                cells.quads.push(quad(
-                    inner,
-                    px(0.),
-                    transparent_black(),
-                    px(1.),
-                    colors.staged_border,
-                    BorderStyle::Solid,
-                ));
+            if let Some(color) = row_fill {
+                cells.quads.push(fill(row_band, color));
             }
-            if overlay.is_some_and(|overlay| overlay.invalid.contains(&(global, column))) {
-                cells.quads.push(quad(inner, px(0.), transparent_black(), px(1.), colors.danger, BorderStyle::Solid));
+            let at = RowAt { row, global, top, deleted: grid.is_deleted(global), added: grid.is_added(global) };
+            if at.deleted {
+                cells.quads.push(fill(row_band, colors.deleted));
             }
-            let right = left + width - m.cell_pad_x - jump_width;
-            for (ix, icon) in marks.iter().enumerate() {
-                let x = right - (m.icon + m.gap) * (marks.len() - ix) as f32 + m.gap;
-                let y = top + (m.row_height - px(1.) - m.icon) / 2.;
-                cells.icons.push((Bounds::new(point(x, y), size(m.icon, m.icon)), icon.path(), colors.muted));
+            if at.added {
+                cells.quads.push(fill(row_band, colors.added));
             }
-            if jump {
-                let button = grid.jump_box(row, col);
-                let hot = matches!(grid.hover, Some(Target::Jump { .. }));
-                let (border, background, color) = if hot {
-                    (colors.accent, colors.hover, colors.accent)
-                } else {
-                    (colors.border, colors.head, colors.muted)
-                };
-                cells.quads.push(quad(button, m.radius, background, px(1.), border, BorderStyle::Solid));
-                let icon = Bounds::new(button.center() - point(m.icon / 2., m.icon / 2.), size(m.icon, m.icon));
-                cells.icons.push((icon, Lucide::ExternalLink.path(), color));
+            for col in self.visible_cols.clone() {
+                self.cell(&at, col, &style, &mut cells, &mut checks, shapers, window);
             }
-            if let Some(edges) = edges {
-                let side = |on: bool| if on { px(2.) } else { px(0.) };
-                let widths = Edges {
-                    top: side(edges.top),
-                    right: side(edges.right),
-                    bottom: side(edges.bottom),
-                    left: side(edges.left),
-                };
-                cells.quads.push(quad(inner, px(0.), transparent_black(), widths, colors.accent, BorderStyle::Solid));
+            cells.quads.push(fill(
+                Bounds::from_corners(
+                    point(self.body.left(), top + m.row_height - px(1.)),
+                    point(self.columns_right, top + m.row_height),
+                ),
+                colors.border,
+            ));
+        }
+        for col in self.visible_cols.clone() {
+            let right = self.col_left(col + 1);
+            cells.quads.push(fill(
+                Bounds::from_corners(
+                    point(right - px(1.), self.body.top()),
+                    point(right, self.rows_bottom.min(self.body.bottom())),
+                ),
+                colors.border,
+            ));
+        }
+        (cells, checks)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cell(
+        &self,
+        at: &RowAt,
+        col: usize,
+        style: &CellStyle,
+        cells: &mut Layer,
+        checks: &mut Vec<Bounds<Pixels>>,
+        shapers: &mut Shapers,
+        window: &Window,
+    ) {
+        let (grid, colors, m) = (self.grid, &self.colors, &self.m);
+        let (row, global, top, deleted) = (at.row, at.global, at.top, at.deleted);
+        let overlay = grid.overlay.as_ref();
+        let selection = &grid.selection;
+        let has_selection = self.has_selection;
+        let column = grid.columns[col];
+        let left = self.col_left(col);
+        let width = grid.col_x[col + 1] - grid.col_x[col];
+        let cell = Bounds::new(point(left, top), size(width, m.row_height));
+        let edges = range::highlight(
+            row,
+            col,
+            selection.range().as_ref(),
+            style.band_rows,
+            style.band_cols,
+            grid.order.len(),
+            grid.columns.len(),
+        );
+        let focus_here = self.focus_display == Some(row) && selection.focus_col == col as isize;
+        let staged = !at.added && overlay.is_some_and(|overlay| overlay.staged.contains_key(&(global, column)));
+        if edges.is_some() {
+            let color = if self.hover_row == Some(row) { colors.selected_hover } else { colors.selected };
+            cells.quads.push(fill(cell, color));
+        } else if staged {
+            cells.quads.push(fill(cell, colors.staged));
+        } else if focus_here && !has_selection {
+            cells.quads.push(fill(cell, colors.focused_cell));
+        }
+        let value = grid.shown(global, column);
+        let jump = overlay.is_some_and(|overlay| overlay.foreign.contains_key(&column))
+            && !value.is_null()
+            && matches!(grid.hover, Some(Target::Cell { row: r, col: c } | Target::Jump { row: r, col: c }) if r == row && c == col);
+        let marks = overlay.and_then(|overlay| overlay.marks.get(&(global, column))).map_or(&[][..], Vec::as_slice);
+        let marks_width = (m.icon + m.gap) * marks.len() as f32;
+        let jump_width = if jump { m.chevron } else { px(0.) };
+        let text_width = width - m.cell_pad_x * 2. - jump_width - marks_width;
+        // Booleans are checkboxes in every grid. Only an editable table view's take clicks.
+        if let Some(on) = copy::flag(value, &grid.set.columns[column].type_name) {
+            let check = grid.check_box(row, col);
+            if style.editable && !deleted && !grid.locked(global, column) {
+                checks.push(check);
             }
-            if focus_here && focused {
-                cells.quads.push(quad(cell, px(0.), transparent_black(), px(2.), colors.accent, BorderStyle::Solid));
-            } else if focus_here && !has_selection && !staged {
-                cells.quads.push(quad(inner, px(0.), transparent_black(), px(1.), colors.accent, BorderStyle::Solid));
+            self.checkbox(check, on, cells);
+        } else {
+            let color = style.tints[col - self.visible_cols.start].unwrap_or(colors.text);
+            let text = ValueText { value, column, deleted, left, width: text_width, color };
+            let line = self.value_text(&text, &style.null, shapers, window);
+            cells.texts.push((line.0, point(line.1, top + m.cell_pad_y)));
+        }
+        let inner = Bounds::new(cell.origin, size(width - px(1.), m.row_height - px(1.)));
+        if staged && edges.is_none() {
+            cells.quads.push(quad(
+                inner,
+                px(0.),
+                transparent_black(),
+                px(1.),
+                colors.staged_border,
+                BorderStyle::Solid,
+            ));
+        }
+        if overlay.is_some_and(|overlay| overlay.invalid.contains(&(global, column))) {
+            cells.quads.push(quad(inner, px(0.), transparent_black(), px(1.), colors.danger, BorderStyle::Solid));
+        }
+        let right = left + width - m.cell_pad_x - jump_width;
+        for (ix, icon) in marks.iter().enumerate() {
+            let x = right - (m.icon + m.gap) * (marks.len() - ix) as f32 + m.gap;
+            let y = top + (m.row_height - px(1.) - m.icon) / 2.;
+            cells.icons.push((Bounds::new(point(x, y), size(m.icon, m.icon)), icon.path(), colors.muted));
+        }
+        if jump {
+            self.jump_button(row, col, cells);
+        }
+        if let Some(edges) = edges {
+            let side = |on: bool| if on { px(2.) } else { px(0.) };
+            let widths = Edges {
+                top: side(edges.top),
+                right: side(edges.right),
+                bottom: side(edges.bottom),
+                left: side(edges.left),
+            };
+            cells.quads.push(quad(inner, px(0.), transparent_black(), widths, colors.accent, BorderStyle::Solid));
+        }
+        if focus_here && self.focused {
+            cells.quads.push(quad(cell, px(0.), transparent_black(), px(2.), colors.accent, BorderStyle::Solid));
+        } else if focus_here && !has_selection && !staged {
+            cells.quads.push(quad(inner, px(0.), transparent_black(), px(1.), colors.accent, BorderStyle::Solid));
+        }
+    }
+
+    fn checkbox(&self, check: Bounds<Pixels>, on: bool, cells: &mut Layer) {
+        let colors = &self.colors;
+        match on {
+            true => {
+                let tick = check.inset(check.size.width * 0.15);
+                cells.quads.push(quad(check, px(3.), colors.accent, px(0.), colors.accent, BorderStyle::Solid));
+                cells.icons.push((tick, Lucide::Check.path(), colors.on_accent));
+            }
+            false => cells.quads.push(quad(
+                check,
+                px(3.),
+                transparent_black(),
+                px(1.),
+                colors.check_border,
+                BorderStyle::Solid,
+            )),
+        }
+    }
+
+    // The line and where it starts.
+    fn value_text(&self, text: &ValueText, null: &str, shapers: &mut Shapers, window: &Window) -> (ShapedLine, Pixels) {
+        let (colors, m) = (&self.colors, &self.m);
+        let number = match text.value {
+            barsql_db::Cell::Number(value) => Some(shown_number(value)),
+            _ => None,
+        };
+        let shape = |shaper: &mut Shaper, value: &str, color: Hsla| match text.deleted {
+            true => shaper.shape_struck(value, colors.muted, text.width, window),
+            false => shaper.shape(value, color, text.width, window),
+        };
+        let line = match (&number, text.value.display()) {
+            (Some(number), _) => shape(&mut shapers.plain, number, text.color),
+            (None, Some(value)) => shape(&mut shapers.plain, &display_text(value), text.color),
+            (None, None) => shape(&mut shapers.italic, null, colors.muted),
+        };
+        // Numbers line up on their decimal point, as in a spreadsheet: a shorter fraction leaves room on the
+        // right.
+        let x = match &number {
+            Some(number) => {
+                let pad = m.ch * self.grid.fractions[text.column].saturating_sub(fraction_len(number)) as f32;
+                text.left + m.cell_pad_x + (text.width - line.width - pad).max(px(0.))
+            }
+            None => text.left + m.cell_pad_x,
+        };
+        (line, x)
+    }
+
+    fn jump_button(&self, row: usize, col: usize, cells: &mut Layer) {
+        let (colors, m) = (&self.colors, &self.m);
+        let button = self.grid.jump_box(row, col);
+        let hot = matches!(self.grid.hover, Some(Target::Jump { .. }));
+        let (border, background, color) =
+            if hot { (colors.accent, colors.hover, colors.accent) } else { (colors.border, colors.head, colors.muted) };
+        cells.quads.push(quad(button, m.radius, background, px(1.), border, BorderStyle::Solid));
+        let icon = Bounds::new(button.center() - point(m.icon / 2., m.icon / 2.), size(m.icon, m.icon));
+        cells.icons.push((icon, Lucide::ExternalLink.path(), color));
+    }
+
+    // The gutter's rows end with the last row, short of the body's bottom.
+    fn gutter_rows(&self) -> Bounds<Pixels> {
+        let m = &self.m;
+        Bounds::from_corners(
+            point(self.bounds.left(), self.bounds.top() + m.header_height),
+            point(self.bounds.left() + m.gutter_width, self.rows_bottom.min(self.body.bottom())),
+        )
+    }
+
+    // Also returns its mask.
+    fn gutter(&self, plain: &mut Shaper, window: &Window) -> (Layer, Bounds<Pixels>) {
+        let (grid, colors, m) = (self.grid, &self.colors, &self.m);
+        let (bounds, body) = (self.bounds, self.body);
+        let selection = &grid.selection;
+        let (focus_display, has_selection, hover_row) = (self.focus_display, self.has_selection, self.hover_row);
+        let gutter_mask = Bounds::from_corners(
+            point(bounds.left(), bounds.top() + m.header_height),
+            point(bounds.left() + m.gutter_width, body.bottom()),
+        );
+        let mut gutter = Layer::new(gutter_mask);
+        for row in self.shown_rows.clone() {
+            let top = self.row_top(row);
+            let cell = Bounds::new(point(bounds.left(), top), size(m.gutter_width, m.row_height));
+            let focused_row = focus_display == Some(row) && !has_selection;
+            let focus_here = focused_row && selection.focus_col == GUTTER;
+            let hovered_cell = grid.hover == Some(Target::Gutter { row });
+            let color = if focus_here {
+                colors.focused_cell
+            } else if focused_row {
+                colors.focused_row
+            } else if hover_row == Some(row) {
+                colors.hover
+            } else {
+                colors.head
+            };
+            gutter.quads.push(fill(cell, color));
+            if grid.order.global_at(row).is_some_and(|global| grid.is_deleted(global)) {
+                gutter.quads.push(fill(cell, colors.deleted));
+            }
+            if grid.order.global_at(row).is_some_and(|global| grid.is_added(global)) {
+                gutter.quads.push(fill(cell, colors.added));
+            }
+            let global = grid.order.global_at(row);
+            let (label, text_color) = match global {
+                Some(global) if grid.is_deleted(global) => ("\u{2212}".to_string(), colors.danger),
+                Some(global) if grid.is_added(global) => ("+".to_string(), colors.success),
+                _ => ((row + 1).to_string(), if hovered_cell { colors.text } else { colors.muted }),
+            };
+            let line = plain.shape(&label, text_color, m.gutter_width - m.gutter_pad_x * 2., window);
+            let x = cell.right() - px(1.) - m.gutter_pad_x - line.width;
+            gutter.texts.push((line, point(x, top + m.cell_pad_y)));
+            gutter.quads.push(fill(
+                Bounds::from_corners(point(cell.left(), cell.bottom() - px(1.)), cell.bottom_right()),
+                colors.border,
+            ));
+            let inner = Bounds::new(cell.origin, size(m.gutter_width - px(1.), m.row_height - px(1.)));
+            if focus_display == Some(row) && selection.focus_col == GUTTER && self.focused {
+                gutter.quads.push(quad(cell, px(0.), transparent_black(), px(2.), colors.accent, BorderStyle::Solid));
+            } else if focus_here {
+                gutter.quads.push(quad(inner, px(0.), transparent_black(), px(1.), colors.accent, BorderStyle::Solid));
             }
         }
-        cells.quads.push(fill(
+        let rows = self.gutter_rows();
+        gutter.quads.push(fill(
+            Bounds::from_corners(point(rows.right() - px(1.), rows.top()), rows.bottom_right()),
+            colors.border,
+        ));
+        (gutter, gutter_mask)
+    }
+
+    // Also returns its mask and the columns' resize handles.
+    fn header(&self, shapers: &mut Shapers, window: &Window) -> (Layer, Bounds<Pixels>, Vec<Bounds<Pixels>>) {
+        let (colors, m) = (&self.colors, &self.m);
+        let (bounds, body) = (self.bounds, self.body);
+        let header_mask = Bounds::from_corners(
+            point(bounds.left() + m.gutter_width, bounds.top()),
+            point(body.right(), bounds.top() + m.header_height),
+        );
+        let mut header = Layer::new(header_mask);
+        let mut resize = Vec::new();
+        for col in self.visible_cols.clone() {
+            let handle = self.header_cell(col, &mut header, shapers, window);
+            resize.push(handle.intersect(&header_mask));
+        }
+        header.quads.push(fill(
             Bounds::from_corners(
-                point(body.left(), top + m.row_height - px(1.)),
-                point(columns_right, top + m.row_height),
+                point(header_mask.left(), header_mask.bottom() - px(1.)),
+                point(self.columns_right.min(body.right()), header_mask.bottom()),
             ),
             colors.border,
         ));
-    }
-    for col in visible_cols.clone() {
-        let right = col_left(col + 1);
-        cells.quads.push(fill(
-            Bounds::from_corners(point(right - px(1.), body.top()), point(right, rows_bottom.min(body.bottom()))),
-            colors.border,
-        ));
+        (header, header_mask, resize)
     }
 
-    let gutter_mask = Bounds::from_corners(
-        point(bounds.left(), bounds.top() + m.header_height),
-        point(bounds.left() + m.gutter_width, body.bottom()),
-    );
-    let mut gutter = Layer::new(gutter_mask);
-    for row in first_row..last_row {
-        let top = row_top(row);
-        let cell = Bounds::new(point(bounds.left(), top), size(m.gutter_width, m.row_height));
-        let focused_row = focus_display == Some(row) && !has_selection;
-        let focus_here = focused_row && selection.focus_col == GUTTER;
-        let hovered_cell = grid.hover == Some(Target::Gutter { row });
-        let color = if focus_here {
-            colors.focused_cell
-        } else if focused_row {
-            colors.focused_row
-        } else if hover_row == Some(row) {
-            colors.hover
-        } else {
-            colors.head
-        };
-        gutter.quads.push(fill(cell, color));
-        if grid.order.global_at(row).is_some_and(|global| grid.is_deleted(global)) {
-            gutter.quads.push(fill(cell, colors.deleted));
-        }
-        if grid.order.global_at(row).is_some_and(|global| grid.is_added(global)) {
-            gutter.quads.push(fill(cell, colors.added));
-        }
-        let global = grid.order.global_at(row);
-        let (label, text_color) = match global {
-            Some(global) if grid.is_deleted(global) => ("\u{2212}".to_string(), colors.danger),
-            Some(global) if grid.is_added(global) => ("+".to_string(), colors.success),
-            _ => ((row + 1).to_string(), if hovered_cell { colors.text } else { colors.muted }),
-        };
-        let line = plain.shape(&label, text_color, m.gutter_width - m.gutter_pad_x * 2., window);
-        let x = cell.right() - px(1.) - m.gutter_pad_x - line.width;
-        gutter.texts.push((line, point(x, top + m.cell_pad_y)));
-        gutter.quads.push(fill(
-            Bounds::from_corners(point(cell.left(), cell.bottom() - px(1.)), cell.bottom_right()),
-            colors.border,
-        ));
-        let inner = Bounds::new(cell.origin, size(m.gutter_width - px(1.), m.row_height - px(1.)));
-        if focus_display == Some(row) && selection.focus_col == GUTTER && focused {
-            gutter.quads.push(quad(cell, px(0.), transparent_black(), px(2.), colors.accent, BorderStyle::Solid));
-        } else if focus_here {
-            gutter.quads.push(quad(inner, px(0.), transparent_black(), px(1.), colors.accent, BorderStyle::Solid));
-        }
-    }
-    let gutter_bottom = rows_bottom.min(body.bottom());
-    gutter.quads.push(fill(
-        Bounds::from_corners(
-            point(bounds.left() + m.gutter_width - px(1.), bounds.top() + m.header_height),
-            point(bounds.left() + m.gutter_width, gutter_bottom),
-        ),
-        colors.border,
-    ));
-
-    let header_mask = Bounds::from_corners(
-        point(bounds.left() + m.gutter_width, bounds.top()),
-        point(body.right(), bounds.top() + m.header_height),
-    );
-    let mut header = Layer::new(header_mask);
-    let mut resize = Vec::new();
-    for col in visible_cols {
+    // Returns the column's resize handle.
+    fn header_cell(&self, col: usize, header: &mut Layer, shapers: &mut Shapers, window: &Window) -> Bounds<Pixels> {
+        let (grid, colors, m) = (self.grid, &self.colors, &self.m);
+        let (bounds, overlay, selection) = (self.bounds, grid.overlay.as_ref(), &grid.selection);
+        let Shapers { plain, bold, .. } = shapers;
         let column = grid.columns[col];
-        let left = col_left(col);
+        let left = self.col_left(col);
         let width = grid.col_x[col + 1] - grid.col_x[col];
         let cell = Bounds::new(point(left, bounds.top()), size(width, m.header_height));
-        let selected = selection.columns.contains(&column);
+        let selected = selection.has_column(column);
         let hover = match grid.hover {
             Some(Target::Header { col: hovered, zone }) if hovered == col => Some(zone),
             _ => None,
@@ -1941,58 +2160,50 @@ fn prepaint(entity: &Entity<Grid>, bounds: Bounds<Pixels>, window: &mut Window, 
         if hover == Some(Zone::Resize) || resizing {
             header.quads.push(fill(handle, colors.handle));
         }
-        resize.push(handle.intersect(&header_mask));
+        handle
     }
-    header.quads.push(fill(
-        Bounds::from_corners(
-            point(header_mask.left(), header_mask.bottom() - px(1.)),
-            point(columns_right.min(body.right()), header_mask.bottom()),
-        ),
-        colors.border,
-    ));
 
-    let corner_bounds = Bounds::new(bounds.origin, size(m.gutter_width, m.header_height));
-    let mut corner = Layer::new(corner_bounds);
-    corner.quads.push(fill(corner_bounds, colors.head));
-    corner.quads.push(quad(
-        corner_bounds,
-        px(0.),
-        transparent_black(),
-        Edges { top: px(0.), right: px(1.), bottom: px(1.), left: px(0.) },
-        colors.border,
-        BorderStyle::Solid,
-    ));
-
-    // A border along each bar's lane, where the last column and row have theirs at the end of the scroll.
-    let lanes = grid.scroll.lanes();
-    let mut edges = Layer::new(bounds);
-    if lanes.width > px(0.) {
-        edges.quads.push(fill(
-            Bounds::from_corners(point(body.right() - px(1.), bounds.top()), body.bottom_right()),
+    fn corner_and_edges(&self) -> (Layer, Layer) {
+        let (colors, m) = (&self.colors, &self.m);
+        let (bounds, body) = (self.bounds, self.body);
+        let corner_bounds = Bounds::new(bounds.origin, size(m.gutter_width, m.header_height));
+        let mut corner = Layer::new(corner_bounds);
+        corner.quads.push(fill(corner_bounds, colors.head));
+        corner.quads.push(quad(
+            corner_bounds,
+            px(0.),
+            transparent_black(),
+            Edges { top: px(0.), right: px(1.), bottom: px(1.), left: px(0.) },
             colors.border,
+            BorderStyle::Solid,
         ));
-    }
-    if lanes.height > px(0.) {
-        edges.quads.push(fill(
-            Bounds::from_corners(point(bounds.left(), body.bottom() - px(1.)), body.bottom_right()),
-            colors.border,
-        ));
-    }
 
-    let resizing = matches!(grid.press, Some(Press::Resize { .. }));
-    let line_height = m.line_height;
-    let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-    let pointer = [
-        header_mask,
-        gutter_mask.intersect(&Bounds::from_corners(gutter_mask.origin, point(gutter_mask.right(), gutter_bottom))),
-    ]
-    .into_iter()
-    .chain(checks.into_iter().map(|check| body.intersect(&check)))
-    .map(|area| window.insert_hitbox(area, HitboxBehavior::Normal))
-    .collect();
-    let resize = resize.into_iter().map(|area| window.insert_hitbox(area, HitboxBehavior::Normal)).collect();
-    let layers = vec![background, cells, gutter, header, corner, edges];
-    Frame { layers, hitbox, pointer, resize, line_height, resizing }
+        // A border along each bar's lane, where the last column and row have theirs at the end of the scroll.
+        let lanes = self.grid.scroll.lanes();
+        let mut edges = Layer::new(bounds);
+        if lanes.width > px(0.) {
+            edges.quads.push(fill(
+                Bounds::from_corners(point(body.right() - px(1.), bounds.top()), body.bottom_right()),
+                colors.border,
+            ));
+        }
+        if lanes.height > px(0.) {
+            edges.quads.push(fill(
+                Bounds::from_corners(point(bounds.left(), body.bottom() - px(1.)), body.bottom_right()),
+                colors.border,
+            ));
+        }
+        (corner, edges)
+    }
+}
+
+struct ValueText<'a> {
+    value: barsql_db::Cell<'a>,
+    column: usize,
+    deleted: bool,
+    left: Pixels,
+    width: Pixels,
+    color: Hsla,
 }
 
 fn paint(entity: &Entity<Grid>, _: Bounds<Pixels>, frame: Frame, window: &mut Window, cx: &mut App) {

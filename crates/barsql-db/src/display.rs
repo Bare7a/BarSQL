@@ -1,3 +1,6 @@
+// Larger integers are shown as text, as a JavaScript number would lose digits.
+pub(crate) const MAX_SAFE_INTEGER: i128 = (1 << 53) - 1;
+
 pub fn push_float(value: f64, out: &mut String) {
     let mut buf = ryu_js::Buffer::new();
     out.push_str(buf.format(value));

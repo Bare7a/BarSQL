@@ -68,17 +68,23 @@ ShowInstDetails show
 
 !macro APP_ASSOCIATE EXT
     ReadRegStr $R0 SHELL_CONTEXT "Software\Classes\.${EXT}" ""
-    WriteRegStr SHELL_CONTEXT "Software\Classes\.${EXT}" "${FILE_CLASS}_backup" "$R0"
+    ; Over an existing install the current class is our own: keep the backup it saved.
+    ${If} $R0 != "${FILE_CLASS}"
+        WriteRegStr SHELL_CONTEXT "Software\Classes\.${EXT}" "${FILE_CLASS}_backup" "$R0"
+    ${EndIf}
     WriteRegStr SHELL_CONTEXT "Software\Classes\.${EXT}" "" "${FILE_CLASS}"
     WriteRegStr SHELL_CONTEXT "Software\Classes\${FILE_CLASS}" "" "SQLite Database File"
     WriteRegStr SHELL_CONTEXT "Software\Classes\${FILE_CLASS}\DefaultIcon" "" "$INSTDIR\icon.ico"
     WriteRegStr SHELL_CONTEXT "Software\Classes\${FILE_CLASS}\shell" "" "open"
     WriteRegStr SHELL_CONTEXT "Software\Classes\${FILE_CLASS}\shell\open" "" "Open with ${INFO_PRODUCTNAME}"
-    WriteRegStr SHELL_CONTEXT "Software\Classes\${FILE_CLASS}\shell\open\command" "" "$INSTDIR\${PRODUCT_EXECUTABLE} $\"%1$\""
+    WriteRegStr SHELL_CONTEXT "Software\Classes\${FILE_CLASS}\shell\open\command" "" "$\"$INSTDIR\${PRODUCT_EXECUTABLE}$\" $\"%1$\""
 !macroend
 
 !macro APP_UNASSOCIATE EXT
     ReadRegStr $R0 SHELL_CONTEXT "Software\Classes\.${EXT}" "${FILE_CLASS}_backup"
+    ${If} $R0 == "${FILE_CLASS}"
+        StrCpy $R0 ""
+    ${EndIf}
     WriteRegStr SHELL_CONTEXT "Software\Classes\.${EXT}" "" "$R0"
     DeleteRegKey SHELL_CONTEXT "Software\Classes\${FILE_CLASS}"
 !macroend
@@ -131,7 +137,13 @@ SectionEnd
 Section "uninstall"
     SetShellVarContext all
 
-    RMDir /r $INSTDIR
+    ; Only what the installer and the updater put there: the folder may hold BarSQL-data or the user's own files.
+    Delete "$INSTDIR\${PRODUCT_EXECUTABLE}"
+    Delete "$INSTDIR\${PRODUCT_EXECUTABLE}.bak"
+    Delete "$INSTDIR\${PRODUCT_EXECUTABLE}.old.*"
+    Delete "$INSTDIR\icon.ico"
+    Delete "$INSTDIR\uninstall.exe"
+    RMDir "$INSTDIR"
 
     Delete "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk"
     Delete "$DESKTOP\${INFO_PRODUCTNAME}.lnk"

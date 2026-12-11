@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use barsql_io::{EXPORT_FORMATS, ExportFormat};
 use barsql_sql::display_type;
 use gpui_kit::assets::IconName as Lucide;
@@ -212,22 +215,40 @@ fn column_picker(grid: &Entity<Grid>, cx: &mut App) -> impl IntoElement {
         .content(move |_, window, cx| {
             let state = grid.read(cx);
             let dialect = state.dialect();
-            let names: Vec<(usize, String, String, bool)> = state
-                .set()
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(ix, meta)| (ix, meta.name.clone(), display_type(dialect, &meta.type_name), !state.is_hidden(ix)))
-                .collect();
-            let (hidden, total, scroll) = (state.hidden_count(), names.len(), state.picker_scroll.clone());
+            let columns = &state.set().columns;
+            let (hidden, total) = (state.hidden_count(), columns.len());
+            // The list is as wide as this row, the longest by characters.
+            let widest = (0..total).max_by_key(|&ix| {
+                columns[ix].name.chars().count() + display_type(dialect, &columns[ix].type_name).chars().count()
+            });
+            let scroll = UniformListScrollHandle(Rc::new(RefCell::new(UniformListScrollState {
+                base_handle: state.picker_scroll.clone(),
+                ..Default::default()
+            })));
             // About 13 rows, or half the window when that is shorter.
             let list_height = (window.viewport_size().height * 0.5).min(window.rem_size() * 24.615);
-            let (show, hide) = (grid.clone(), grid.clone());
+            // Layout snaps each length to device pixels, halves down, so the list is as tall as its rows were.
+            let (rem, scale) = (window.rem_size() / px(1.), window.scale_factor());
+            let snap = |r: f32| px((rem * r * scale - 0.5).ceil() / scale);
+            let list_height = list_height.min(snap(1.846) * total as f32 + snap(0.308) * 2.);
+            let (show, hide, list) = (grid.clone(), grid.clone(), grid.clone());
             let border = cx.theme().border;
-            let rows: Vec<Stateful<Div>> = names
-                .into_iter()
-                .map(|(ix, name, type_name, visible)| column_row(&grid, ix, name, type_name, visible, cx))
-                .collect();
+            let rows = uniform_list("column-picker-list", total, move |range, _, cx| {
+                let cx: &App = cx;
+                let state = list.read(cx);
+                let dialect = state.dialect();
+                range
+                    .map(|ix| {
+                        let meta = &state.set().columns[ix];
+                        let type_name = display_type(dialect, &meta.type_name);
+                        column_row(&list, ix, meta.name.clone(), type_name, !state.is_hidden(ix), cx)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .with_width_from_item(widest)
+            .h(list_height)
+            .track_scroll(&scroll)
+            .p(rems(0.308));
             v_flex()
                 .min_w(rems(15.385))
                 .max_w(rems(24.615))
@@ -258,20 +279,7 @@ fn column_picker(grid: &Entity<Grid>, cx: &mut App) -> impl IntoElement {
                                 .on_click(move |_, _, cx| hide.update(cx, |grid, cx| grid.hide_all_columns(cx))),
                         ),
                 )
-                .child(
-                    div()
-                        .relative()
-                        .child(
-                            v_flex()
-                                .id("column-picker-list")
-                                .max_h(list_height)
-                                .overflow_y_scroll()
-                                .track_scroll(&scroll)
-                                .p(rems(0.308))
-                                .children(rows),
-                        )
-                        .hover_scrollbar(&scroll, ScrollbarAxis::Vertical),
-                )
+                .child(div().relative().child(rows).hover_scrollbar(&scroll, ScrollbarAxis::Vertical))
         })
 }
 
@@ -288,7 +296,65 @@ fn column_row(
     let (on, muted) = (visible.then_some(theme.primary), theme.muted_foreground);
     let grid = grid.clone();
     form::pick_row(format!("column-picker-item-{ix}").into(), on, true, name, type_name, cx)
+        .w_full()
         .debug_selector(move || format!("column-picker-item-{ix}"))
         .when(!visible, |row| row.text_color(muted))
         .on_click(move |_, _, cx| grid.update(cx, |grid, cx| grid.toggle_column(ix, cx)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use barsql_db::ColumnMeta;
+    use gpui_kit::component::{Root, v_flex};
+    use gpui_kit::{
+        AppContext as _, Context, Entity, IntoElement, Modifiers, ParentElement as _, Render, Styled as _,
+        TestAppContext, VisualTestContext, Window,
+    };
+
+    use super::{CountAlign, Grid, toolbar};
+    use crate::test_support::Env;
+
+    struct Bar(Entity<Grid>);
+
+    impl Render for Bar {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            v_flex().size_full().child(toolbar(&self.0, "".into(), None, None, true, CountAlign::Edge, cx))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_column_picker_builds_only_the_rows_it_shows(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let columns: Arc<[ColumnMeta]> = (0..500)
+            .map(|ix| ColumnMeta { name: format!("c{ix}"), type_name: "TEXT".into(), ..Default::default() })
+            .collect();
+        let grid = cx.new(|cx| Grid::new(columns, cx));
+        let view = grid.clone();
+        let window = cx.add_window(move |window, cx| {
+            let bar = cx.new(|_| Bar(view));
+            Root::new(bar, window, cx)
+        });
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        grid.update(cx, |grid, cx| {
+            grid.picker_open = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("columns-show-all").is_some(), "the picker is open");
+        let built = (0..500).filter(|ix| cx.debug_bounds(format!("column-picker-item-{ix}").leak()).is_some()).count();
+        assert!(built > 0 && built < 40, "{built} rows built");
+        let first = cx.debug_bounds("column-picker-item-0").expect("the first row shows");
+        grid.read_with(cx, |grid, _| {
+            grid.picker_scroll.set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-1e6)))
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("column-picker-item-499").is_some(), "the last row scrolls into view");
+        grid.read_with(cx, |grid, _| grid.picker_scroll.set_offset(Default::default()));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_click(first.center(), Modifiers::default());
+        assert!(grid.read_with(cx, |grid, _| grid.is_hidden(0)), "a click still toggles its column");
+    }
 }

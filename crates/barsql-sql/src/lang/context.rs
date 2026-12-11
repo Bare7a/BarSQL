@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use barsql_core::DriverType;
 
 use super::tokens::{Token, TokenKind, is_ident_like, is_keyword, is_punct, tokenize};
@@ -59,7 +61,7 @@ pub struct StatementShape {
 pub enum CursorSlot {
     // Inside a comment or a plain string literal.
     None,
-    // After `alias.` or `schema.table.`. Segments and prefix stay raw for the resolvers to unquote.
+    // After `alias.` or `schema.table.`. Segments are unquoted names, the prefix stays raw.
     Dot {
         segments: Vec<String>,
         prefix: String,
@@ -215,12 +217,37 @@ fn innermost_clause(code: &[&Token], partial: Option<usize>) -> Clause {
     Clause::Other
 }
 
+// Tokens of the caret's own query: from the subquery it sits in, without groups that close before it.
+// Unclosed calls and column lists stay in, like innermost_clause's.
+fn caret_scope(code: &[&Token]) -> Vec<bool> {
+    let mut scope = vec![false; code.len()];
+    let mut depth = 0usize;
+    for i in (0..code.len()).rev() {
+        let t = code[i];
+        if t.is_punct(")") {
+            depth += 1;
+        } else if t.is_punct("(") {
+            if depth == 0 {
+                if code.get(i + 1).is_some_and(|n| n.is_keyword("select") || n.is_keyword("with")) {
+                    break;
+                }
+                continue;
+            }
+            depth -= 1;
+            continue;
+        }
+        scope[i] = depth == 0;
+    }
+    scope
+}
+
 fn compute_shape(code: &[&Token], partial: Option<usize>) -> (StatementShape, Markers) {
     let mut m = Markers::default();
     let mut s = StatementShape::default();
     let prev_is = |i: usize, word: &str| i > 0 && code[i - 1].is_keyword(word);
+    let scope = caret_scope(code);
     for (i, t) in code.iter().enumerate() {
-        if t.kind != TokenKind::Ident || Some(i) == partial {
+        if t.kind != TokenKind::Ident || Some(i) == partial || !scope[i] {
             continue;
         }
         match t.lower.as_str() {
@@ -310,7 +337,29 @@ fn lower_ident(t: &Token) -> String {
     t.ident_text().to_lowercase()
 }
 
+type LastCursor = Option<(Option<DriverType>, String, SqlCursor)>;
+
+thread_local! {
+    // One completion request asks about the same text several times.
+    static LAST: RefCell<LastCursor> = const { RefCell::new(None) };
+    #[cfg(test)]
+    static ANALYZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn analyze_cursor(before: &str, driver: Option<&DriverType>) -> SqlCursor {
+    let hit = LAST.with_borrow(|last| {
+        last.as_ref().filter(|(d, text, _)| d.as_ref() == driver && text == before).map(|(_, _, c)| c.clone())
+    });
+    hit.unwrap_or_else(|| {
+        let cursor = analyze(before, driver);
+        LAST.set(Some((driver.cloned(), before.to_string(), cursor.clone())));
+        cursor
+    })
+}
+
+fn analyze(before: &str, driver: Option<&DriverType>) -> SqlCursor {
+    #[cfg(test)]
+    ANALYZED.set(ANALYZED.get() + 1);
     let all = tokenize(before, driver);
     let len = before.len();
 
@@ -357,9 +406,9 @@ pub fn analyze_cursor(before: &str, driver: Option<&DriverType>) -> SqlCursor {
 
     // After `alias.` or `schema.table.`, with or without a partial word.
     if is_punct(prev, ".") && is_ident_like(at(ce - 2)) {
-        let mut segments = vec![at(ce - 2).map(|t| t.text.to_string()).unwrap_or_default()];
+        let mut segments = vec![at(ce - 2).map(Token::ident_text).unwrap_or_default()];
         if is_punct(at(ce - 3), ".") && is_ident_like(at(ce - 4)) {
-            segments.insert(0, at(ce - 4).map(|t| t.text.to_string()).unwrap_or_default());
+            segments.insert(0, at(ce - 4).map(Token::ident_text).unwrap_or_default());
         }
         let prefix = partial_tok.map(|p| p.text.to_string()).unwrap_or_default();
         return SqlCursor { slot: CursorSlot::Dot { segments, prefix, replace_len }, shape };
@@ -374,168 +423,230 @@ pub fn analyze_cursor(before: &str, driver: Option<&DriverType>) -> SqlCursor {
         return SqlCursor { slot: CursorSlot::Value { prefix, replace_len }, shape };
     }
 
-    // Caret touching a just-typed clause keyword like `WHERE|` or `ORDER BY|`. Offer the clause body with
-    // a leading space instead of filtering on the keyword as a prefix.
-    if let Some(p) = partial_tok.filter(|p| p.kind == TokenKind::Ident) {
-        let kw = p.lower.as_str();
-        let prev_kw = at(code.len() as isize - 2);
-        if kw == "by" && (is_keyword(prev_kw, "order") || is_keyword(prev_kw, "group")) {
-            let slot = CursorSlot::OrderGroup {
-                group: is_keyword(prev_kw, "group"),
-                expects_expr: true,
-                direction_allowed: false,
-                trailing_keywords: Vec::new(),
-                prefix: String::new(),
-                replace_len: 0,
-                leading_space: true,
-            };
-            return SqlCursor { slot, shape };
-        }
-        if kw == "set" && shape.has_update {
-            let slot = CursorSlot::SetColumn { prefix: String::new(), replace_len: 0, leading_space: true };
-            return SqlCursor { slot, shape };
-        }
-        if FILTER_START_KEYWORDS.contains(&kw) || (kw == "from" && is_keyword(prev_kw, "distinct")) {
-            return SqlCursor { slot: CursorSlot::FilterStart, shape };
-        }
-        if kw == "from" || kw == "join" {
-            let slot = CursorSlot::Table { prefix: String::new(), replace_len: 0, leading_space: true };
-            return SqlCursor { slot, shape };
-        }
+    if let Some(p) = partial_tok.filter(|p| p.kind == TokenKind::Ident)
+        && let Some(slot) = keyword_slot(p, at(code.len() as isize - 2), &shape)
+    {
+        return SqlCursor { slot, shape };
+    }
+
+    let caret = Caret { code, partial, complete_end, prefix, replace_len };
+    let slot = caret.clause_slot(&m, &shape).unwrap_or_else(|| caret.general(&m, &shape));
+    SqlCursor { slot, shape }
+}
+
+// Caret touching a just-typed clause keyword like `WHERE|` or `ORDER BY|`. Offer the clause body with
+// a leading space instead of filtering on the keyword as a prefix.
+fn keyword_slot(p: &Token, prev_kw: Option<&Token>, shape: &StatementShape) -> Option<CursorSlot> {
+    let kw = p.lower.as_str();
+    if kw == "by" && (is_keyword(prev_kw, "order") || is_keyword(prev_kw, "group")) {
+        return Some(CursorSlot::OrderGroup {
+            group: is_keyword(prev_kw, "group"),
+            expects_expr: true,
+            direction_allowed: false,
+            trailing_keywords: Vec::new(),
+            prefix: String::new(),
+            replace_len: 0,
+            leading_space: true,
+        });
+    }
+    if kw == "set" && shape.has_update {
+        return Some(CursorSlot::SetColumn { prefix: String::new(), replace_len: 0, leading_space: true });
+    }
+    if FILTER_START_KEYWORDS.contains(&kw) || (kw == "from" && is_keyword(prev_kw, "distinct")) {
+        return Some(CursorSlot::FilterStart);
+    }
+    if kw == "from" || kw == "join" {
+        return Some(CursorSlot::Table { prefix: String::new(), replace_len: 0, leading_space: true });
+    }
+    None
+}
+
+struct Caret<'a, 't> {
+    code: Vec<&'a Token<'t>>,
+    partial: Option<usize>,
+    complete_end: usize,
+    prefix: String,
+    replace_len: usize,
+}
+
+impl<'a, 't> Caret<'a, 't> {
+    fn at(&self, i: isize) -> Option<&'a Token<'t>> {
+        usize::try_from(i).ok().and_then(|i| self.code.get(i).copied())
+    }
+
+    fn prev(&self) -> Option<&'a Token<'t>> {
+        self.at(self.complete_end as isize - 1)
+    }
+
+    fn clause_slot(&self, m: &Markers, shape: &StatementShape) -> Option<CursorSlot> {
+        m.set
+            .filter(|_| !shape.in_where)
+            .and_then(|set| self.set_column(set))
+            .or_else(|| m.into.and_then(|into| self.insert_column(into)))
+            .or_else(|| m.src.and_then(|src| self.table(src)))
+            .or_else(|| m.by.and_then(|by| self.order_group(by, m.by_group)))
+            .or_else(|| m.limit.and_then(|limit| self.limit(limit, m.offset_seen)))
     }
 
     // UPDATE ... SET list, at a column position right after SET or a comma.
-    if let Some(set) = m.set
-        && !shape.in_where
-    {
+    fn set_column(&self, set: usize) -> Option<CursorSlot> {
         let mut fresh = true;
-        for t in &code[set + 1..complete_end] {
+        for t in &self.code[set + 1..self.complete_end] {
             if t.is_punct(",") {
                 fresh = true;
             } else if t.kind == TokenKind::Op && t.text == "=" {
                 fresh = false;
             }
         }
-        if fresh {
-            return SqlCursor { slot: CursorSlot::SetColumn { prefix, replace_len, leading_space: false }, shape };
-        }
+        fresh.then(|| CursorSlot::SetColumn {
+            prefix: self.prefix.clone(),
+            replace_len: self.replace_len,
+            leading_space: false,
+        })
     }
 
     // Inside the column list of `INSERT INTO tbl (`.
-    if let Some(into) = m.into {
+    fn insert_column(&self, into: usize) -> Option<CursorSlot> {
+        let ce = self.complete_end as isize;
         let mut i = into as isize + 1;
-        if is_ident_like(at(i)) {
-            i += 1;
-            if is_punct(at(i), ".") && is_ident_like(at(i + 1)) {
-                i += 2;
+        if !is_ident_like(self.at(i)) {
+            return None;
+        }
+        i += 1;
+        if is_punct(self.at(i), ".") && is_ident_like(self.at(i + 1)) {
+            i += 2;
+        }
+        if !is_punct(self.at(i), "(") {
+            return None;
+        }
+        let mut open = true;
+        let mut used = Vec::new();
+        for j in (i + 1)..ce {
+            let t = self.at(j);
+            if is_punct(t, ")") {
+                open = false;
+                break;
             }
-            if is_punct(at(i), "(") {
-                let mut open = true;
-                let mut used = Vec::new();
-                for j in (i + 1)..ce {
-                    let t = at(j);
-                    if is_punct(t, ")") {
-                        open = false;
-                        break;
-                    }
-                    if let Some(t) = t.filter(|t| t.is_ident_like())
-                        && !is_punct(at(j + 1), ".")
-                        && !is_punct(at(j - 1), ".")
-                    {
-                        used.push(lower_ident(t));
-                    }
-                }
-                if open && i < ce {
-                    return SqlCursor { slot: CursorSlot::InsertColumns { used, prefix, replace_len }, shape };
-                }
+            if let Some(t) = t.filter(|t| t.is_ident_like())
+                && !is_punct(self.at(j + 1), ".")
+                && !is_punct(self.at(j - 1), ".")
+            {
+                used.push(lower_ident(t));
             }
         }
+        (open && i < ce).then(|| CursorSlot::InsertColumns {
+            used,
+            prefix: self.prefix.clone(),
+            replace_len: self.replace_len,
+        })
     }
 
     // Right after the last FROM, JOIN, INTO or UPDATE, or after a comma in its table list.
-    if let Some(src) = m.src {
-        let stopped = code[(src + 1).min(complete_end)..complete_end]
+    fn table(&self, src: usize) -> Option<CursorSlot> {
+        let complete_end = self.complete_end;
+        let stopped = self.code[(src + 1).min(complete_end)..complete_end]
             .iter()
             .any(|t| t.kind == TokenKind::Ident && STOPS_TABLE.contains(&t.lower.as_str()));
-        if !stopped {
-            let tail_len = complete_end.saturating_sub(src + 1);
-            if tail_len == 0 || is_punct(at(ce - 1), ",") {
-                return SqlCursor { slot: CursorSlot::Table { prefix, replace_len, leading_space: false }, shape };
-            }
-        }
+        let tail_len = complete_end.saturating_sub(src + 1);
+        (!stopped && (tail_len == 0 || is_punct(self.prev(), ","))).then(|| CursorSlot::Table {
+            prefix: self.prefix.clone(),
+            replace_len: self.replace_len,
+            leading_space: false,
+        })
     }
 
     // ORDER BY or GROUP BY list, until a later clause ends it.
-    if let Some(by) = m.by {
-        let mut terminated = false;
+    fn order_group(&self, by: usize, by_group: bool) -> Option<CursorSlot> {
+        let complete_end = self.complete_end;
         let mut term_start = by + 1;
-        for (i, t) in code.iter().enumerate().take(complete_end).skip(by + 1) {
+        for (i, t) in self.code.iter().enumerate().take(complete_end).skip(by + 1) {
             if t.kind == TokenKind::Ident && BY_TERMINATORS.contains(&t.lower.as_str()) {
-                terminated = true;
-                break;
+                return None;
             }
             if t.is_punct(",") {
                 term_start = i + 1;
             }
         }
-        if !terminated {
-            let expects_expr = expects_expression(prev);
-            let term_last = if term_start < complete_end { Some(code[complete_end - 1]) } else { None };
-            let direction_allowed = !m.by_group
-                && term_last.is_some_and(|t| {
-                    !(t.kind == TokenKind::Ident && (t.lower == "asc" || t.lower == "desc"))
-                        && (matches!(t.kind, TokenKind::Ident | TokenKind::Quoted | TokenKind::Number)
-                            || t.is_punct(")"))
-                });
-            let trailing_keywords = if expects_expr {
-                Vec::new()
-            } else if m.by_group {
-                vec!["HAVING", "ORDER BY", "LIMIT", "OFFSET"]
-            } else {
-                vec!["LIMIT", "OFFSET"]
-            };
-            let slot = CursorSlot::OrderGroup {
-                group: m.by_group,
-                expects_expr,
-                direction_allowed,
-                trailing_keywords,
-                prefix,
-                replace_len,
-                leading_space: false,
-            };
-            return SqlCursor { slot, shape };
-        }
+        let expects_expr = expects_expression(self.prev());
+        let term_last = if term_start < complete_end { Some(self.code[complete_end - 1]) } else { None };
+        let direction_allowed = !by_group
+            && term_last.is_some_and(|t| {
+                !(t.kind == TokenKind::Ident && (t.lower == "asc" || t.lower == "desc"))
+                    && (matches!(t.kind, TokenKind::Ident | TokenKind::Quoted | TokenKind::Number) || t.is_punct(")"))
+            });
+        let trailing_keywords = if expects_expr {
+            Vec::new()
+        } else if by_group {
+            vec!["HAVING", "ORDER BY", "LIMIT", "OFFSET"]
+        } else {
+            vec!["LIMIT", "OFFSET"]
+        };
+        Some(CursorSlot::OrderGroup {
+            group: by_group,
+            expects_expr,
+            direction_allowed,
+            trailing_keywords,
+            prefix: self.prefix.clone(),
+            replace_len: self.replace_len,
+            leading_space: false,
+        })
     }
 
     // After LIMIT or OFFSET only a number fits, plus at most one OFFSET.
-    if let Some(limit) = m.limit
-        && Some(limit) != partial
-    {
-        let mut active = true;
+    fn limit(&self, limit: usize, offset_seen: bool) -> Option<CursorSlot> {
+        if Some(limit) == self.partial {
+            return None;
+        }
         let mut limit_has_value = false;
-        for (i, t) in code.iter().enumerate().skip(limit + 1) {
-            if Some(i) == partial {
+        for (i, t) in self.code.iter().enumerate().skip(limit + 1) {
+            if Some(i) == self.partial {
                 continue;
             }
             if t.is_punct(")") || (t.kind == TokenKind::Ident && LIMIT_TERMINATORS.contains(&t.lower.as_str())) {
-                active = false;
-                break;
+                return None;
             }
             if t.kind == TokenKind::Number || (t.kind == TokenKind::Ident && t.lower == "all") {
                 limit_has_value = true;
             }
         }
-        if active {
-            let offer_offset = code[limit].lower == "limit" && limit_has_value && !m.offset_seen;
-            return SqlCursor { slot: CursorSlot::Limit { offer_offset, prefix, replace_len }, shape };
-        }
+        let offer_offset = self.code[limit].lower == "limit" && limit_has_value && !offset_seen;
+        Some(CursorSlot::Limit { offer_offset, prefix: self.prefix.clone(), replace_len: self.replace_len })
     }
 
     // In a filter once WHERE, HAVING, ON, AND or OR appears in a statement that filters.
-    let filter_keyword_seen = shape.in_filter_clause
-        || code[..complete_end].iter().any(|t| t.kind == TokenKind::Ident && (t.lower == "and" || t.lower == "or"));
-    let in_filter = filter_keyword_seen
-        && ((shape.has_from && (m.select_seen || m.delete_seen)) || (shape.has_update && m.set.is_some()));
-    let slot = CursorSlot::General { prefix, replace_len, in_filter, expects_expr: expects_expression(prev) };
-    SqlCursor { slot, shape }
+    fn general(self, m: &Markers, shape: &StatementShape) -> CursorSlot {
+        let filter_keyword_seen = shape.in_filter_clause
+            || self.code[..self.complete_end]
+                .iter()
+                .any(|t| t.kind == TokenKind::Ident && (t.lower == "and" || t.lower == "or"));
+        let in_filter = filter_keyword_seen
+            && ((shape.has_from && (m.select_seen || m.delete_seen)) || (shape.has_update && m.set.is_some()));
+        let expects_expr = expects_expression(self.prev());
+        CursorSlot::General { prefix: self.prefix, replace_len: self.replace_len, in_filter, expects_expr }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lang::{
+        Catalog, ColumnMap, CompletionContext, SqlLabels, bindings_needing_columns, build_completion_items,
+        completion_replace_range, parse_query,
+    };
+
+    #[test]
+    fn a_completion_request_analyzes_the_cursor_once() {
+        let (catalog, columns, labels) = (Catalog::default(), ColumnMap::new(), SqlLabels::default());
+        let ctx = CompletionContext { catalog: &catalog, columns_by_table: &columns, columns: &[], labels: &labels };
+        let text = "SELECT a FROM t WHERE a";
+        let parsed = parse_query(text, &catalog);
+        let before = ANALYZED.get();
+        bindings_needing_columns(text, &parsed, Some(&catalog));
+        build_completion_items(&ctx, text, text.len(), &parsed, 0);
+        let range = completion_replace_range(text.len(), text, 0..0, Some(&catalog.driver));
+        assert_eq!(ANALYZED.get() - before, 1);
+        assert_eq!(range, text.len() - 1..text.len());
+        assert_eq!(analyze_cursor(text, None), analyze(text, None));
+        assert_eq!(analyze_cursor(text, Some(&catalog.driver)), analyze(text, Some(&catalog.driver)));
+    }
 }

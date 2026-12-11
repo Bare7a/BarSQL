@@ -13,7 +13,7 @@ pub struct AppState {
 impl Global for AppState {}
 
 pub fn init(bar: BarApp, cx: &mut App) {
-    let lang = bar.settings().get("barsql-language").cloned().unwrap_or_default();
+    let lang = bar.setting("barsql-language").unwrap_or_default();
     cx.set_global(I18n::new(&lang));
     cx.set_global(AppState { bar });
 }
@@ -23,7 +23,7 @@ pub fn bar(cx: &App) -> BarApp {
 }
 
 pub fn setting(cx: &App, key: &str) -> Option<String> {
-    cx.global::<AppState>().bar.settings().get(key).cloned()
+    cx.global::<AppState>().bar.setting(key)
 }
 
 pub fn set_setting(cx: &App, key: &str, value: &str) {
@@ -75,6 +75,16 @@ mod tests {
 
     async fn boom() {
         panic!("boom")
+    }
+
+    #[gpui_kit::test]
+    fn one_setting_reads_back_what_was_set(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        cx.update(|cx| {
+            assert_eq!(super::setting(cx, "barsql-test-key"), None);
+            super::set_setting(cx, "barsql-test-key", "42");
+            assert_eq!(super::setting(cx, "barsql-test-key").as_deref(), Some("42"));
+        });
     }
 
     #[gpui_kit::test]

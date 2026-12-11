@@ -11,8 +11,8 @@ use std::path::Path;
 
 pub use connections::{ConnectionFolder, ConnectionStore, ConnectionsFile, DEFAULT_COLOR, load_connections};
 pub use history::{HISTORY_LIMIT, HistoryStore};
-pub(crate) use json_file::update;
-pub use json_file::{load_json_file, save_json_file, write_file_atomic};
+pub(crate) use json_file::JsonStore;
+pub use json_file::{SetAside, dismiss_set_aside, load_json_file, save_json_file, set_aside_files, write_file_atomic};
 pub use saved_queries::SavedQueriesStore;
 pub use session::{
     BuilderRef, DiagramRef, EditorSession, EditorTab, SessionStore, StructureRef, TablePlace, TableViewRef,
