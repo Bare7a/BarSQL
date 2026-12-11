@@ -36,6 +36,10 @@ const COLUMN_TYPE: &str = "TYPE_NAME(c.user_type_id) + CASE
 // The table `@P1`.`@P2`, by name.
 const TABLE_ID: &str = "OBJECT_ID(QUOTENAME(@P1) + '.' + QUOTENAME(@P2))";
 
+// Whether this login may open the database `name`. Azure SQL Database (engine edition 5) doesn't support HAS_DBACCESS,
+// which there says no to every other database, so there opening one is what checks.
+const CAN_OPEN: &str = "(HAS_DBACCESS(name) = 1 OR CAST(SERVERPROPERTY('EngineEdition') AS int) = 5)";
+
 type TextRow = Vec<Option<String>>;
 
 fn string(row: &TextRow, ix: usize) -> String {
@@ -172,7 +176,7 @@ impl MsEngine {
     // The ones this login may open, and that are online.
     pub async fn list_databases(self: &Arc<Self>) -> Result<Vec<String>, QueryError> {
         let rows = self
-            .rows("SELECT name FROM sys.databases WHERE HAS_DBACCESS(name) = 1 AND state = 0 ORDER BY name", &[])
+            .rows(&format!("SELECT name FROM sys.databases WHERE {CAN_OPEN} AND state = 0 ORDER BY name"), &[])
             .await?;
         Ok(rows.iter().map(|r| string(r, 0)).collect())
     }
@@ -181,8 +185,10 @@ impl MsEngine {
     pub async fn database_list(self: &Arc<Self>) -> Result<Vec<DatabaseInfo>, QueryError> {
         let rows = self
             .rows(
-                "SELECT name, HAS_DBACCESS(name), IIF(database_id <= 4, 1, 0) FROM sys.databases
-                WHERE state = 0 ORDER BY name",
+                &format!(
+                    "SELECT name, IIF({CAN_OPEN}, 1, 0), IIF(database_id <= 4, 1, 0) FROM sys.databases
+                    WHERE state = 0 ORDER BY name"
+                ),
                 &[],
             )
             .await?;
