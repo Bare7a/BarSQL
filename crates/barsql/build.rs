@@ -2,10 +2,12 @@ use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 
-// Windows only. Explorer and GPUI both load the icon as resource 1, and GPUI embeds the manifest itself.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    quiet_eh_frame_warning();
+    // Windows only below. Explorer and GPUI both load the icon as resource 1, and GPUI embeds the manifest itself.
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -44,4 +46,15 @@ fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("barsql.rc");
     fs::write(&out, rc).unwrap();
     embed_resource::compile(&out, embed_resource::NONE).manifest_optional().unwrap();
+}
+
+// Unoptimized macOS builds outgrow the 16 MB of __eh_frame ld can index, which only slows unwinding
+// (rust-lang/rust#159105). The flag that silences ld's warning came with Xcode 27, and older linkers fail on it.
+fn quiet_eh_frame_warning() {
+    const FLAG: &str = "-no_warn_eh_frame_too_large";
+    let unoptimized_macos =
+        env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") && env::var("OPT_LEVEL").as_deref() == Ok("0");
+    if unoptimized_macos && Command::new("ld").args([FLAG, "-v"]).output().is_ok_and(|out| out.status.success()) {
+        println!("cargo:rustc-link-arg-bins=-Wl,{FLAG}");
+    }
 }
