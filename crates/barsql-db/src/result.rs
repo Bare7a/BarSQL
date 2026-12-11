@@ -73,13 +73,16 @@ impl<'a> Cell<'a> {
 }
 
 const CELLS_PER_WORD: usize = 32;
+const OFFSET_BITS: u32 = if cfg!(test) { 8 } else { 32 };
 
 #[derive(Debug, Default)]
 pub struct ResultChunk {
     columns: usize,
     rows: usize,
     text: String,
+    // Each cell's end offset, low OFFSET_BITS only; `wraps` holds the cell at which each higher multiple is passed.
     ends: Vec<u32>,
+    wraps: Vec<usize>,
     kinds: Vec<u64>,
 }
 
@@ -99,8 +102,8 @@ impl ResultChunk {
         }
         let ix = row * self.columns + col;
         let kind = CellKind::from_bits(self.kinds[ix / CELLS_PER_WORD] >> ((ix % CELLS_PER_WORD) * 2));
-        let start = if ix == 0 { 0 } else { self.ends[ix - 1] as usize };
-        let text = &self.text[start..self.ends[ix] as usize];
+        let start = if ix == 0 { 0 } else { self.end(ix - 1) };
+        let text = &self.text[start..self.end(ix)];
         match kind {
             CellKind::Null => Cell::Null,
             CellKind::Text => Cell::Text(text),
@@ -111,6 +114,11 @@ impl ResultChunk {
 
     pub fn display(&self, row: usize, col: usize) -> Option<&str> {
         self.cell(row, col).display()
+    }
+
+    fn end(&self, ix: usize) -> usize {
+        let high = self.wraps.partition_point(|&cell| cell <= ix) as u64;
+        ((high << OFFSET_BITS) | u64::from(self.ends[ix])) as usize
     }
 }
 
@@ -128,6 +136,7 @@ impl ChunkBuilder {
                 rows: 0,
                 text: String::with_capacity(cells * 8),
                 ends: Vec::with_capacity(cells),
+                wraps: Vec::new(),
                 kinds: Vec::with_capacity(cells.div_ceil(CELLS_PER_WORD)),
             },
             cells: 0,
@@ -182,7 +191,11 @@ impl ChunkBuilder {
             self.chunk.kinds.push(0);
         }
         self.chunk.kinds[ix / CELLS_PER_WORD] |= (kind as u64) << ((ix % CELLS_PER_WORD) * 2);
-        self.chunk.ends.push(self.chunk.text.len() as u32);
+        let end = self.chunk.text.len() as u64;
+        while (self.chunk.wraps.len() as u64) < end >> OFFSET_BITS {
+            self.chunk.wraps.push(ix);
+        }
+        self.chunk.ends.push((end & ((1 << OFFSET_BITS) - 1)) as u32);
         self.cells += 1;
     }
 }
@@ -269,5 +282,27 @@ mod tests {
         assert_eq!(ChunkBuilder::new(5, 1).finish().cell(0, 4), Cell::Null, "an empty chunk");
         assert_eq!(Cell::Number("9").to_value(), Value::Int(9));
         assert_eq!(Cell::Number("1.5").to_value(), Value::Float(1.5));
+    }
+
+    // Tests store 8 offset bits, so passing 256 bytes stands for passing 4 GiB.
+    #[test]
+    fn offsets_past_the_stored_width_keep_their_cells() {
+        let cells: Vec<String> = [100, 0, 300, 1, 600, 255, 256, 2]
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| char::from(b'a' + i as u8).to_string().repeat(len))
+            .collect();
+        let mut b = ChunkBuilder::new(2, 4);
+        for (i, text) in cells.iter().enumerate() {
+            b.push_text(|s| s.push_str(text));
+            if i % 2 == 1 {
+                b.end_row();
+            }
+        }
+        let chunk = b.finish();
+        assert!(chunk.text.len() > 1 << (OFFSET_BITS + 2));
+        for (i, text) in cells.iter().enumerate() {
+            assert_eq!(chunk.cell(i / 2, i % 2), Cell::Text(text), "cell {i}");
+        }
     }
 }

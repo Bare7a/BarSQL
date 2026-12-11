@@ -43,9 +43,24 @@ impl ImportDialog {
                         cx,
                     ))
                     .when_some(self.error.clone(), |el, error| el.child(form::error(error, cx)))
+                    .when_some(self.partial.as_ref().filter(|_| self.error.is_some()), |el, partial| {
+                        el.child(form::hint(self.landed(partial, cx), cx).debug_selector(|| "import-partial".into()))
+                    })
             }
         };
         modal::scroll_body(body)
+    }
+
+    // What a failed run left behind it.
+    pub(super) fn landed(&self, partial: &ImportResult, cx: &App) -> SharedString {
+        let n = |value: i64| count(cx, value.max(0) as usize);
+        match (self.is_table(), partial.inserted, partial.statements) {
+            (true, rows, _) if rows > 0 => t_count(cx, "import.partialRows", rows, &[("rows", &n(rows))]),
+            (false, _, statements) if statements > 0 => {
+                t_count(cx, "import.partialStatements", statements, &[("statements", &n(statements))])
+            }
+            _ => t(cx, "import.partialNone"),
+        }
     }
 
     // A run option with its hint under the label.

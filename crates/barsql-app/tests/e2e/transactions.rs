@@ -193,7 +193,7 @@ each_engine!(async fn saving_or_disconnecting_ends_tab_transactions(e) {
 });
 
 each_engine!(async fn idle_tabs_release_their_sessions(e) {
-    let (idle, busy) = ("tab-idle", "tab-idle-in-transaction");
+    let (plain, idle, busy) = ("tab-idle-plain", "tab-idle", "tab-idle-in-transaction");
     let caps = e.driver().capabilities();
     let (transactions, state) = (caps.interactive_transactions, caps.session_state);
     // sqld refuses temp tables, so a Turso tab holds nothing to lose.
@@ -201,6 +201,7 @@ each_engine!(async fn idle_tabs_release_their_sessions(e) {
         Kind::SqlServer => ("CREATE TABLE #tmp_idle (a INT)", "SELECT a FROM #tmp_idle"),
         _ => ("CREATE TEMPORARY TABLE tmp_idle (a INT)", "SELECT a FROM tmp_idle"),
     };
+    e.exec_on_tab(plain, "SELECT 1").await;
     if state {
         e.exec_on_tab(idle, create).await;
     }
@@ -218,10 +219,10 @@ each_engine!(async fn idle_tabs_release_their_sessions(e) {
 
     e.app.release_idle_tabs(Duration::ZERO);
     if state {
-        let gone = run_error(&e.run_on_tab(idle, read).await);
-        assert!(gone.is_some(), "the session state went with it");
+        let kept = run_error(&e.run_on_tab(idle, read).await);
+        assert!(kept.is_none(), "a session that holds state stays, like one in a transaction");
     }
-    assert!(run_error(&e.run_on_tab(idle, "SELECT 1").await).is_none(), "the tab opens a fresh session");
+    assert!(run_error(&e.run_on_tab(plain, "SELECT 1").await).is_none(), "a released tab opens a fresh session");
     if transactions {
         assert!(e.app.transaction_status(busy), "a tab in a transaction keeps its session");
         e.app.commit_transaction(busy).await.unwrap();

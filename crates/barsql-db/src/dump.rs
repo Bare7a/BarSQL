@@ -158,8 +158,16 @@ pub(crate) fn dump_query(
     let (setup, prologue, epilogue) = match dialect {
         Some(SqlDialect::MySql) => (
             vec![utc.clone()],
-            vec![utc, "SET FOREIGN_KEY_CHECKS = 0".into()],
-            vec!["SET FOREIGN_KEY_CHECKS = 1".into()],
+            vec![
+                "SET @barsql_time_zone = @@session.time_zone, @barsql_fk_checks = @@session.foreign_key_checks".into(),
+                utc,
+                "SET FOREIGN_KEY_CHECKS = 0".into(),
+            ],
+            vec![
+                "SET time_zone = IFNULL(@barsql_time_zone, @@session.time_zone), \
+                 FOREIGN_KEY_CHECKS = IFNULL(@barsql_fk_checks, 1)"
+                    .into(),
+            ],
         ),
         Some(SqlDialect::Sqlite) => {
             (vec![], vec!["PRAGMA foreign_keys = OFF".into()], vec!["PRAGMA foreign_keys = ON".into()])
@@ -239,9 +247,22 @@ mod tests {
         );
         assert_eq!(query.insert, "INSERT INTO `users` (`id`, `photo`, `flags`, `at`, `ratio`) VALUES");
         assert_eq!(query.setup, ["SET time_zone = '+00:00'"]);
-        assert_eq!(query.prologue, ["SET time_zone = '+00:00'", "SET FOREIGN_KEY_CHECKS = 0"]);
-        assert_eq!(query.epilogue, ["SET FOREIGN_KEY_CHECKS = 1"]);
+        assert_eq!(&query.prologue[1..], ["SET time_zone = '+00:00'", "SET FOREIGN_KEY_CHECKS = 0"]);
         assert!(query.sequences.is_empty());
+    }
+
+    #[test]
+    fn a_mysql_backup_puts_the_sessions_zone_and_key_checks_back() {
+        let query = dump_query(&DriverType::MySql, "`shop`.`users`", "`users`", &[column("id", "int")]).unwrap();
+        assert_eq!(
+            query.prologue[0],
+            "SET @barsql_time_zone = @@session.time_zone, @barsql_fk_checks = @@session.foreign_key_checks"
+        );
+        assert_eq!(
+            query.epilogue,
+            ["SET time_zone = IFNULL(@barsql_time_zone, @@session.time_zone), \
+              FOREIGN_KEY_CHECKS = IFNULL(@barsql_fk_checks, 1)"]
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use barsql_core::SavedQuery;
@@ -37,7 +37,8 @@ struct State {
     writes: u64,
 }
 
-type Files = BTreeMap<String, File>;
+// Shared, so a rescan copies no text it already has.
+type Files = BTreeMap<String, Arc<File>>;
 
 #[derive(Clone, PartialEq)]
 struct File {
@@ -48,7 +49,42 @@ struct File {
     query: SavedQuery,
 }
 
+impl File {
+    fn differs(&self, meta: &fs::Metadata) -> bool {
+        self.len != meta.len() || self.modified != meta.modified().ok()
+    }
+}
+
+// A write refused because the file is no longer what was read, as when a teammate saved a newer version.
+#[derive(Debug)]
+struct ChangedOnDisk;
+
+impl std::fmt::Display for ChangedOnDisk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the file changed on disk since it was read")
+    }
+}
+
+impl std::error::Error for ChangedOnDisk {}
+
 impl SharedFolderStore {
+    pub fn changed_on_disk(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|inner| inner.is::<ChangedOnDisk>())
+    }
+
+    // Fails with `changed_on_disk` when the query's file no longer matches what was read.
+    pub fn ensure_current(&self, id: &str) -> io::Result<()> {
+        let Some((folder_id, file)) = shared::split_query_id(id) else { return Ok(()) };
+        let state = self.lock();
+        let root = state.folders.iter().find(|folder| folder.id == folder_id).map(|folder| PathBuf::from(&folder.path));
+        let cached = state.files.get(folder_id).and_then(|files| files.get(file));
+        let meta = root.and_then(|root| inside(&root, file)).and_then(|path| fs::metadata(path).ok());
+        match cached.zip(meta) {
+            Some((cached, meta)) if cached.differs(&meta) => Err(io::Error::other(ChangedOnDisk)),
+            _ => Ok(()),
+        }
+    }
+
     pub fn open(data_dir: &Path) -> io::Result<Self> {
         let path = data_dir.join("shared_folders.json");
         let folders = load_json_file(&path)?;
@@ -103,6 +139,19 @@ impl SharedFolderStore {
         })
     }
 
+    // For a deleted connection. Folders left on no connection are forgotten.
+    pub fn unlink_everywhere(&self, connection_id: &str) -> io::Result<()> {
+        if !self.lock().folders.iter().any(|folder| folder.shows_on(connection_id)) {
+            return Ok(());
+        }
+        self.change_folders(|folders| {
+            for folder in folders.iter_mut() {
+                folder.connections.retain(|other| !same_connection(other, connection_id));
+            }
+            folders.retain(|folder| !folder.connections.is_empty());
+        })
+    }
+
     fn change_folders(&self, change: impl FnOnce(&mut Vec<SharedFolder>)) -> io::Result<()> {
         let mut state = self.lock();
         let mut folders = state.folders.clone();
@@ -116,19 +165,26 @@ impl SharedFolderStore {
 
     // True when the listed queries changed.
     pub fn rescan(&self) -> bool {
-        let (folders, before, writes) = {
-            let state = self.lock();
-            (state.folders.clone(), state.files.clone(), state.writes)
-        };
-        let mut after = scan_all(&folders, &before);
-        let mut state = self.lock();
-        if state.writes != writes {
-            let folders = state.folders.clone();
-            after = scan_all(&folders, &state.files);
+        let snapshot = |state: &State| (state.folders.clone(), state.files.clone(), state.writes);
+        let (mut folders, mut before, mut writes) = snapshot(&self.lock());
+        // Writes keep racing it: the last try holds the lock.
+        let mut tries = 1;
+        loop {
+            let mut after = scan_all(&folders, &before);
+            let mut state = self.lock();
+            if state.writes != writes {
+                if tries < 3 {
+                    tries += 1;
+                    (folders, before, writes) = snapshot(&state);
+                    continue;
+                }
+                let folders = state.folders.clone();
+                after = scan_all(&folders, &state.files);
+            }
+            let changed = !same_files(&state.files, &after);
+            state.files = after;
+            return changed;
         }
-        let changed = state.files != after;
-        state.files = after;
-        changed
     }
 
     // Renames the file only when the name changed. A taken name gets " 2", " 3"…
@@ -152,10 +208,34 @@ impl SharedFolderStore {
         };
         let path = root.join(&file);
         let sql = query.sql.replace("\r\n", "\n");
+        let on_disk = from.as_deref().and_then(|from| fs::metadata(from).ok());
+        let stale = previous.as_ref().zip(on_disk.as_ref()).is_some_and(|(previous, meta)| previous.differs(meta));
+        let same_sql = previous.as_ref().is_some_and(|previous| previous.query.sql == sql);
+        if stale && !same_sql {
+            return Err(io::Error::other(ChangedOnDisk));
+        }
         let moved = from.filter(|_| old.as_deref() != Some(file.as_str()));
+        if same_sql && on_disk.is_some() {
+            // Only the name changed: the file moves as it is, a newer version on disk included.
+            if let Some(moved) = moved {
+                move_file(&moved, &path)?;
+            }
+            let meta = fs::metadata(&path)?;
+            let fresh =
+                read(&folder, &file, &path, &meta).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+            let created_at = previous.map(|previous| previous.query.created_at.clone()).filter(|at| !at.is_empty());
+            let saved =
+                SavedQuery { created_at: created_at.unwrap_or(fresh.query.created_at.clone()), ..fresh.query.clone() };
+            if let Some(old) = old {
+                files.remove(&old);
+            }
+            files.insert(file, Arc::new(File { query: saved.clone(), ..fresh }));
+            state.writes += 1;
+            return Ok(saved);
+        }
         let meta = write_file(moved, &path, &sql, crlf, bom)?;
         let modified = meta.modified().ok();
-        let created_at = previous.map(|previous| previous.query.created_at).filter(|at| !at.is_empty());
+        let created_at = previous.map(|previous| previous.query.created_at.clone()).filter(|at| !at.is_empty());
         let saved = SavedQuery {
             id: shared::query_id(&folder.id, &file),
             name: shared::name_of(&file),
@@ -168,7 +248,7 @@ impl SharedFolderStore {
         if let Some(old) = old {
             files.remove(&old);
         }
-        files.insert(file, File { len: meta.len(), modified, crlf, bom, query: saved.clone() });
+        files.insert(file, Arc::new(File { len: meta.len(), modified, crlf, bom, query: saved.clone() }));
         state.writes += 1;
         Ok(saved)
     }
@@ -203,26 +283,75 @@ fn target_file(root: &Path, files: &Files, name: &str, old: Option<&str>) -> io:
     }
     let wanted = shared::file_for(name)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the name has nothing a file name can hold"))?;
-    Ok(free_name(root, files, wanted, old))
+    Ok(free_name(root, files, on_disk_folders(root, &wanted), old))
+}
+
+// Folders spelled as a scan will find them, where the file system ignores case.
+fn on_disk_folders(root: &Path, file: &str) -> String {
+    let mut parts: Vec<String> = file.split('/').map(str::to_string).collect();
+    let mut dir = root.to_path_buf();
+    let last = parts.len() - 1;
+    for part in &mut parts[..last] {
+        if !dir.join(&*part).is_dir() {
+            break;
+        }
+        let entries = fs::read_dir(&dir).into_iter().flatten().flatten();
+        let names: Vec<String> = entries.filter_map(|entry| entry.file_name().into_string().ok()).collect();
+        if !names.contains(part)
+            && let Some(name) = names.into_iter().find(|name| name.to_lowercase() == part.to_lowercase())
+        {
+            *part = name;
+        }
+        dir.push(&*part);
+    }
+    parts.join("/")
+}
+
+fn move_file(from: &Path, path: &Path) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    match fs::rename(from, path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
 }
 
 // Moves `from` to `path` first, if given.
 fn write_file(from: Option<PathBuf>, path: &Path, sql: &str, crlf: bool, bom: bool) -> io::Result<fs::Metadata> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    match from.map(|from| fs::rename(from, path)) {
-        Some(Err(error)) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
     let mut text = if crlf { sql.replace('\n', "\r\n") } else { sql.to_string() };
     if bom {
         text.insert(0, '\u{feff}');
     }
+    if text.len() as u64 > MAX_FILE_BYTES {
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, "a shared query can't be larger than 1 MB"));
+    }
+    match from {
+        Some(from) => move_file(&from, path)?,
+        None => {
+            if let Some(dir) = path.parent() {
+                fs::create_dir_all(dir)?;
+            }
+        }
+    }
+    let path = &written_path(path);
     let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp_name = format!(".{name}{TMP_MARK}{}", unix_nanos());
     write_atomic(path, text.as_bytes(), &tmp_name, |written| keep_permissions(path, written))?;
     fs::metadata(path)
+}
+
+// A linked file is written where it points, so the link stays.
+fn written_path(path: &Path) -> PathBuf {
+    let link = fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+    link.then(|| fs::canonicalize(path).ok()).flatten().unwrap_or_else(|| path.to_path_buf())
+}
+
+fn same_files(a: &HashMap<String, Files>, b: &HashMap<String, Files>) -> bool {
+    let same = |x: &Files, y: &Files| {
+        x.len() == y.len() && x.iter().zip(y).all(|((xk, xv), (yk, yv))| xk == yk && (Arc::ptr_eq(xv, yv) || xv == yv))
+    };
+    a.len() == b.len() && a.iter().all(|(id, files)| b.get(id).is_some_and(|other| same(files, other)))
 }
 
 fn scan_all(folders: &[SharedFolder], before: &HashMap<String, Files>) -> HashMap<String, Files> {
@@ -239,8 +368,8 @@ fn scan(folder: &SharedFolder, before: Option<&Files>) -> Files {
         let kept =
             before.and_then(|before| before.get(&file)).filter(|old| old.len == meta.len() && old.modified == modified);
         let read = match kept {
-            Some(old) => old.clone(),
-            None => read(folder, &file, &path, &meta)?,
+            Some(old) => Arc::clone(old),
+            None => Arc::new(read(folder, &file, &path, &meta)?),
         };
         Some((file, read))
     };
@@ -327,9 +456,10 @@ fn read(folder: &SharedFolder, file: &str, path: &Path, meta: &fs::Metadata) -> 
 
 // Names differing only in case clash, as on Windows. On disk, `current` in another case may be itself.
 fn free_name(root: &Path, files: &Files, wanted: String, current: Option<&str>) -> String {
+    let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
     let taken = |file: &str| {
-        files.keys().any(|other| Some(other.as_str()) != current && other.eq_ignore_ascii_case(file))
-            || (root.join(file).exists() && current.is_none_or(|current| !current.eq_ignore_ascii_case(file)))
+        files.keys().any(|other| Some(other.as_str()) != current && same(other, file))
+            || (root.join(file).exists() && current.is_none_or(|current| !same(current, file)))
     };
     if !taken(&wanted) {
         return wanted;
@@ -457,7 +587,7 @@ mod tests {
     fn a_new_name_moves_the_file() {
         let s = setup();
         let saved = s.store.save(new_query(&s.folder, "Before", "SELECT 1")).unwrap();
-        let moved = s.store.save(SavedQuery { name: "reports/After".into(), ..saved.clone() }).unwrap();
+        let moved = s.store.save(SavedQuery { name: "reports/After".into(), ..saved }).unwrap();
         assert_eq!(moved.id, shared::query_id(&s.folder.id, "reports/After.sql"));
         assert!(!s.root.join("Before.sql").exists() && s.root.join("reports/After.sql").is_file());
         assert_eq!(names(&s.store), ["reports/After"]);
@@ -473,12 +603,58 @@ mod tests {
         let s = setup();
         let file = |name: &str| {
             let query = SavedQuery { name: name.into(), ..Default::default() };
-            (format!("{name}.sql"), File { len: 0, modified: None, crlf: false, bom: false, query })
+            (format!("{name}.sql"), Arc::new(File { len: 0, modified: None, crlf: false, bom: false, query }))
         };
         let both = Files::from([file("report"), file("Report")]);
         assert_eq!(target_file(&s.root, &both, "Report", Some("report.sql")).unwrap(), "Report 2.sql");
         let alone = Files::from([file("report")]);
         assert_eq!(target_file(&s.root, &alone, "Report", Some("report.sql")).unwrap(), "Report.sql");
+    }
+
+    #[test]
+    fn case_is_ignored_beyond_ascii() {
+        let s = setup();
+        let saved = s.store.save(new_query(&s.folder, "café", "SELECT 1")).unwrap();
+        let recased = s.store.save(SavedQuery { name: "CAFÉ".into(), ..saved }).unwrap();
+        assert_eq!(recased.name, "CAFÉ", "only the case changes, without a suffix");
+        let file = |name: &str| {
+            let query = SavedQuery { name: name.into(), ..Default::default() };
+            (format!("{name}.sql"), Arc::new(File { len: 0, modified: None, crlf: false, bom: false, query }))
+        };
+        let other = Files::from([file("über")]);
+        assert_eq!(target_file(&s.root, &other, "Über", None).unwrap(), "Über 2.sql");
+    }
+
+    #[test]
+    fn a_query_too_large_to_list_isnt_saved() {
+        let s = setup();
+        let big = " ".repeat(MAX_FILE_BYTES as usize + 1);
+        let error = s.store.save(new_query(&s.folder, "big", &big)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+        assert!(!s.root.join("big.sql").exists());
+        write(&s.root, "a.sql", "SELECT 1\r\n");
+        s.store.rescan();
+        let query = s.store.list("").remove(0);
+        let lines = "\n".repeat(MAX_FILE_BYTES as usize / 2 + 1);
+        let error = s.store.save(SavedQuery { name: "b".into(), sql: lines, ..query }).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge, "CRLF counts");
+        assert_eq!(fs::read_to_string(s.root.join("a.sql")).unwrap(), "SELECT 1\r\n");
+        assert_eq!(names(&s.store), ["a"]);
+    }
+
+    #[test]
+    fn a_rescan_keeps_the_text_it_already_has() {
+        let s = setup();
+        write(&s.root, "a.sql", "SELECT 1");
+        s.store.rescan();
+        s.store.save(new_query(&s.folder, "b", "SELECT 2")).unwrap();
+        let held = |store: &SharedFolderStore| -> Vec<Arc<File>> {
+            store.lock().files[&s.folder.id].values().cloned().collect()
+        };
+        let before = held(&s.store);
+        assert!(!s.store.rescan());
+        assert!(before.iter().zip(held(&s.store)).all(|(a, b)| Arc::ptr_eq(a, &b)), "nothing copied");
+        assert_eq!(Arc::strong_count(&before[0]), 2, "the store and this test hold it");
     }
 
     #[test]
@@ -532,6 +708,30 @@ mod tests {
         assert!(SharedFolderStore::open(&s.data).unwrap().folders().is_empty());
     }
 
+    #[test]
+    fn a_deleted_connection_is_unlinked_from_every_folder() {
+        let s = setup();
+        let other = s.root.parent().unwrap().join("other");
+        fs::create_dir_all(&other).unwrap();
+        s.store.add(&other, "c1/sales").unwrap();
+        s.store.add(&other, "c2").unwrap();
+        s.store.unlink_everywhere("c1").unwrap();
+        let folders = SharedFolderStore::open(&s.data).unwrap().folders();
+        assert_eq!(folders.len(), 1, "the folder only c1 had is forgotten");
+        assert_eq!(folders[0].connections, ["c2"]);
+    }
+
+    // Where case doesn't matter, the new file joins the folder already there.
+    #[test]
+    fn a_new_file_takes_the_folders_spelling_on_disk() {
+        let s = setup();
+        fs::create_dir_all(s.root.join("reports")).unwrap();
+        let saved = s.store.save(new_query(&s.folder, "Reports/Churn", "SELECT 1")).unwrap();
+        s.store.rescan();
+        let ids: Vec<String> = s.store.list("").into_iter().map(|query| query.id).collect();
+        assert_eq!(ids, [saved.id]);
+    }
+
     // A name `file_for` would spell differently keeps its file.
     #[test]
     fn an_unchanged_name_keeps_its_file() {
@@ -567,6 +767,23 @@ mod tests {
         assert_eq!(names(&s.store), ["shared/x", "y"], "a link back up isn't walked again");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_query_is_saved_where_it_points() {
+        use std::os::unix::fs::symlink;
+        let s = setup();
+        let common = s.root.parent().unwrap().join("common");
+        write(&common, "x.sql", "SELECT 1");
+        symlink(common.join("x.sql"), s.root.join("y.sql")).unwrap();
+        s.store.rescan();
+        let query = s.store.list("").remove(0);
+        s.store.save(SavedQuery { sql: "SELECT 2".into(), ..query }).unwrap();
+        assert!(fs::symlink_metadata(s.root.join("y.sql")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(common.join("x.sql")).unwrap(), "SELECT 2");
+        assert_eq!(fs::read_dir(&common).unwrap().count(), 1, "no temp file left");
+        assert!(!s.store.rescan());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn names_that_arent_utf8_are_skipped() {
@@ -585,6 +802,27 @@ mod tests {
         let query = SavedQuery { id: shared::query_id(&s.folder.id, "x.sql"), name: "x".into(), ..Default::default() };
         s.store.save(SavedQuery { sql: "SELECT 2\nFROM t\n".into(), ..query }).unwrap();
         assert_eq!(fs::read(s.root.join("x.sql")).unwrap(), "\u{feff}SELECT 2\r\nFROM t\r\n".as_bytes());
+    }
+
+    #[test]
+    fn a_newer_version_on_disk_is_never_overwritten() {
+        let s = setup();
+        write(&s.root, "a.sql", "SELECT 1");
+        s.store.rescan();
+        let query = s.store.list("").remove(0);
+        write(&s.root, "a.sql", "SELECT 1 -- a teammate's edit");
+        let error = s.store.save(SavedQuery { sql: "SELECT 2".into(), ..query.clone() }).unwrap_err();
+        assert!(SharedFolderStore::changed_on_disk(&error), "{error}");
+        assert!(SharedFolderStore::changed_on_disk(&s.store.ensure_current(&query.id).unwrap_err()));
+        assert_eq!(fs::read_to_string(s.root.join("a.sql")).unwrap(), "SELECT 1 -- a teammate's edit");
+
+        let renamed = s.store.save(SavedQuery { name: "b".into(), ..query }).unwrap();
+        assert!(!s.root.join("a.sql").exists());
+        assert_eq!(fs::read_to_string(s.root.join("b.sql")).unwrap(), "SELECT 1 -- a teammate's edit", "moved as is");
+        assert_eq!(renamed.sql, "SELECT 1 -- a teammate's edit");
+        s.store.ensure_current(&renamed.id).unwrap();
+        s.store.save(SavedQuery { sql: "SELECT 3".into(), ..renamed }).unwrap();
+        assert_eq!(fs::read_to_string(s.root.join("b.sql")).unwrap(), "SELECT 3");
     }
 
     #[test]

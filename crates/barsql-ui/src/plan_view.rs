@@ -84,6 +84,7 @@ impl PlanView {
         if !self.collapsed.remove(key) {
             self.collapsed.insert(key.to_string());
         }
+        self.reveal_selected();
         cx.notify();
     }
 
@@ -94,6 +95,7 @@ impl PlanView {
         } else {
             self.collapsed = parents.into_iter().collect();
         }
+        self.reveal_selected();
         cx.notify();
     }
 
@@ -102,7 +104,18 @@ impl PlanView {
             true => collect_parent_keys(&self.plan.nodes, "").into_iter().collect(),
             false => Default::default(),
         };
+        self.reveal_selected();
         cx.notify();
+    }
+
+    // A selection inside a closed node moves up to the outermost closed ancestor, the row left in its place.
+    fn reveal_selected(&mut self) {
+        let Some(selected) = &self.selected else { return };
+        let hidden_by =
+            selected.match_indices('.').map(|(dot, _)| &selected[..dot]).find(|key| self.collapsed.contains(*key));
+        if let Some(ancestor) = hidden_by {
+            self.selected = Some(ancestor.to_string());
+        }
     }
 
     fn select(&mut self, key: String, cx: &mut Context<Self>) {
@@ -113,28 +126,39 @@ impl PlanView {
     // Left collapses an open node or moves to its parent. Right expands a closed node or moves into it.
     fn step(&mut self, action: Step, cx: &mut Context<Self>) {
         let rows = flatten(&self.plan, self.metric, &self.collapsed);
-        let Some(index) = rows.iter().position(|row| Some(&row.key) == self.selected.as_ref()) else { return };
+        let Some(index) = rows.iter().position(|row| Some(&row.key) == self.selected.as_ref()) else {
+            if let Some(first) = rows.first() {
+                let key = first.key.clone();
+                self.select(key, cx);
+            }
+            return;
+        };
         let row = &rows[index];
         let (key, has_children, open) = (row.key.clone(), row.has_children, !self.collapsed.contains(&row.key));
+        let at = |i: usize| rows.get(i).map(|row| (i, row.key.clone()));
         let target = match action {
-            Step::Next => rows.get(index + 1).map(|r| r.key.clone()),
-            Step::Previous => index.checked_sub(1).map(|i| rows[i].key.clone()),
-            Step::First => rows.first().map(|r| r.key.clone()),
-            Step::Last => rows.last().map(|r| r.key.clone()),
+            Step::Next => at(index + 1),
+            Step::Previous => index.checked_sub(1).and_then(at),
+            Step::First => at(0),
+            Step::Last => rows.len().checked_sub(1).and_then(at),
             Step::Expand if has_children && !open => {
                 self.toggle(&key, cx);
                 None
             }
-            Step::Expand if has_children => rows.get(index + 1).map(|r| r.key.clone()),
+            Step::Expand if has_children => at(index + 1),
             Step::Collapse if has_children && open => {
                 self.toggle(&key, cx);
                 None
             }
-            Step::Collapse => key.rfind('.').map(|dot| key[..dot].to_string()),
+            Step::Collapse => {
+                key.rfind('.').and_then(|dot| rows.iter().position(|row| row.key == key[..dot])).and_then(at)
+            }
             _ => None,
         };
-        if let Some(target) = target {
-            self.select(target, cx);
+        if let Some((target, key)) = target {
+            // The header is the tree's first child.
+            self.scroll.scroll_to_item(target + 1);
+            self.select(key, cx);
         }
     }
 
@@ -722,9 +746,8 @@ impl Render for PlanView {
                 .hover_scrollbar(&self.raw_scroll, ScrollbarAxis::Both)
                 .into_any_element()
         } else {
-            let plan = self.plan.clone();
-            let rows = flatten(&plan, self.metric, &self.collapsed);
-            let selected = rows.iter().find(|row| Some(&row.key) == self.selected.as_ref()).map(|row| row.node.clone());
+            let rows = flatten(&self.plan, self.metric, &self.collapsed);
+            let selected = rows.iter().find(|row| Some(&row.key) == self.selected.as_ref()).map(|row| row.node);
             let head = |key: &str, width: Option<f32>| {
                 div()
                     .when_some(width, |el, width| el.flex_none().w(rems(width)).text_right())
@@ -775,7 +798,7 @@ impl Render for PlanView {
                         .child(tree)
                         .hover_scrollbar(&self.scroll, ScrollbarAxis::Both),
                 )
-                .children(selected.filter(|_| self.fit != Fit::TreeOnly).map(|node| self.details(&node, window, cx)))
+                .children(selected.filter(|_| self.fit != Fit::TreeOnly).map(|node| self.details(node, window, cx)))
                 .into_any_element()
         };
         v_flex()
@@ -867,6 +890,27 @@ mod tests {
         assert_eq!(view.read_with(cx, |view, _| view.collapsed.len()), 2);
         view.update(cx, |view, cx| view.toggle_all(cx));
         assert!(view.read_with(cx, |view, _| view.collapsed.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn collapsing_all_keeps_a_visible_selection_and_steps_scroll_to_it(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let leaves = (0..60).map(|_| PlanNode { label: "Seq Scan".into(), ..Default::default() }).collect();
+        let mut plan = plan();
+        plan.nodes[0].children[1].children = leaves;
+        let (view, cx) = cx.add_window_view(|_, cx| PlanView::new(plan, cx));
+        let step = |step: Step, cx: &mut VisualTestContext| view.update(cx, |view, cx| view.step(step, cx));
+        cx.simulate_resize(size(px(900.), px(300.)));
+        step(Step::Last, cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let offset = view.read_with(cx, |view, _| view.scroll.offset().y);
+        assert!(offset < px(0.), "the last row is scrolled into view: {offset:?}");
+
+        view.update(cx, |view, cx| view.collapse_all(true, cx));
+        assert_eq!(selected(&view, cx).as_deref(), Some("0"));
+        step(Step::Expand, cx);
+        step(Step::Expand, cx);
+        assert_eq!(selected(&view, cx).as_deref(), Some("0.0"), "the keys still walk the tree");
     }
 
     // Short of room, the table keeps only the metric the switch picked, then the details step aside. The toolbar's

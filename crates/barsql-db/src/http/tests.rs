@@ -33,6 +33,19 @@ async fn posts_carry_their_body_and_headers() {
 }
 
 #[tokio::test]
+async fn a_header_value_with_a_line_break_is_refused_before_anything_is_sent() {
+    let server = fake(vec![Reply::Send(OK_HELLO), Reply::Send(OK_HELLO)]).await;
+    let client = server.client();
+    let req = Request::get("/").header("Authorization", "Bearer t\r\nX-Evil: 1");
+    let err = client.send(&req).await.err().unwrap();
+    assert!(err.message.contains("Authorization header") && err.message.contains("line breaks"), "{err:?}");
+    assert_eq!(server.accepted(), 0);
+    let tabbed = Request::get("/").header("X-Note", "a\tb");
+    client.send(&tabbed).await.unwrap().read_to_end(1024).await.unwrap();
+    assert!(server.requests()[0].contains("\r\nX-Note: a\tb\r\n"));
+}
+
+#[tokio::test]
 async fn chunked_bodies_skip_extensions_and_trailers() {
     let reply: &[u8] =
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4;ext=1\r\nWiki\r\n5\r\npedia\r\n0\r\nX-T: a\r\n\r\n";
@@ -62,13 +75,37 @@ async fn interim_responses_are_skipped() {
 }
 
 #[tokio::test]
-async fn a_stale_idle_connection_is_redialed_once() {
+async fn a_replayable_request_lost_on_a_reused_connection_is_sent_once_more() {
     let server = fake(vec![Reply::Send(OK_HELLO), Reply::Close, Reply::Send(OK_HELLO)]).await;
     let client = server.client();
     client.send(&Request::get("/")).await.unwrap().read_to_end(1024).await.unwrap();
-    let mut res = client.send(&Request::get("/")).await.unwrap();
+    let mut res = client.send(&Request::get("/").replayable(true)).await.unwrap();
     assert_eq!(res.read_to_end(1024).await.unwrap(), b"hello");
     assert_eq!(server.accepted(), 2);
+}
+
+#[tokio::test]
+async fn a_statement_lost_after_it_was_sent_is_not_sent_twice() {
+    let server = fake(vec![Reply::Send(OK_HELLO), Reply::Close, Reply::Send(OK_HELLO)]).await;
+    let client = server.client();
+    client.send(&Request::get("/")).await.unwrap().read_to_end(1024).await.unwrap();
+    let err = client.send(&Request::post("/", b"INSERT INTO t SELECT * FROM s")).await.err().unwrap();
+    assert!(err.message.contains("without a response") || err.message.contains("was lost"), "{err:?}");
+    let inserts = server.requests().iter().filter(|r| r.ends_with("INSERT INTO t SELECT * FROM s")).count();
+    assert_eq!((inserts, server.accepted()), (1, 1));
+}
+
+#[tokio::test]
+async fn an_idle_connection_the_server_closed_is_redialed_before_a_statement_goes_out() {
+    let server = fake(vec![Reply::SendClose(OK_HELLO), Reply::Send(OK_HELLO)]).await;
+    let client = server.client();
+    // Kept alive by the client, though the server closes it after answering.
+    client.send(&Request::get("/")).await.unwrap().read_to_end(1024).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let mut res = client.send(&Request::post("/", b"INSERT INTO t VALUES (1)")).await.unwrap();
+    assert_eq!(res.read_to_end(1024).await.unwrap(), b"hello");
+    let inserts = server.requests().iter().filter(|r| r.ends_with("INSERT INTO t VALUES (1)")).count();
+    assert_eq!((inserts, server.accepted()), (1, 2));
 }
 
 #[tokio::test]
@@ -132,6 +169,18 @@ async fn lines_come_out_whole_whatever_the_chunking() {
         lines.push(String::from_utf8(line).unwrap());
     }
     assert_eq!(lines, ["{\"a\":1}", "{}", "", "last"]);
+}
+
+#[tokio::test]
+async fn reading_a_line_leaves_the_rest_of_the_chunk_in_place() {
+    let server = fake(vec![Reply::Send(b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\nab\ncde\nfg\ntail")]).await;
+    let mut res = server.client().send(&Request::get("/")).await.unwrap();
+    assert_eq!(res.next_line(1024).await.unwrap().unwrap(), b"ab");
+    let (start, len) = (res.pending.as_ptr(), res.pending.len());
+    assert_eq!(res.next_line(1024).await.unwrap().unwrap(), b"cde");
+    assert_eq!((res.pending.as_ptr(), res.pending.len(), res.pos), (start, len, 7), "nothing moved or copied");
+    assert_eq!(res.chunk().await.unwrap().unwrap(), b"fg\ntail");
+    assert_eq!(res.next_line(1024).await.unwrap(), None);
 }
 
 #[tokio::test]

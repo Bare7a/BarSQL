@@ -1,8 +1,4 @@
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::Path;
-
-use barsql_core::QueryError;
 
 use crate::events::AppEvent;
 use crate::{BarApp, lock};
@@ -16,9 +12,11 @@ pub fn is_sqlite_file(path: &str) -> bool {
         .is_some_and(|e| SQLITE_EXTENSIONS.contains(&e.to_lowercase().as_str()))
 }
 
-// Windows and Linux file associations pass the file as an argument. macOS opens arrive as URLs instead.
+// Windows and Linux file associations pass the file as an argument. macOS opens arrive as URLs instead. Absolute,
+// since the path is saved and later starts run elsewhere.
 pub fn find_sqlite_arg<S: AsRef<str>>(args: &[S]) -> Option<String> {
-    args.iter().map(AsRef::as_ref).find(|a| is_sqlite_file(a) && Path::new(a).exists()).map(str::to_string)
+    let arg = args.iter().map(AsRef::as_ref).find(|a| is_sqlite_file(a) && Path::new(a).exists())?;
+    Some(std::path::absolute(arg).map_or_else(|_| arg.to_string(), |p| p.display().to_string()))
 }
 
 pub use barsql_core::conn_url::path_from_file_url;
@@ -29,36 +27,7 @@ pub fn sqlite_file_payload(path: &str) -> (String, String) {
     (path.to_string(), name)
 }
 
-fn open_options(truncate: bool) -> OpenOptions {
-    let mut options = OpenOptions::new();
-    options.write(true).create(true);
-    if truncate {
-        options.truncate(true);
-    } else {
-        options.append(true);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options
-}
-
 impl BarApp {
-    pub fn save_text_file(&self, path: &str, content: &str) -> Result<(), QueryError> {
-        self.append_text_file(path, content, true)
-    }
-
-    // Opens and closes the file on every call, so nothing leaks if the caller stops part-way.
-    pub fn append_text_file(&self, path: &str, chunk: &str, truncate: bool) -> Result<(), QueryError> {
-        if path.is_empty() {
-            return Err(QueryError::message("path is empty"));
-        }
-        let mut file = open_options(truncate).open(path).map_err(|e| QueryError::message(e.to_string()))?;
-        file.write_all(chunk.as_bytes()).map_err(|e| QueryError::message(e.to_string()))
-    }
-
     pub fn set_pending_file(&self, path: &str) {
         *lock(&self.inner.pending_file) = Some(path.to_string());
     }
@@ -68,16 +37,17 @@ impl BarApp {
         lock(&self.inner.pending_file).take().filter(|p| !p.is_empty()).map(|p| sqlite_file_payload(&p))
     }
 
-    pub fn open_sqlite(&self, path: &str) {
+    // False when no window is left to take it.
+    pub fn open_sqlite(&self, path: &str) -> bool {
         if path.is_empty() {
-            return;
+            return true;
         }
         let (file_path, name) = sqlite_file_payload(path);
-        self.emit(AppEvent::OpenSqlite { file_path, name });
+        self.deliver(AppEvent::OpenSqlite { file_path, name })
     }
 
-    pub fn activate(&self) {
-        self.emit(AppEvent::Activate);
+    pub fn activate(&self) -> bool {
+        self.deliver(AppEvent::Activate)
     }
 }
 
@@ -117,5 +87,16 @@ mod tests {
         assert_eq!(find_sqlite_arg(&["--flag", "missing.db"]), None);
         assert_eq!(find_sqlite_arg::<&str>(&[]), None);
         assert_eq!(sqlite_file_payload("/tmp/notes.db"), ("/tmp/notes.db".into(), "notes".into()));
+    }
+
+    #[test]
+    fn a_relative_sqlite_argument_becomes_absolute() {
+        let relative = "a_relative_sqlite_argument.db";
+        std::fs::write(relative, "x").unwrap();
+        let found = find_sqlite_arg(&[relative]);
+        std::fs::remove_file(relative).unwrap();
+        let found = found.unwrap();
+        assert!(Path::new(&found).is_absolute(), "{found}");
+        assert_eq!(Path::new(&found), std::env::current_dir().unwrap().join(relative));
     }
 }

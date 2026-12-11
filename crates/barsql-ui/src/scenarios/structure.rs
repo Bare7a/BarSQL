@@ -531,6 +531,8 @@ fn quitting_with_a_draft_asks_once(cx: &mut TestAppContext) {
 fn adding_an_index_lands_in_the_tree(cx: &mut TestAppContext) {
     let mut app = structure_of(cx);
     open_row(&mut app, "t:main.e2e_s", "g:main:e2e_s:indexes");
+    // The columns landing moves the group row down, so they come in before it's clicked.
+    listed_row(&mut app, "c:main.e2e_s.name", true);
     open_row(&mut app, "g:main:e2e_s:indexes", "n:main:e2e_s:indexes");
     app.click("structure-section:1");
     app.click("structure-add");
@@ -613,6 +615,14 @@ fn a_key_named_by_hand_keeps_its_name(cx: &mut TestAppContext) {
     assert_eq!(name(&mut app), "fk_org");
 }
 
+// The view focuses its grid, which is drawn once the rows have loaded; until then actions reach nothing.
+fn browsed(app: &mut Driver) {
+    app.wait_shown("table-structure");
+    let tab = app.cx.update(|_, cx| app.workspace.read(cx).table_tab()).expect("a table view is active");
+    app.settle(|cx| cx.update(|_, cx| tab.read(cx).idle()));
+    app.draw();
+}
+
 fn palette_labels(app: &mut Driver) -> Vec<String> {
     let palette = app.workspace.update_in(app.cx, |ws, window, cx| ws.open_command_palette(window, cx));
     let palette = palette.expect("the palette opens");
@@ -626,7 +636,7 @@ fn palette_labels(app: &mut Driver) -> Vec<String> {
 fn the_palette_lists_structure_commands(cx: &mut TestAppContext) {
     let mut app = prepared(cx, TABLE);
     app.context_menu("tree:t:main.e2e_s", BROWSE);
-    app.wait_shown("table-structure");
+    browsed(&mut app);
     let labels = palette_labels(&mut app);
     let has = |label: &str| labels.iter().any(|listed| listed == label);
     assert!(has("Edit table structure") && has("New table"), "{labels:?}");
@@ -636,7 +646,7 @@ fn the_palette_lists_structure_commands(cx: &mut TestAppContext) {
 fn palette_edit_structure_focuses_the_tab(cx: &mut TestAppContext) {
     let mut app = structure_of(cx);
     app.context_menu("tree:t:main.e2e_s", BROWSE);
-    app.wait_shown("table-structure");
+    browsed(&mut app);
     let tabs = app.titles().len();
     app.dispatch(EditTableStructure);
     assert_eq!(app.titles().len(), tabs, "the open Structure tab is reused");

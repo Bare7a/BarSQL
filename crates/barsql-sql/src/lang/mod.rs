@@ -32,8 +32,8 @@ pub use query::{
     ParsedQuery, QueryTableRef, parse_query, qualifiers, resolve_dot_completion, resolve_qualifier_to_table,
 };
 pub use statements::{
-    EditorStatement, current_statement_range, current_statement_start, parse_statements, statement_at_offset,
-    statement_at_run_line,
+    EditorStatement, StatementSpans, current_statement_range, current_statement_start, parse_statements,
+    statement_at_offset, statement_at_run_line, statement_spans,
 };
 pub use suggestions::{CompletionContext, CompletionItem, ItemKind};
 pub use tokens::{Token, TokenKind, tokenize};

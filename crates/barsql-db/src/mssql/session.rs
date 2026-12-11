@@ -1,5 +1,6 @@
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::pin::{Pin, pin};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use barsql_core::{DriverType, MessageLevel, QueryError, ResultSummary, ServerMessage, Value};
@@ -7,10 +8,11 @@ use barsql_sql::lang::tokens::{TokenKind, tokenize};
 use barsql_sql::strip_leading_comments;
 use futures_util::TryStreamExt;
 use tiberius::{ColumnData, ColumnType, QueryItem, ToSql};
+use tokio::time::Sleep;
 
-use super::capture::{DONE_COUNT, DONE_ERROR, DONE_SERVER_ERROR, Token, captured};
+use super::capture::{DONE_COUNT, DONE_ERROR, DONE_SERVER_ERROR, Token, captured, captured_in, take};
 use super::{MsLease, ms_error, values};
-use crate::event::{MessageBuffer, ScriptEvent, Sink, StatementResult, emit};
+use crate::event::{MAX_MESSAGES, MessageBuffer, ScriptEvent, Sink, StatementResult, emit};
 use crate::script::{
     self, Buffered, StatementRun, StatementRunner, summary_for_exec, summary_for_rows, touches_transaction,
 };
@@ -18,6 +20,7 @@ use crate::{Cancel, ChunkBuilder, ColumnMeta};
 
 // After a cancel, the token being read may finish, so the stream stops between tokens.
 const SETTLE: Duration = Duration::from_millis(250);
+pub(super) const FLUSH: Duration = Duration::from_millis(100);
 // The server acknowledges a cancel within this, or the connection is given up.
 const ATTENTION_WAIT: Duration = Duration::from_secs(5);
 const RUN_SAVEPOINT: &str = "barsql_run";
@@ -61,7 +64,7 @@ impl MsSession {
     ) -> Result<usize, QueryError> {
         let guarded = self.in_transaction && self.simple(&format!("SAVE TRANSACTION {RUN_SAVEPOINT}")).await.is_ok();
         let result = script::run_script(self, statements, sink, cancel).await;
-        if guarded && cancel.is_cancelled() && !self.lease.broken {
+        if guarded && cut_short(cancel.is_cancelled(), &result) && !self.lease.broken {
             let _ = self.simple(&format!("IF XACT_STATE() = 1 ROLLBACK TRANSACTION {RUN_SAVEPOINT}")).await;
             self.probe_transaction().await;
         }
@@ -108,7 +111,7 @@ impl MsSession {
         let params: Vec<MsParam> = params.iter().map(MsParam::from).collect();
         let refs: Vec<&dyn ToSql> = params.iter().map(|p| p as &dyn ToSql).collect();
         let mut tokens = Vec::new();
-        let client = self.lease.client();
+        let client = self.conn()?;
         let result = captured(&mut tokens, client.execute(sql.as_str(), &refs)).await;
         result.map(|done| done.total()).map_err(|error| self.failed(error, &sql))
     }
@@ -119,7 +122,7 @@ impl MsSession {
         let params: Vec<MsParam> = params.iter().map(MsParam::from).collect();
         let refs: Vec<&dyn ToSql> = params.iter().map(|p| p as &dyn ToSql).collect();
         let mut tokens = Vec::new();
-        let client = self.lease.client();
+        let client = self.conn()?;
         let read = async { client.query(sql.as_str(), &refs).await?.into_first_result().await };
         let rows = captured(&mut tokens, read).await.map_err(|error| self.failed(error, &sql))?;
         let Some(first) = rows.first() else { return Ok(Buffered::default()) };
@@ -155,12 +158,19 @@ impl MsSession {
 
     async fn first_value(&mut self, sql: &str) -> Result<Option<ColumnData<'static>>, QueryError> {
         let mut tokens = Vec::new();
-        let client = self.lease.client();
+        let client = self.conn()?;
         let read = async move {
             let rows = client.simple_query(sql).await?.into_first_result().await?;
             Ok::<_, tiberius::error::Error>(rows.into_iter().next().and_then(|row| row.into_iter().next()))
         };
         captured(&mut tokens, read).await.map_err(|error| self.failed(error, sql))
+    }
+
+    fn conn(&mut self) -> Result<&mut super::MsClient, QueryError> {
+        if self.lease.closed() {
+            return Err(closed());
+        }
+        Ok(self.lease.client())
     }
 
     // Anything but the server's own error leaves the connection out of step.
@@ -173,34 +183,28 @@ impl MsSession {
 
     // Reads the batch to its end, or until the cancel.
     async fn drive(&mut self, batch: &str, out: &mut Batch<'_>, cancel: &Cancel) -> Ended {
-        let mut tokens = Vec::new();
+        let tokens = Mutex::new(Vec::new());
+        let mut flush = pin!(tokio::time::sleep(FLUSH));
         let client = self.lease.client();
-        let sent = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Ended::Cancelled,
-            sent = captured(&mut tokens, client.simple_query(batch)) => sent,
-        };
-        out.absorb(&mut tokens).await;
+        let sent = captured_in(&tokens, client.simple_query(batch));
+        let Some(sent) = pump(sent, &tokens, out, flush.as_mut(), cancel).await else { return Ended::Cancelled };
+        out.absorb(take(&tokens)).await;
         let mut stream = match sent {
             Ok(stream) => stream,
             Err(error) => return Ended::Failed(error),
         };
         loop {
-            let next = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => None,
-                item = captured(&mut tokens, stream.try_next()) => Some(item),
-            };
+            let next = pump(captured_in(&tokens, stream.try_next()), &tokens, out, flush.as_mut(), cancel).await;
             let item = match next {
                 Some(item) => item,
                 None => {
-                    let settled = tokio::time::timeout(SETTLE, captured(&mut tokens, stream.try_next())).await;
-                    out.absorb(&mut tokens).await;
+                    let settled = tokio::time::timeout(SETTLE, captured_in(&tokens, stream.try_next())).await;
+                    out.absorb(take(&tokens)).await;
                     // It ended on its own, so there's nothing left to cancel.
                     return if matches!(settled, Ok(Ok(None))) { Ended::Done } else { Ended::Cancelled };
                 }
             };
-            out.absorb(&mut tokens).await;
+            out.absorb(take(&tokens)).await;
             match item {
                 Ok(Some(QueryItem::Metadata(meta))) => out.open(meta.columns()).await,
                 Ok(Some(QueryItem::Row(row))) => out.row(&row).await,
@@ -234,6 +238,9 @@ impl StatementRunner for MsSession {
         cancel: &Cancel,
     ) -> StatementRun {
         let mut out = Batch::new(stmt, first_index, batch_rows, sink, self.reporting);
+        if self.lease.closed() {
+            return out.finish(Err(closed())).await;
+        }
         // Boxed, like the other tiberius futures here, to keep this one small: debug builds give every future a
         // stack slot of its own in each caller.
         let ended = match Box::pin(self.drive(stmt, &mut out, cancel)).await {
@@ -248,7 +255,7 @@ impl StatementRunner for MsSession {
                 // A statement stopped mid-run ends the batch's answer, and the server acknowledges in a message of its
                 // own, which tiberius 0.13 stops short of. The connection can't be trusted with another request then.
                 if !matches!(acked, Ok(Ok(()))) {
-                    self.lease.broken = true;
+                    self.lease.close();
                     out.say(ServerMessage::new(
                         MessageLevel::Warning,
                         "Cancelling closed this tab's connection, so its temporary tables, SET options and any open \
@@ -261,7 +268,7 @@ impl StatementRunner for MsSession {
         match out.transaction {
             Some(open) => self.in_transaction = open,
             // Without the batch's tokens, ask.
-            None if out.dones == 0 && (self.in_transaction || touches_transaction(stmt)) => {
+            None if out.dones == 0 && !self.lease.broken && (self.in_transaction || touches_transaction(stmt)) => {
                 Box::pin(self.probe_transaction()).await
             }
             None => {}
@@ -279,8 +286,31 @@ impl StatementRunner for MsSession {
     }
 }
 
+// Runs `fut` to its end, or None at the cancel. What it reports reaches `out` at least every FLUSH, so PRINT output
+// shows while a long statement runs and the tokens don't pile up.
+pub(super) async fn pump<F: Future>(
+    fut: F,
+    tokens: &Mutex<Vec<Token>>,
+    out: &mut Batch<'_>,
+    mut flush: Pin<&mut Sleep>,
+    cancel: &Cancel,
+) -> Option<F::Output> {
+    let mut fut = pin!(fut);
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return None,
+            output = fut.as_mut() => return Some(output),
+            _ = flush.as_mut() => {
+                out.absorb(take(tokens)).await;
+                flush.as_mut().reset(tokio::time::Instant::now() + FLUSH);
+            }
+        }
+    }
+}
+
 // One batch's results as they stream in.
-struct Batch<'s> {
+pub(super) struct Batch<'s> {
     sql: &'s str,
     sink: &'s Sink,
     first_index: usize,
@@ -290,12 +320,16 @@ struct Batch<'s> {
     reporting: bool,
     started: Instant,
     set: Option<Set>,
-    // Rows the statements without result sets touched, one count each.
+    // Rows the statements without result sets touched, one count each, kept up to MAX_MESSAGES.
     counts: Vec<u64>,
+    counted: usize,
+    counted_rows: u64,
     affected: Option<u64>,
     dones: usize,
     messages: MessageBuffer,
+    // The first one and up to MAX_MESSAGES more; `errors_past` counts the rest.
     errors: Vec<(u32, String)>,
+    errors_past: usize,
     // Where the batch left the transaction: Some(true) after a BEGIN, Some(false) after its end.
     transaction: Option<bool>,
 }
@@ -309,7 +343,7 @@ struct Set {
 }
 
 impl<'s> Batch<'s> {
-    fn new(sql: &'s str, first_index: usize, batch_rows: usize, sink: &'s Sink, reporting: bool) -> Self {
+    pub(super) fn new(sql: &'s str, first_index: usize, batch_rows: usize, sink: &'s Sink, reporting: bool) -> Self {
         Self {
             sql,
             sink,
@@ -320,10 +354,13 @@ impl<'s> Batch<'s> {
             started: Instant::now(),
             set: None,
             counts: Vec::new(),
+            counted: 0,
+            counted_rows: 0,
             affected: None,
             dones: 0,
             messages: MessageBuffer::default(),
             errors: Vec::new(),
+            errors_past: 0,
             transaction: None,
         }
     }
@@ -332,15 +369,23 @@ impl<'s> Batch<'s> {
         self.index > self.first_index
     }
 
-    async fn absorb(&mut self, tokens: &mut Vec<Token>) {
-        for token in tokens.drain(..) {
+    #[cfg(test)]
+    pub(super) fn held(&self) -> (usize, usize) {
+        (self.counts.len(), self.errors.len())
+    }
+
+    pub(super) async fn absorb(&mut self, tokens: Vec<Token>) {
+        for token in tokens {
             match token {
                 // The server says these after every USE and login.
                 Token::Info(text)
                     if text.starts_with("Changed database context to")
                         || text.starts_with("Changed language setting to") => {}
                 Token::Info(text) => self.say(ServerMessage::new(MessageLevel::Notice, text)),
-                Token::Error { code, message } => self.errors.push((code, message)),
+                Token::Error { code, message } if self.errors.len() <= MAX_MESSAGES => {
+                    self.errors.push((code, message))
+                }
+                Token::Error { .. } => self.errors_past += 1,
                 Token::Done { status, rows, .. } => self.done(status, rows).await,
                 Token::EnvChange(change) => match change.as_str() {
                     "Begin transaction" => self.transaction = Some(true),
@@ -375,12 +420,25 @@ impl<'s> Batch<'s> {
             // A statement that failed before its first row leaves just its error.
             Some(set) if failed && set.rows == 0 => {}
             Some(set) => self.close(set).await,
-            None if status & DONE_COUNT != 0 && !failed => self.counts.push(rows),
+            None if status & DONE_COUNT != 0 && !failed => {
+                self.counted += 1;
+                self.counted_rows = self.counted_rows.saturating_add(rows);
+                if self.counts.len() < MAX_MESSAGES {
+                    self.counts.push(rows);
+                }
+            }
             None => {}
         }
     }
 
-    async fn open(&mut self, columns: &[tiberius::Column]) {
+    // Messages past the buffer's cap, which it only counts.
+    fn say_past_cap(&mut self, n: usize, level: MessageLevel) {
+        for _ in 0..n {
+            self.say(ServerMessage::new(level, String::new()));
+        }
+    }
+
+    pub(super) async fn open(&mut self, columns: &[tiberius::Column]) {
         // Without the tokens nothing closed the last one.
         if let Some(set) = self.set.take() {
             self.close(set).await;
@@ -398,7 +456,8 @@ impl<'s> Batch<'s> {
             let meta = meta(&set.columns, &first);
             set.meta = Some(meta.clone());
             let statement = self.sql.to_string();
-            emit(self.sink, ScriptEvent::Meta { result_index: self.index, columns: meta, statement }).await;
+            let (result_index, statement_start) = (self.index, self.first_index);
+            emit(self.sink, ScriptEvent::Meta { result_index, statement_start, columns: meta, statement }).await;
         }
         for ((_, data), (_, column)) in row.cells().zip(&set.columns) {
             values::push(data, *column, &mut set.builder);
@@ -418,7 +477,9 @@ impl<'s> Batch<'s> {
             None => {
                 let meta = meta(&set.columns, &[]);
                 let statement = self.sql.to_string();
-                emit(self.sink, ScriptEvent::Meta { result_index: self.index, columns: meta.clone(), statement }).await;
+                let (result_index, statement_start) = (self.index, self.first_index);
+                let columns = meta.clone();
+                emit(self.sink, ScriptEvent::Meta { result_index, statement_start, columns, statement }).await;
                 meta
             }
         };
@@ -443,31 +504,35 @@ impl<'s> Batch<'s> {
         self.index += 1;
     }
 
-    async fn finish(mut self, ended: Result<(), QueryError>) -> StatementRun {
+    pub(super) async fn finish(mut self, ended: Result<(), QueryError>) -> StatementRun {
         if let Some(set) = self.set.take() {
             self.close(set).await;
         }
         // Without rows to change, the counts are the batch's variable assignments.
-        if !self.counts.is_empty() && !touches_rows(self.sql) {
-            self.counts.clear();
+        if self.counted > 0 && !touches_rows(self.sql) {
+            (self.counts, self.counted, self.counted_rows) = (Vec::new(), 0, 0);
         }
-        let affected = self.affected.or_else(|| (!self.counts.is_empty()).then(|| self.counts.iter().sum()));
-        // One count needs no list, since the result says it.
-        if self.counts.len() > 1 {
+        let affected = self.affected.or_else(|| (self.counted > 0).then_some(self.counted_rows));
+        // A lone count needs no list when the batch's only result says it.
+        if self.counted > 1 || self.produced() {
+            let past = self.counted - self.counts.len();
             for rows in std::mem::take(&mut self.counts) {
                 let text = if rows == 1 { "(1 row affected)".to_string() } else { format!("({rows} rows affected)") };
                 self.say(ServerMessage::new(MessageLevel::Info, text));
             }
+            self.say_past_cap(past, MessageLevel::Info);
         }
         let error = match ended {
             Ok(()) => None,
             Err(error) => {
                 // The first is the result's own. The rest join the messages.
                 let more = if error.cancelled { Vec::new() } else { self.errors.split_off(self.errors.len().min(1)) };
+                let past = if error.cancelled { 0 } else { self.errors_past };
                 for (code, message) in more {
                     let message = ServerMessage::new(MessageLevel::Warning, message);
                     self.say(ServerMessage { code: code.to_string(), ..message });
                 }
+                self.say_past_cap(past, MessageLevel::Warning);
                 Some(error)
             }
         };
@@ -573,6 +638,15 @@ pub(crate) fn inline_nulls(sql: &str, params: &[Value]) -> (String, Vec<Value>) 
     }
     out.push_str(&sql[last..]);
     (out, kept)
+}
+
+fn closed() -> QueryError {
+    QueryError::message("this tab's connection was closed; run again to open a new one")
+}
+
+// A run that finished stays, even when Stop came too late to cut it short.
+pub(crate) fn cut_short(cancel_requested: bool, result: &Result<usize, QueryError>) -> bool {
+    cancel_requested && matches!(result, Err(error) if error.cancelled)
 }
 
 // Sent with its own type, so the server converts it as the statement needs.

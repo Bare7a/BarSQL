@@ -10,6 +10,7 @@ use crate::toast::{self, ToastKind};
 
 // Newest first. SELECTs only, since Env's seed is in the history too.
 fn history(app: &mut Driver) -> Vec<String> {
+    app.wait_background();
     let sidebar = app.sidebar();
     let panel: Entity<HistoryPanel> = app.cx.update(|_, cx| sidebar.read(cx).panels().2);
     let listed = app.cx.update(|_, cx| panel.read(cx).listed());

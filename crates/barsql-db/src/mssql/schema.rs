@@ -10,7 +10,7 @@ use barsql_core::{
 };
 use barsql_sql::ddl::{DdlColumn, compose_create_table, join_ddl, render_constraint, unsupported_ddl};
 use barsql_sql::structure::check_body;
-use barsql_sql::{enum_values, qualified_table, quote_ident, quote_ident_list};
+use barsql_sql::{enum_values, qualified_table, quote_ident};
 use tiberius::ToSql;
 
 use super::capture::captured;
@@ -44,6 +44,67 @@ fn string(row: &TextRow, ix: usize) -> String {
 
 fn flag(row: &TextRow, ix: usize) -> bool {
     string(row, ix) == "1"
+}
+
+// The method keeps a clustered index clustered when the editor recreates it.
+pub(crate) fn struct_index(index: IndexInfo, definition: String) -> StructIndex {
+    StructIndex {
+        name: index.name,
+        columns: index.columns,
+        unique: index.is_unique,
+        method: index.method,
+        definition,
+        ..Default::default()
+    }
+}
+
+pub(crate) struct IndexDefinition {
+    pub name: String,
+    pub primary: bool,
+    pub ddl: String,
+}
+
+// From the rows of `MsEngine::index_definitions`: clustered or not, keys in order with DESC, the included columns
+// and a filtered index's WHERE. A columnstore index has no keys.
+pub(crate) fn index_definitions(table: &str, rows: &[TextRow]) -> Vec<IndexDefinition> {
+    rows.iter()
+        .filter_map(|r| {
+            let (name, method, keys, included, filter) =
+                (string(r, 0), string(r, 3), string(r, 4), string(r, 5), string(r, 6));
+            let columnstore = method.ends_with("columnstore");
+            if keys.is_empty() && !columnstore {
+                return None;
+            }
+            let index = quote_ident(&MS, &name);
+            if flag(r, 1) {
+                let ddl = format!(
+                    "ALTER TABLE {table} ADD CONSTRAINT {index} PRIMARY KEY {} ({keys});",
+                    method.to_uppercase()
+                );
+                return Some(IndexDefinition { name, primary: true, ddl });
+            }
+            // NONCLUSTERED is the default, so it goes unsaid.
+            let kind = match method.as_str() {
+                "nonclustered" => String::new(),
+                other => format!("{} ", other.to_uppercase()),
+            };
+            let unique = if flag(r, 2) { "UNIQUE " } else { "" };
+            let mut ddl = format!("CREATE {unique}{kind}INDEX {index} ON {table}");
+            if !columnstore {
+                ddl.push_str(&format!(" ({keys})"));
+                if !included.is_empty() {
+                    ddl.push_str(&format!(" INCLUDE ({included})"));
+                }
+            } else if method.starts_with("nonclustered") && !included.is_empty() {
+                ddl.push_str(&format!(" ({included})"));
+            }
+            if !filter.is_empty() {
+                ddl.push_str(&format!(" WHERE {filter}"));
+            }
+            ddl.push(';');
+            Some(IndexDefinition { name, primary: false, ddl })
+        })
+        .collect()
 }
 
 impl MsEngine {
@@ -225,7 +286,8 @@ impl MsEngine {
         let sql = format!(
             "SELECT c.name, {COLUMN_TYPE}, CAST(c.is_nullable AS int), COALESCE(dc.definition, ''),
                 IIF(pk.column_id IS NULL, 0, 1), COALESCE(fk.ref_table, ''), COALESCE(fk.ref_column, ''),
-                COALESCE(fk.ref_key, ''), CAST(c.is_identity AS int), CAST(c.is_computed AS int), ck.definition
+                COALESCE(fk.ref_key, ''), CAST(c.is_identity AS int), CAST(c.is_computed AS int), ck.definition,
+                COALESCE(fk.ref_schema, '')
             FROM sys.columns c
             LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
             OUTER APPLY (
@@ -236,7 +298,8 @@ impl MsEngine {
             OUTER APPLY (
                 SELECT TOP (1) OBJECT_NAME(fkc.referenced_object_id) AS ref_table,
                     COL_NAME(fkc.referenced_object_id, fkc.referenced_column_id) AS ref_column,
-                    OBJECT_NAME(fkc.constraint_object_id) AS ref_key
+                    OBJECT_NAME(fkc.constraint_object_id) AS ref_key,
+                    OBJECT_SCHEMA_NAME(fkc.referenced_object_id) AS ref_schema
                 FROM sys.foreign_key_columns fkc
                 WHERE fkc.parent_object_id = c.object_id AND fkc.parent_column_id = c.column_id
             ) fk
@@ -259,6 +322,7 @@ impl MsEngine {
                     default_val: string(r, 3),
                     is_primary: flag(r, 4),
                     is_foreign: !foreign_table.is_empty(),
+                    foreign_schema: ColumnInfo::other_schema(schema, string(r, 11)),
                     foreign_table,
                     foreign_column: string(r, 6),
                     foreign_key: string(r, 7),
@@ -298,7 +362,7 @@ impl MsEngine {
             let name = string(r, 0);
             if out.last().is_none_or(|idx| idx.name != name) {
                 out.push(IndexInfo {
-                    name: name.clone(),
+                    name,
                     schema: schema.clone(),
                     table: table.to_string(),
                     columns: Vec::new(),
@@ -326,7 +390,8 @@ impl MsEngine {
         let sql = format!(
             "SELECT kc.name, IIF(kc.type = 'PK', 'PRIMARY KEY', 'UNIQUE'), COL_NAME(ic.object_id, ic.column_id), '', '',
                 IIF(kc.type = 'PK', 'PRIMARY KEY ', 'UNIQUE ') + i.type_desc + ' ('
-                    + (SELECT STRING_AGG(QUOTENAME(COL_NAME(k.object_id, k.column_id)), ', ')
+                    + (SELECT STRING_AGG(QUOTENAME(COL_NAME(k.object_id, k.column_id))
+                            + IIF(k.is_descending_key = 1, ' DESC', ''), ', ')
                         WITHIN GROUP (ORDER BY k.key_ordinal)
                         FROM sys.index_columns k
                         WHERE k.object_id = i.object_id AND k.index_id = i.index_id AND k.is_included_column = 0)
@@ -370,7 +435,7 @@ impl MsEngine {
             let name = string(r, 0);
             if out.last().is_none_or(|c| c.name != name) {
                 out.push(ConstraintInfo {
-                    name: name.clone(),
+                    name,
                     schema: schema.clone(),
                     table: table.to_string(),
                     kind: string(r, 1),
@@ -512,12 +577,12 @@ impl MsEngine {
                 }
             }
             ObjectKind::Index => {
-                let indexes = self.list_indexes(&schema, &object.table).await?;
+                let indexes = self.index_definitions(&schema, &object.table).await?;
                 let index = indexes
-                    .iter()
+                    .into_iter()
                     .find(|i| i.name == object.name)
                     .ok_or_else(|| QueryError::message(format!("index {} not found", object.name)))?;
-                Ok(self.index_ddl(index).await?)
+                Ok(index.ddl)
             }
             ObjectKind::Constraint => {
                 let constraints = self.list_constraints(&schema, &object.table).await?;
@@ -539,7 +604,38 @@ impl MsEngine {
 
     pub async fn table_structure(self: &Arc<Self>, schema: &str, table: &str) -> Result<TableStructure, QueryError> {
         let schema = self.schema_or(schema).to_string();
-        let params: [&str; 2] = [&schema, table];
+        let columns = self.struct_columns(&schema, table).await?;
+        if columns.is_empty() {
+            return Err(QueryError::message(format!("table {table} not found")));
+        }
+        let (primary_key, mut indexes) = self.key_constraints(&schema, table).await?;
+        indexes.extend(self.plain_indexes(&schema, table).await?);
+        let foreign_keys = self.struct_foreign_keys(&schema, table).await?;
+        let checks = self
+            .rows(
+                &format!(
+                    "SELECT cc.name, cc.definition FROM sys.check_constraints cc
+                    WHERE cc.parent_object_id = {TABLE_ID} ORDER BY cc.name"
+                ),
+                &[schema.as_str(), table],
+            )
+            .await?
+            .iter()
+            .map(|r| Check { name: string(r, 0), expression: check_body(&string(r, 1)) })
+            .collect();
+        Ok(TableStructure {
+            schema,
+            name: table.to_string(),
+            columns,
+            primary_key,
+            indexes,
+            foreign_keys,
+            checks,
+            ..Default::default()
+        })
+    }
+
+    async fn struct_columns(self: &Arc<Self>, schema: &str, table: &str) -> Result<Vec<StructColumn>, QueryError> {
         let named_defaults = self
             .rows(
                 &format!(
@@ -547,14 +643,14 @@ impl MsEngine {
                     LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
                     WHERE c.object_id = {TABLE_ID}"
                 ),
-                &params,
+                &[schema, table],
             )
             .await?;
         let default_name = |column: &str| {
             named_defaults.iter().find(|r| string(r, 0) == column).map(|r| string(r, 1)).unwrap_or_default()
         };
-        let columns: Vec<StructColumn> = self
-            .ddl_columns(&schema, table)
+        let columns = self
+            .ddl_columns(schema, table)
             .await?
             .into_iter()
             .map(|col| {
@@ -576,9 +672,14 @@ impl MsEngine {
                 }
             })
             .collect();
-        if columns.is_empty() {
-            return Err(QueryError::message(format!("table {table} not found")));
-        }
+        Ok(columns)
+    }
+
+    async fn key_constraints(
+        self: &Arc<Self>,
+        schema: &str,
+        table: &str,
+    ) -> Result<(Option<PrimaryKey>, Vec<StructIndex>), QueryError> {
         let keys = self
             .rows(
                 &format!(
@@ -588,7 +689,7 @@ impl MsEngine {
                     WHERE kc.parent_object_id = {TABLE_ID} AND ic.is_included_column = 0
                     ORDER BY kc.name, ic.key_ordinal"
                 ),
-                &params,
+                &[schema, table],
             )
             .await?;
         let mut primary_key: Option<PrimaryKey> = None;
@@ -604,12 +705,17 @@ impl MsEngine {
             }
             indexes.last_mut().expect("pushed").columns.push(column);
         }
+        Ok((primary_key, indexes))
+    }
+
+    async fn plain_indexes(self: &Arc<Self>, schema: &str, table: &str) -> Result<Vec<StructIndex>, QueryError> {
         let listed = self
             .rows(
                 &format!(
                     "SELECT i.name, CAST(i.is_unique AS int), COL_NAME(ic.object_id, ic.column_id), LOWER(i.type_desc),
                         CAST(i.has_filter AS int) | IIF(EXISTS (SELECT 1 FROM sys.index_columns x
-                            WHERE x.object_id = i.object_id AND x.index_id = i.index_id AND x.is_included_column = 1), 1, 0)
+                            WHERE x.object_id = i.object_id AND x.index_id = i.index_id
+                                AND (x.is_included_column = 1 OR x.is_descending_key = 1)), 1, 0)
                     FROM sys.indexes i
                     JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
                         AND ic.is_included_column = 0
@@ -617,7 +723,7 @@ impl MsEngine {
                         AND i.type > 0 AND i.name IS NOT NULL
                     ORDER BY i.name, ic.key_ordinal"
                 ),
-                &params,
+                &[schema, table],
             )
             .await?;
         let mut plain: Vec<(IndexInfo, bool)> = Vec::new();
@@ -626,7 +732,7 @@ impl MsEngine {
             if plain.last().is_none_or(|(index, _)| index.name != name) {
                 let index = IndexInfo {
                     name,
-                    schema: schema.clone(),
+                    schema: schema.to_string(),
                     table: table.to_string(),
                     is_unique: flag(r, 1),
                     method: string(r, 3),
@@ -636,20 +742,22 @@ impl MsEngine {
             }
             plain.last_mut().expect("pushed").0.columns.push(string(r, 2));
         }
-        for (index, unusual) in plain {
-            // A filtered index, or one with INCLUDE columns, is shown as the server would write it.
+        let written = match plain.iter().any(|(_, unusual)| *unusual) {
+            true => self.index_definitions(schema, table).await?,
+            false => Vec::new(),
+        };
+        let indexes = plain.into_iter().map(|(index, unusual)| {
+            // A filtered index, one with INCLUDE columns or a descending key is shown as the server would write it.
             let definition = match unusual {
-                true => self.index_ddl(&index).await?.trim_end_matches(';').to_string(),
-                false => String::new(),
+                true => written.iter().find(|w| w.name == index.name).map(|w| w.ddl.trim_end_matches(';').to_string()),
+                false => None,
             };
-            indexes.push(StructIndex {
-                name: index.name,
-                columns: index.columns,
-                unique: index.is_unique,
-                definition,
-                ..Default::default()
-            });
-        }
+            struct_index(index, definition.unwrap_or_default())
+        });
+        Ok(indexes.collect())
+    }
+
+    async fn struct_foreign_keys(self: &Arc<Self>, schema: &str, table: &str) -> Result<Vec<ForeignKey>, QueryError> {
         let keyed = self
             .rows(
                 &format!(
@@ -662,7 +770,7 @@ impl MsEngine {
                     WHERE fk.parent_object_id = {TABLE_ID}
                     ORDER BY fk.name, fkc.constraint_column_id"
                 ),
-                &params,
+                &[schema, table],
             )
             .await?;
         let mut foreign_keys: Vec<ForeignKey> = Vec::new();
@@ -682,28 +790,7 @@ impl MsEngine {
             fk.columns.push(string(r, 1));
             fk.ref_columns.push(string(r, 4));
         }
-        let checks = self
-            .rows(
-                &format!(
-                    "SELECT cc.name, cc.definition FROM sys.check_constraints cc
-                    WHERE cc.parent_object_id = {TABLE_ID} ORDER BY cc.name"
-                ),
-                &params,
-            )
-            .await?
-            .iter()
-            .map(|r| Check { name: string(r, 0), expression: check_body(&string(r, 1)) })
-            .collect();
-        Ok(TableStructure {
-            schema,
-            name: table.to_string(),
-            columns,
-            primary_key,
-            indexes,
-            foreign_keys,
-            checks,
-            ..Default::default()
-        })
+        Ok(foreign_keys)
     }
 
     // Columns and their keys, then the indexes no constraint stands for. With `split_foreign_keys`, the foreign keys
@@ -730,11 +817,11 @@ impl MsEngine {
             .map(|c| format!("ALTER TABLE {target} ADD {c};"))
             .collect();
         let mut blocks = vec![compose_create_table(&MS, schema, table, &columns, &clauses)];
-        for index in self.list_indexes(schema, table).await? {
-            if index.is_primary || constraints.iter().any(|c| c.name == index.name) {
+        for index in self.index_definitions(schema, table).await? {
+            if index.primary || constraints.iter().any(|c| c.name == index.name) {
                 continue;
             }
-            blocks.push(self.index_ddl(&index).await?);
+            blocks.push(index.ddl);
         }
         Ok((join_ddl(&blocks), foreign_keys))
     }
@@ -764,52 +851,37 @@ impl MsEngine {
                 default: string(r, 3),
                 identity: string(r, 4),
                 generated: string(r, 5),
+                generated_virtual: false,
                 collation: string(r, 6),
             })
             .collect())
     }
 
-    // Clustered or not, with the included columns and a filtered index's WHERE.
-    async fn index_ddl(self: &Arc<Self>, index: &IndexInfo) -> Result<String, QueryError> {
-        let table = qualified_table(&MS, &index.schema, &index.table);
-        if index.is_primary {
-            return Ok(format!(
-                "ALTER TABLE {table} ADD CONSTRAINT {} PRIMARY KEY {} ({});",
-                quote_ident(&MS, &index.name),
-                index.method.to_uppercase(),
-                quote_ident_list(&MS, &index.columns)
-            ));
-        }
+    // Every index of the table as its CREATE, in one query.
+    async fn index_definitions(
+        self: &Arc<Self>,
+        schema: &str,
+        table: &str,
+    ) -> Result<Vec<IndexDefinition>, QueryError> {
         let sql = format!(
-            "SELECT COALESCE(i.filter_definition, ''),
+            "SELECT i.name, CAST(i.is_primary_key AS int), CAST(i.is_unique AS int), LOWER(i.type_desc),
+                COALESCE((SELECT STRING_AGG(QUOTENAME(COL_NAME(ic.object_id, ic.column_id))
+                        + IIF(ic.is_descending_key = 1, ' DESC', ''), ', ')
+                    WITHIN GROUP (ORDER BY ic.key_ordinal)
+                    FROM sys.index_columns ic
+                    WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.key_ordinal > 0), ''),
                 COALESCE((SELECT STRING_AGG(QUOTENAME(COL_NAME(ic.object_id, ic.column_id)), ', ')
                     WITHIN GROUP (ORDER BY ic.index_column_id)
                     FROM sys.index_columns ic
-                    WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 1), '')
+                    WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.is_included_column = 1), ''),
+                COALESCE(i.filter_definition, '')
             FROM sys.indexes i
-            WHERE i.object_id = {TABLE_ID} AND i.name = @P3"
+            WHERE i.object_id = {TABLE_ID} AND i.type > 0 AND i.name IS NOT NULL
+            ORDER BY i.name"
         );
-        let rows = self.rows(&sql, &[&index.schema, &index.table, &index.name]).await?;
-        let (filter, included) = rows.first().map(|r| (string(r, 0), string(r, 1))).unwrap_or_default();
-        // NONCLUSTERED is the default, so it goes unsaid.
-        let method = match index.method.as_str() {
-            "nonclustered" => String::new(),
-            other => format!("{} ", other.to_uppercase()),
-        };
-        let mut ddl = format!(
-            "CREATE {}{method}INDEX {} ON {table} ({})",
-            if index.is_unique { "UNIQUE " } else { "" },
-            quote_ident(&MS, &index.name),
-            quote_ident_list(&MS, &index.columns)
-        );
-        if !included.is_empty() {
-            ddl.push_str(&format!(" INCLUDE ({included})"));
-        }
-        if !filter.is_empty() {
-            ddl.push_str(&format!(" WHERE {filter}"));
-        }
-        ddl.push(';');
-        Ok(ddl)
+        let target = qualified_table(&MS, schema, table);
+        let rows = self.rows(&sql, &[schema, table]).await?;
+        Ok(index_definitions(&target, &rows))
     }
 
     // Computed and rowversion columns take no value, so a backup leaves them out.

@@ -64,6 +64,20 @@ fn a_taken_combination_is_refused_and_escape_cancels(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_bare_key_is_refused(cx: &mut TestAppContext) {
+    let _env = Env::new(cx);
+    let (dialog, cx) = dialog(cx);
+    dialog.update(cx, |dialog, cx| dialog.record("runSelection", cx));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let (recording, error) = cx.update(|_, cx| (dialog.read(cx).is_recording(), dialog.read(cx).error.clone()));
+    assert!(recording, "still listening after a bare key");
+    assert_eq!(error.as_deref(), Some("Hold Ctrl or Alt with that key, or use a function key such as F5."));
+    let run = cx.update(|_, cx| shortcuts::effective(shortcuts::find("runSelection").unwrap(), cx));
+    assert_eq!(run, Binding { key: "Enter".into(), ctrl: true, ..Default::default() });
+}
+
+#[gpui_kit::test]
 fn resetting_a_default_another_shortcut_holds_names_it(cx: &mut TestAppContext) {
     let _env = Env::new(cx);
     let (dialog, cx) = dialog(cx);

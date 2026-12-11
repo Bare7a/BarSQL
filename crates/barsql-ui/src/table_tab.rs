@@ -1,10 +1,13 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 
-use barsql_app::{EditorTab, RunEvent, TableViewRef};
+use barsql_app::{BarApp, EditorTab, RunEvent, TableEdits, TableViewRef};
 use barsql_core::schema::primary_keys;
-use barsql_core::{ColumnInfo, ConnectionConfig, Row, RowDelete, RowUpdate, TableDataRequest};
+use barsql_core::{ColumnInfo, ConnectionConfig, QueryError, RowDelete, RowUpdate, TableDataRequest};
+use futures_util::future::BoxFuture;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::input::Enter;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -36,10 +39,45 @@ const PAGE_SIZE: usize = 100;
 // The rows the applied filter lets through, once asked for. A replacing load forgets it.
 enum Total {
     Unknown,
-    // Held so the count keeps going. Dropping it, as a new filter does, drops the answer.
-    Counting { _task: Task<()> },
+    // Held so the count keeps going. Dropping it, as a new filter does, drops the answer and stops the server's count.
+    Counting { _task: Task<()>, _job: CountJob },
     Known(i64),
 }
+
+struct CountJob {
+    bar: BarApp,
+    key: String,
+    stopped: Arc<AtomicBool>,
+}
+
+impl Drop for CountJob {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.bar.cancel_query(&self.key);
+    }
+}
+
+impl CountJob {
+    // A drop before the job registers on the runtime finds nothing to cancel, so the count checks `stopped` itself.
+    fn count(&self, id: String, schema: String, table: String, filter: String) -> BoxFuture<'static, CountResult> {
+        let (bar, key, stopped) = (self.bar.clone(), self.key.clone(), self.stopped.clone());
+        Box::pin(async move {
+            if stopped.load(Ordering::SeqCst) {
+                return Err(QueryError::cancelled());
+            }
+            let mut count = bar.count_matching_as(&key, &id, &schema, &table, &filter);
+            if let Poll::Ready(counted) = std::future::poll_fn(|cx| Poll::Ready(count.as_mut().poll(cx))).await {
+                return counted;
+            }
+            if stopped.load(Ordering::SeqCst) {
+                bar.cancel_query(&key);
+            }
+            count.await
+        })
+    }
+}
+
+type CountResult = Result<i64, QueryError>;
 
 pub enum TableTabEvent {
     // Filter, sort or hidden columns changed, so the session needs saving.
@@ -66,6 +104,8 @@ pub struct TableTab {
     primary_keys: Vec<String>,
     keys: Keys,
     staging: Staging,
+    // The connection's as the staged rows loaded, which an apply must still match.
+    fingerprint: String,
     has_more: bool,
     page_rows: usize,
     total: Total,
@@ -74,8 +114,11 @@ pub struct TableTab {
     shown: bool,
     loading: Option<Task<()>>,
     applying: bool,
+    // Restored hidden: nothing is fetched until first shown.
+    deferred: bool,
     error: Option<ShownError>,
-    foreign: HashMap<String, (String, String)>,
+    // Column name -> the schema, table and column its key points at.
+    foreign: HashMap<String, (String, String, String)>,
     // By column name, as `foreign` is.
     choices: HashMap<String, Choices>,
     _subscriptions: Vec<Subscription>,
@@ -85,6 +128,17 @@ impl EventEmitter<TableTabEvent> for TableTab {}
 
 impl TableTab {
     pub fn new(tab: EditorTab, connection: ConnectionConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::new_deferred(tab, connection, window, cx);
+        this.first_shown(cx);
+        this
+    }
+
+    pub(crate) fn new_deferred(
+        tab: EditorTab,
+        connection: ConnectionConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let view = tab.table_view.unwrap_or_default();
         // A one-line SQL editor, since only code editors color their text.
         let filter = cx.new(|cx| {
@@ -117,7 +171,7 @@ impl TableTab {
                 }
                 // Emptying the filter shows every row again, like the schema search does.
                 InputEvent::Change if filter.read(cx).value().is_empty() && !this.applied_filter.is_empty() => {
-                    this.apply_filter(window, cx)
+                    this.apply_filter(cx)
                 }
                 _ => {}
             }),
@@ -128,7 +182,7 @@ impl TableTab {
                 this.filter.update(cx, |filter, cx| filter.set_placeholder(placeholder, window, cx));
             }),
         ];
-        let mut this = Self {
+        Self {
             id: tab.id,
             title: tab.title.into(),
             connection,
@@ -144,6 +198,7 @@ impl TableTab {
             primary_keys: Vec::new(),
             keys: Keys::new(&Default::default(), &[]),
             staging: Staging::default(),
+            fingerprint: String::new(),
             has_more: false,
             page_rows: 0,
             total: Total::Unknown,
@@ -152,15 +207,20 @@ impl TableTab {
             shown: false,
             loading: None,
             applying: false,
+            deferred: true,
             error: None,
             foreign: HashMap::new(),
             choices: HashMap::new(),
             _subscriptions: subscriptions,
-        };
-        // Like a query tab, so the sidebar tree fills when the app starts on a table view.
-        schema::ensure_loaded(&this.connection.id, this.connection.driver.clone(), cx);
-        this.fetch(0, true, window, cx);
-        this
+        }
+    }
+
+    pub(crate) fn first_shown(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.deferred) {
+            // Like a query tab, so the sidebar tree fills when the app starts on a table view.
+            schema::ensure_loaded(&self.connection.id, self.connection.driver.clone(), cx);
+            self.fetch(0, true, cx);
+        }
     }
 
     pub(crate) fn completion(&self) -> Entity<Completion<EditorMode>> {
@@ -179,6 +239,10 @@ impl TableTab {
     #[cfg(any(test, feature = "snapshot"))]
     pub(crate) fn idle(&self) -> bool {
         self.loaded && self.loading.is_none() && !self.applying
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        self.staging.has_pending()
     }
 
     // (edits, deletes) as the footer pills count them.
@@ -202,7 +266,7 @@ impl TableTab {
     pub(crate) fn start_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter.update(cx, |filter, cx| filter.set_value("", window, cx));
         self.applied_filter.clear();
-        self.reset(window, cx);
+        self.reset(cx);
     }
 
     pub fn stored(&self, cx: &App) -> EditorTab {
@@ -265,28 +329,29 @@ impl TableTab {
         let bar = state::bar(cx);
         let (id, schema, table) = (self.connection.id.clone(), self.schema.clone(), self.table.clone());
         let filter = self.applied_filter.trim().to_string();
-        let counted = state::spawn(cx, async move { bar.count_matching(&id, &schema, &table, &filter).await });
+        let job = CountJob { bar, key: format!("{}:count", self.id), stopped: Arc::default() };
+        let counted = state::spawn(cx, job.count(id, schema, table, filter));
         let task = cx.spawn(async move |this, cx| {
             let counted = counted.await;
             let _ = this.update(cx, |this, cx| {
                 this.total = match counted {
                     Some(Ok(total)) => Total::Known(total),
-                    Some(Err(error)) => {
+                    Some(Err(error)) if !error.cancelled => {
                         toast::error_in(t(cx, "errors.countFailed"), error.message, cx);
                         Total::Unknown
                     }
-                    None => Total::Unknown,
+                    _ => Total::Unknown,
                 };
                 cx.notify();
             });
         });
-        self.total = Total::Counting { _task: task };
+        self.total = Total::Counting { _task: task, _job: job };
         cx.notify();
     }
 
     // Called when the schema tree renames the table or changes its columns or rows. Staged edits no longer
     // fit, so start over.
-    pub fn table_changed(&mut self, renamed: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn table_changed(&mut self, renamed: Option<String>, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(table) = renamed {
             if self.title.as_ref() == self.table {
                 self.title = table.clone().into();
@@ -294,19 +359,21 @@ impl TableTab {
             self.table = table;
             cx.emit(TableTabEvent::Edited);
         }
-        self.reset(window, cx);
+        self.reset(cx);
     }
 
-    // Takes edits like name, colour, read-only or asking before changes. A changed driver is ignored, as in a
-    // query tab. Turning read-only drops staged edits, which could no longer be applied.
+    // Takes edits like name, colour or asking before changes. A changed driver is ignored, as in a query tab. A
+    // change to how it connects, read-only included, drops staged edits and reloads, since the rows may be elsewhere.
     pub fn set_connection(&mut self, connection: ConnectionConfig, cx: &mut Context<Self>) {
         if connection.driver != self.connection.driver {
             return;
         }
-        if connection.read_only {
-            self.staging.clear();
-        }
+        let moved = connection.fingerprint() != self.connection.fingerprint();
         self.connection = connection;
+        if moved {
+            self.staging.clear();
+            self.fetch(0, true, cx);
+        }
         self.sync_overlay(cx);
     }
 
@@ -314,13 +381,21 @@ impl TableTab {
     pub fn show_filter(&mut self, filter: String, window: &mut Window, cx: &mut Context<Self>) {
         self.filter.update(cx, |state, cx| state.set_value(filter.clone(), window, cx));
         self.applied_filter = filter;
-        self.staging.clear();
-        self.fetch(0, true, window, cx);
+        self.fetch(0, true, cx);
         cx.emit(TableTabEvent::Edited);
     }
 
     fn editable(&self) -> bool {
         !self.connection.read_only && !self.primary_keys.is_empty()
+    }
+
+    // Nothing stages while an apply is out, since its success clears what was staged.
+    fn stageable(&self) -> bool {
+        self.editable() && !self.applying
+    }
+
+    fn rekey(&mut self, cx: &App) {
+        self.keys = Keys::new(self.grid.read(cx).set(), &self.primary_keys);
     }
 
     // The catalog's word on each column, which comes with every page: its primary key, where its foreign key leads,
@@ -330,7 +405,10 @@ impl TableTab {
         self.foreign = catalog
             .iter()
             .filter(|c| c.is_foreign && !c.foreign_table.is_empty())
-            .map(|c| (c.name.clone(), (c.foreign_table.clone(), c.foreign_column.clone())))
+            .map(|c| {
+                let schema = c.foreign_schema_in(&self.schema).to_string();
+                (c.name.clone(), (schema, c.foreign_table.clone(), c.foreign_column.clone()))
+            })
             .collect();
         self.choices = catalog
             .iter()
@@ -354,7 +432,11 @@ impl TableTab {
     }
 
     // A replacing load empties the grid only once the new rows start to arrive.
-    fn fetch(&mut self, offset: usize, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn fetch(&mut self, offset: usize, replace: bool, cx: &mut Context<Self>) {
+        // Its first load reads the filter and sort as they are by then.
+        if self.deferred {
+            return;
+        }
         self.error = None;
         self.replace = replace;
         // A new filter, a refresh or applied edits may change how many rows there are.
@@ -364,9 +446,12 @@ impl TableTab {
         self.page_rows = 0;
         self.grid.update(cx, |grid, _| grid.set_loading(true));
         let bar = state::bar(cx);
+        if !self.staging.has_pending() {
+            self.fingerprint = bar.connection_fingerprint(&self.connection.id).unwrap_or_default();
+        }
         let (connection, tab, request) = (self.connection.id.clone(), self.id.clone(), self.request(offset));
         let start = state::spawn(cx, async move { bar.query_table_stream(&connection, &tab, request).await });
-        self.loading = Some(cx.spawn_in(window, async move |this, cx| {
+        self.loading = Some(cx.spawn(async move |this, cx| {
             match start.await {
                 Some(Ok(handle)) => {
                     while let Ok(event) = handle.events.recv().await {
@@ -403,12 +488,16 @@ impl TableTab {
                 }
                 self.loaded = true;
                 self.take_catalog(&catalog);
+                self.rekey(cx);
                 self.sync_overlay(cx);
             }
+            // Keys follow the rows the grid shows, so an edit made while a page loads stages under its own row.
             RunEvent::Rows { chunk, .. } => {
                 self.page_rows += chunk.rows();
                 self.shown |= chunk.rows() > 0;
                 self.grid.update(cx, |grid, cx| grid.push(chunk, cx));
+                self.rekey(cx);
+                self.sync_overlay(cx);
             }
             RunEvent::Result(result) => {
                 if let Some(error) = result.error {
@@ -428,7 +517,7 @@ impl TableTab {
         self.shown |= self.loaded;
         self.applying = false;
         self.has_more = self.page_rows >= PAGE_SIZE;
-        self.keys = Keys::new(self.grid.read(cx).set(), &self.primary_keys);
+        self.rekey(cx);
         self.grid.update(cx, |grid, cx| {
             grid.set_table_name(Some(self.table.clone()));
             grid.set_loading(false);
@@ -458,8 +547,11 @@ impl TableTab {
         let deleted = self.staging.pending.deletes.iter().filter_map(|key| self.keys.row_of(key)).collect();
         let sorted = self.order_by.clone().or_else(|| self.primary_keys.first().cloned());
         let sort = sorted.and_then(|name| column_ix(&name)).or((!set.columns.is_empty()).then_some(0));
-        let foreign =
-            self.foreign.iter().filter_map(|(column, (table, _))| Some((column_ix(column)?, table.clone()))).collect();
+        let foreign = self
+            .foreign
+            .iter()
+            .filter_map(|(column, (_, table, _))| Some((column_ix(column)?, table.clone())))
+            .collect();
         let primary = self.primary_keys.iter().filter_map(|name| column_ix(name)).collect();
         let choices =
             self.choices.iter().filter_map(|(column, choices)| Some((column_ix(column)?, choices.clone()))).collect();
@@ -470,41 +562,48 @@ impl TableTab {
             foreign,
             primary,
             choices,
-            editable: self.editable(),
+            editable: self.stageable(),
             ..Default::default()
         };
         self.grid.update(cx, |grid, cx| grid.set_overlay(overlay, cx));
         cx.notify();
     }
 
-    fn apply_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    // Staged edits are keyed by primary key, so they outlast a new filter or sort as they do a refresh.
+    fn apply_filter(&mut self, cx: &mut Context<Self>) {
         self.applied_filter = self.filter.read(cx).value().to_string();
-        self.staging.clear();
-        self.fetch(0, true, window, cx);
+        self.fetch(0, true, cx);
         cx.emit(TableTabEvent::Edited);
     }
 
-    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.loading.is_none() && !self.applying {
-            self.fetch(0, true, window, cx);
+            self.fetch(0, true, cx);
         }
     }
 
-    fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.staging.clear();
-        self.fetch(0, true, window, cx);
+    // Rows changed outside the tab, as by an import. Unlike Refresh it restarts a load under way, which may predate them.
+    pub fn rows_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.applying {
+            self.fetch(0, true, cx);
+        }
     }
 
-    fn load_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.loading.is_some() || !self.has_more || self.staging.has_pending() {
+    fn reset(&mut self, cx: &mut Context<Self>) {
+        self.staging.clear();
+        self.fetch(0, true, cx);
+    }
+
+    fn load_more(&mut self, cx: &mut Context<Self>) {
+        if self.loading.is_some() || !self.has_more {
             return;
         }
         let offset = self.grid.read(cx).set().rows();
-        self.fetch(offset, false, window, cx);
+        self.fetch(offset, false, cx);
     }
 
-    // From the header menu. `None` goes back to the primary key's order. Staged changes are dropped, as with sort_by.
-    fn sort_to(&mut self, sort: Option<(usize, bool)>, window: &mut Window, cx: &mut Context<Self>) {
+    // From the header menu. `None` goes back to the primary key's order.
+    fn sort_to(&mut self, sort: Option<(usize, bool)>, cx: &mut Context<Self>) {
         let order_by = match sort {
             Some((column, _)) => match self.grid.read(cx).set().columns.get(column) {
                 Some(meta) => Some(meta.name.clone()),
@@ -514,8 +613,7 @@ impl TableTab {
         };
         self.order_by = order_by;
         self.order_desc = sort.is_some_and(|(_, desc)| desc);
-        self.staging.clear();
-        self.fetch(0, true, window, cx);
+        self.fetch(0, true, cx);
         cx.emit(TableTabEvent::Edited);
     }
 
@@ -527,7 +625,7 @@ impl TableTab {
         let current = self.applied_filter.trim();
         let filter = if current.is_empty() {
             condition
-        } else if current.to_ascii_lowercase().contains(" or ") {
+        } else if has_or(current) {
             format!("({current}) AND {condition}")
         } else {
             format!("{current} AND {condition}")
@@ -535,14 +633,13 @@ impl TableTab {
         self.show_filter(filter, window, cx);
     }
 
-    // Same column flips direction. A new column starts ascending, and staged changes are dropped.
-    pub(crate) fn sort_by(&mut self, column: usize, window: &mut Window, cx: &mut Context<Self>) {
+    // Same column flips direction. A new column starts ascending.
+    pub(crate) fn sort_by(&mut self, column: usize, _: &mut Window, cx: &mut Context<Self>) {
         let Some(name) = self.grid.read(cx).set().columns.get(column).map(|c| c.name.clone()) else { return };
         let current = self.order_by.clone().or_else(|| self.primary_keys.first().cloned());
         self.order_desc = current.as_deref() == Some(name.as_str()) && !self.order_desc;
         self.order_by = Some(name);
-        self.staging.clear();
-        self.fetch(0, true, window, cx);
+        self.fetch(0, true, cx);
         cx.emit(TableTabEvent::Edited);
     }
 
@@ -554,7 +651,7 @@ impl TableTab {
     }
 
     fn grid_event(&mut self, grid: &Entity<Grid>, event: &GridEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let editable = self.editable();
+        let editable = self.stageable();
         match event {
             GridEvent::EditCell { row, column, value } if editable => {
                 let outcome = self.staging.edit_cell(grid.read(cx).set(), &self.keys, *row, *column, value.clone());
@@ -572,21 +669,21 @@ impl TableTab {
                 let outcome = self.staging.toggle_deletes(&self.keys, rows);
                 self.staged(outcome, cx);
             }
-            GridEvent::SortTo(sort) => self.sort_to(*sort, window, cx),
+            GridEvent::SortTo(sort) => self.sort_to(*sort, cx),
             GridEvent::FilterBy { row, column } => self.filter_by(*row, *column, window, cx),
-            GridEvent::Undo => {
+            GridEvent::Undo if editable => {
                 if self.staging.undo() {
                     self.sync_overlay(cx);
                 }
             }
-            GridEvent::Redo => {
+            GridEvent::Redo if editable => {
                 if self.staging.redo() {
                     self.sync_overlay(cx);
                 }
             }
             GridEvent::Apply => self.apply(window, cx),
-            GridEvent::Refresh => self.refresh(window, cx),
-            GridEvent::LoadMore => self.load_more(window, cx),
+            GridEvent::Refresh => self.refresh(cx),
+            GridEvent::LoadMore => self.load_more(cx),
             GridEvent::SortRequested(column) => self.sort_by(*column, window, cx),
             GridEvent::OpenForeignKey { row, column } => self.open_foreign_key(*row, *column, window, cx),
             GridEvent::ViewCell { row, column } => {
@@ -601,10 +698,7 @@ impl TableTab {
                 let meta = &state.set().columns[*column];
                 let (name, type_name) = (meta.name.clone(), meta.type_name.clone());
                 let value = state.shown(*row, *column).display().map(str::to_string);
-                let (grid, row, column) = (grid.downgrade(), *row, *column);
-                let on_save: cell_viewer::OnSave = Rc::new(move |value, _, cx| {
-                    grid.update(cx, |_, cx| cx.emit(GridEvent::EditCell { row, column, value })).ok();
-                });
+                let on_save = viewer_save(grid, *row, *column, cx);
                 cell_viewer::open_editor(name, type_name, value, on_save, window, cx);
             }
             GridEvent::Export => {
@@ -622,9 +716,8 @@ impl TableTab {
     fn open_foreign_key(&mut self, row: usize, column: usize, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.grid.read(cx);
         let Some(name) = state.set().columns.get(column).map(|c| c.name.clone()) else { return };
-        let Some((table, target)) = self.foreign.get(&name).cloned() else { return };
+        let Some((schema, table, target)) = self.foreign.get(&name).cloned() else { return };
         let value = OwnedCell::new(state.shown(row, column));
-        let schema = self.schema.clone();
         let filter = referenced_row(&self.connection, &schema, &table, &target, value, cx);
         cx.spawn_in(window, async move |this, cx| {
             let filter = filter.await;
@@ -653,8 +746,7 @@ impl TableTab {
         });
     }
 
-    // Deletes first, then edits of rows not deleted. Reload either way since part of a failed batch may
-    // have landed, and re-applying what's still staged is safe.
+    // Deletes and edits of rows not deleted, in one transaction: a failure lands none of them and leaves them staged.
     fn apply_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.editable() || !self.staging.has_pending() || self.applying || self.loading.is_some() {
             return;
@@ -662,7 +754,6 @@ impl TableTab {
         self.applying = true;
         let pending = self.staging.pending.clone();
         let (schema, table) = (self.schema.clone(), self.table.clone());
-        let deletes: Vec<Row> = pending.deletes.iter().map(|key| key_row(key)).collect();
         let updates: Vec<RowUpdate> = pending
             .edits
             .iter()
@@ -674,46 +765,40 @@ impl TableTab {
                 changes: changes_row(changes),
             })
             .collect();
+        let primary_keys = pending.deletes.iter().map(|key| key_row(key)).collect();
+        let delete = RowDelete { schema, table, primary_keys };
+        let edits = TableEdits { delete, updates, fingerprint: self.fingerprint.clone() };
         let bar = state::bar(cx);
         let connection = self.connection.id.clone();
-        let work = state::spawn(cx, async move {
-            let mut missing = 0;
-            if !deletes.is_empty() {
-                let keys = deletes.len() as i64;
-                let delete = RowDelete { schema, table, primary_keys: deletes };
-                match bar.delete_rows(&connection, &delete).await {
-                    (_, Some(error)) => return Err(error),
-                    (deleted, None) => missing = (keys - deleted).max(0),
-                }
-            }
-            bar.update_rows(&connection, &updates).await.map(|()| missing)
-        });
+        let work = state::spawn(cx, async move { bar.apply_table_edits(&connection, &edits).await });
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             this.update_in(cx, |this, window, cx| {
+                this.applying = false;
                 match result {
-                    Some(Ok(missing)) => {
+                    Some(Ok(applied)) => {
                         this.staging.clear();
-                        if missing > 0 {
-                            toast::info(t_count(cx, "tableView.deletesNotFound", missing, &[]), cx);
+                        if applied.not_found > 0 {
+                            toast::info(t_count(cx, "tableView.deletesNotFound", applied.not_found, &[]), cx);
                         }
+                        let filter = this.applied_filter.clone();
+                        this.filter.update(cx, |state, cx| state.set_value(filter, window, cx));
+                        this.fetch(0, true, cx);
+                        this.applying = true;
                     }
                     Some(Err(error)) => dialogs::alert(t(cx, "errors.generic"), error.message.into(), window, cx),
                     None => {}
                 }
-                let filter = this.applied_filter.clone();
-                this.filter.update(cx, |state, cx| state.set_value(filter, window, cx));
-                this.fetch(0, true, window, cx);
-                this.applying = true;
+                this.sync_overlay(cx);
             })
             .ok();
         })
         .detach();
-        cx.notify();
+        self.sync_overlay(cx);
     }
 
     fn delete_focused(&mut self, cx: &mut Context<Self>) {
-        if !self.editable() {
+        if !self.stageable() {
             return;
         }
         if let Some(row) = self.grid.read(cx).focused_row().map(|row| row.row) {
@@ -738,9 +823,9 @@ impl TableTab {
                     .min_w_0()
                     .debug_selector(|| "table-filter".into())
                     // Any Enter applies the filter here. Left to the editor, the key would also type a newline.
-                    .capture_action(cx.listener(|this, _: &Enter, window, cx| {
+                    .capture_action(cx.listener(|this, _: &Enter, _, cx| {
                         cx.stop_propagation();
-                        this.apply_filter(window, cx);
+                        this.apply_filter(cx);
                     }))
                     .child(
                         form::filter_editor(&self.filter, Icon::new(Lucide::Funnel), window, cx)
@@ -755,7 +840,7 @@ impl TableTab {
                     .debug_selector(|| "table-apply-filter".into())
                     .tooltip(t(cx, "tableView.applyFilter"))
                     .disabled(self.loading.is_some())
-                    .on_click(cx.listener(|this, _, window, cx| this.apply_filter(window, cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.apply_filter(cx))),
             )
     }
 
@@ -800,7 +885,7 @@ impl TableTab {
                             .debug_selector(|| "table-reset".into())
                             .tool_label(t(cx, "structure.revert"))
                             .disabled(!pending || busy)
-                            .on_click(cx.listener(|this, _, window, cx| this.reset(window, cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
                     )
                     .child(
                         Button::new("table-apply")
@@ -841,7 +926,7 @@ impl TableTab {
                             .tool_icon(Icon::new(Lucide::RefreshCw), ICON_SM)
                             .tooltip(t(cx, "tableView.refresh"))
                             .disabled(busy)
-                            .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                     )
                     .when(!read_only, |el| {
                         el.child(
@@ -872,12 +957,8 @@ impl TableTab {
             self.table.clone(),
             window,
             cx,
-            move |window, cx| {
-                this.update(cx, |this, cx| {
-                    this.staging.clear();
-                    this.fetch(0, true, window, cx);
-                })
-                .ok();
+            move |_, cx| {
+                this.update(cx, |this, cx| this.fetch(0, true, cx)).ok();
             },
         );
     }
@@ -942,6 +1023,26 @@ impl Render for TableTab {
             .child(div().flex_1().min_h_0().child(self.body(cx)))
             .child(self.footer(cx))
     }
+}
+
+// An OR anywhere, even in a string, since extra parentheses cost nothing. MySQL reads || as OR.
+fn has_or(filter: &str) -> bool {
+    filter.contains("||")
+        || filter.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word.eq_ignore_ascii_case("or"))
+}
+
+// Saves by row index, so it does nothing once a reload has swapped the rows out.
+fn viewer_save(grid: &Entity<Grid>, row: usize, column: usize, cx: &App) -> cell_viewer::OnSave {
+    let generation = grid.read(cx).generation();
+    let grid = grid.downgrade();
+    Rc::new(move |value, _, cx| {
+        grid.update(cx, |grid, cx| {
+            if grid.generation() == generation {
+                cx.emit(GridEvent::EditCell { row, column, value });
+            }
+        })
+        .ok();
+    })
 }
 
 // The filter that finds the row `value` points at in `table`, by its `column`. SQLite leaves the column empty for a

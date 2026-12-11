@@ -44,6 +44,7 @@ fn setup() -> Setup {
     let seed = "CREATE TABLE orders AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500) \
                 SELECT i AS id, 'order ' || i AS label FROM n";
     runtime.block_on(app.execute_query(&shared.id, seed)).unwrap();
+    app.flush_history().unwrap();
     let mcp = BarApp::open_for_mcp(&data, runtime.handle().clone()).unwrap();
     let (replies_tx, replies) = mpsc::channel();
     let server = Arc::new(Server::new(mcp, data.join("mcp.log"), replies_tx));
@@ -176,6 +177,64 @@ fn protocol_mistakes_get_json_rpc_errors() {
 }
 
 #[test]
+fn batches_and_malformed_messages_are_answered() {
+    let s = setup();
+    let ping = |id: i64| json!({ "jsonrpc": "2.0", "id": id, "method": "ping" });
+    s.send(json!([ping(1), ping(2)]));
+    let mut ids = [s.next()["id"].clone(), s.next()["id"].clone()];
+    ids.sort_by_key(|id| id.as_i64());
+    assert_eq!(ids, [json!(1), json!(2)]);
+    s.send(json!([]));
+    assert_eq!(s.next()["error"]["code"], -32600);
+    s.send(json!({ "jsonrpc": "2.0", "id": 3, "method": 7 }));
+    let reply = s.next();
+    assert_eq!((reply["id"].clone(), reply["error"]["code"].clone()), (json!(3), json!(-32600)));
+    s.send(json!({ "jsonrpc": "2.0", "id": 4 }));
+    assert_eq!(s.next()["error"]["code"], -32600);
+    // An answer to no question of ours stays unanswered.
+    s.send(json!({ "jsonrpc": "2.0", "id": "barsql-99", "result": {} }));
+    assert_eq!(s.request(5, "ping", json!({}))["result"], json!({}));
+}
+
+#[test]
+fn long_table_lists_and_plans_are_cut() {
+    let s = setup();
+    let name = |i: usize| format!("table_{i:04}_with_a_name_long_enough_to_fill_the_answer");
+    let script: String = (0..1_500).map(|i| format!("CREATE TABLE {} (x INTEGER);\n", name(i))).collect();
+    s.runtime.block_on(s.app.execute_query(&s.shared.id, &script)).unwrap();
+    for args in [json!({ "connection": s.shared.id }), json!({ "connection": s.shared.id, "schema": "main" })] {
+        let (text, failed) = s.call("list_tables", args);
+        assert!(!failed && text.len() <= super::MAX_RESULT_BYTES + 1_000, "{} bytes", text.len());
+        let answer: Value = serde_json::from_str(&text).unwrap();
+        assert!(answer["note"].as_str().unwrap().contains("of 1501 tables"), "{}", answer["note"]);
+    }
+
+    let leaf = |i: usize| barsql_sql::PlanNode { label: format!("SCAN {}", name(i)), ..Default::default() };
+    let root =
+        barsql_sql::PlanNode { label: "UNION".into(), children: (0..3_000).map(leaf).collect(), ..Default::default() };
+    let plan = super::plan_json(&barsql_sql::QueryPlan { nodes: vec![root], ..Default::default() });
+    assert!(plan.to_string().len() <= super::MAX_RESULT_BYTES + 1_000);
+    let kept = plan["nodes"][0]["children"].as_array().unwrap();
+    assert_eq!(kept[0]["label"], format!("SCAN {}", name(0)));
+    let note = format!("Only the first {} of 3001 plan nodes are shown.", kept.len() + 1);
+    assert_eq!(plan["note"], note);
+    let small = barsql_sql::QueryPlan { nodes: vec![leaf(1)], ..Default::default() };
+    assert!(super::plan_json(&small).get("note").is_none());
+}
+
+#[test]
+fn queries_dont_reveal_the_sqlite_files_path() {
+    let s = setup();
+    for sql in ["PRAGMA database_list", "SELECT name, file FROM pragma_database_list"] {
+        let answer = s.rows(sql);
+        let row = answer["rows"][0].as_array().unwrap();
+        assert_eq!(row[row.len() - 1], "shop.db", "{answer}");
+        let folder = s.dir.path().file_name().unwrap().to_string_lossy();
+        assert!(!answer.to_string().contains(&*folder), "{answer}");
+    }
+}
+
+#[test]
 fn only_shared_connections_are_listed_and_without_secrets() {
     let s = setup();
     let (text, failed) = s.call("list_connections", json!({}));
@@ -235,6 +294,37 @@ fn schema_tools_describe_what_is_there() {
     let (text, failed) =
         s.call("explain_query", json!({ "connection": id, "sql": "SELECT * FROM orders WHERE id = 3" }));
     assert!(!failed && serde_json::from_str::<Value>(&text).unwrap()["nodes"].is_array(), "{text}");
+}
+
+#[test]
+fn run_query_answers_an_explain_with_its_plan() {
+    let s = setup();
+    let answer = s.rows("EXPLAIN QUERY PLAN SELECT * FROM orders WHERE id = 3");
+    assert!(answer["nodes"].as_array().is_some_and(|nodes| !nodes.is_empty()), "{answer}");
+}
+
+#[tokio::test]
+async fn a_late_explain_is_cancelled_on_the_server_before_its_dropped() {
+    let cancel = barsql_db::Cancel::new();
+    let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hit = reached.clone();
+    let work = async {
+        let _server = cancel.on_server(move || hit.store(true, std::sync::atomic::Ordering::SeqCst));
+        cancel.cancelled().await;
+    };
+    assert!(super::stop_after(Duration::from_millis(20), work, || cancel.cancel()).await.is_none());
+    assert!(reached.load(std::sync::atomic::Ordering::SeqCst), "the server never heard the cancel");
+}
+
+#[test]
+fn a_change_too_long_to_show_is_refused_without_asking() {
+    let s = setup();
+    s.allow_changes(true);
+    s.request(9, "initialize", json!({ "protocolVersion": "2025-11-25", "capabilities": { "elicitation": {} } }));
+    let sql = format!("UPDATE orders SET label = '{}' WHERE id = 1", "x".repeat(super::MAX_CONFIRM_CHARS));
+    let (text, failed) = s.change(json!({ "sql": sql }));
+    assert!(failed && text.contains("too long to show"), "{text}");
+    assert_eq!(s.rows("SELECT count(*) FROM orders WHERE label = 'order 1'")["rows"], json!([[1]]));
 }
 
 #[test]

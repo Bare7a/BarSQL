@@ -5445,6 +5445,12 @@
         {
           "Value": "",
           "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         },
         {
           "Value": "",
@@ -5516,6 +5522,12 @@
       [
         {
           "Value": " \tb\t",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -5950,6 +5962,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "é\\.\\.",
           "Quoted": false
         },
@@ -6033,6 +6051,12 @@
       [
         {
           "Value": "é\"\"a ",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -6636,6 +6660,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\\.b",
           "Quoted": false
         }
@@ -6953,6 +6983,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "bé",
           "Quoted": false
         }
@@ -7079,6 +7115,12 @@
       [
         {
           "Value": "\t\t\"\r \t",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -7559,6 +7601,12 @@
         {
           "Value": "",
           "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         },
         {
           "Value": "",
@@ -7985,6 +8033,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\"",
           "Quoted": true
         }
@@ -8202,6 +8256,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\r\t\"",
           "Quoted": false
         }
@@ -8267,6 +8327,12 @@
     "comma": ",",
     "trim": true,
     "records": [
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
       [
         {
           "Value": "",
@@ -8398,6 +8464,12 @@
         {
           "Value": "",
           "Quoted": true
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         }
       ],
       [
@@ -9031,6 +9103,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "a\r\\.",
           "Quoted": false
         },
@@ -9061,6 +9139,12 @@
       [
         {
           "Value": "é",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -9330,6 +9414,12 @@
         {
           "Value": "",
           "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         },
         {
           "Value": "",
@@ -9467,6 +9557,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "é",
           "Quoted": false
         },
@@ -9585,6 +9681,12 @@
       [
         {
           "Value": "é\\.",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -9814,6 +9916,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\\.\"é",
           "Quoted": false
         }
@@ -9888,6 +9996,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "a\t\r ",
           "Quoted": false
         },
@@ -9912,6 +10026,12 @@
       [
         {
           "Value": "\\.",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -9967,6 +10087,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\r\r\"",
           "Quoted": false
         }
@@ -9991,6 +10117,12 @@
       [
         {
           "Value": "é \r\\.\r\"\"\"\\.\taa\"",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -10104,6 +10236,12 @@
       [
         {
           "Value": "bé",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -10308,6 +10446,12 @@
       [
         {
           "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": true
         },
         {
@@ -10357,6 +10501,12 @@
       [
         {
           "Value": " \"",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -10531,6 +10681,12 @@
     "comma": ",",
     "trim": true,
     "records": [
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
       [
         {
           "Value": "",
@@ -10868,6 +11024,12 @@
         {
           "Value": "\"",
           "Quoted": true
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         }
       ],
       [
@@ -11495,6 +11657,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\t",
           "Quoted": false
         },
@@ -11636,6 +11804,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "éaa a\"\"\"",
           "Quoted": false
         }
@@ -11725,6 +11899,18 @@
       [
         {
           "Value": "é",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -11937,6 +12123,18 @@
         {
           "Value": "\"\\.\"b\té",
           "Quoted": true
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         }
       ],
       [
@@ -12332,6 +12530,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "a  ",
           "Quoted": false
         }
@@ -12624,6 +12828,12 @@
         {
           "Value": "",
           "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         },
         {
           "Value": "\r\"\"é\r",
@@ -12778,6 +12988,12 @@
       [
         {
           "Value": "é\r\\.",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -12996,6 +13212,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "bé\\.",
           "Quoted": false
         }
@@ -13049,6 +13271,12 @@
       [
         {
           "Value": "\té",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -13514,6 +13742,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "é\ra",
           "Quoted": false
         }
@@ -13534,6 +13768,12 @@
       [
         {
           "Value": "\r\r\"\"",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -13676,6 +13916,24 @@
       [
         {
           "Value": "a\"",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -14957,6 +15215,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "b\\.\\.",
           "Quoted": false
         },
@@ -15102,6 +15366,12 @@
       [
         {
           "Value": "é \\.aé\\.b a",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -15432,6 +15702,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\tb \t",
           "Quoted": false
         }
@@ -15647,6 +15923,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "aaa\n\n\\.\"\r\n\"é",
           "Quoted": true
         }
@@ -15705,6 +15987,12 @@
       [
         {
           "Value": "\\.\té\t",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -16016,6 +16304,12 @@
         },
         {
           "Value": "\r",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -16541,6 +16835,12 @@
         {
           "Value": "",
           "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         },
         {
           "Value": "\"\r\n\\.\"\\.\\.",
@@ -16923,6 +17223,24 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\t\ta\"é\r",
           "Quoted": true
         }
@@ -16934,6 +17252,12 @@
     "comma": ",",
     "trim": true,
     "records": [
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
       [
         {
           "Value": "",
@@ -16974,6 +17298,18 @@
       [
         {
           "Value": "ba\"\"",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -17081,6 +17417,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\ta",
           "Quoted": false
         },
@@ -17183,6 +17525,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "b  ",
           "Quoted": false
         }
@@ -17278,6 +17626,12 @@
         },
         {
           "Value": "bé\"",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -17597,6 +17951,12 @@
       [
         {
           "Value": "ab\ré\r\\.",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -17924,6 +18284,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "bb",
           "Quoted": false
         }
@@ -17970,6 +18336,12 @@
       [
         {
           "Value": " \"",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -18149,6 +18521,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "é\r\"",
           "Quoted": false
         }
@@ -18204,6 +18582,12 @@
           "Value": "\t",
           "Quoted": false
         },
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
         {
           "Value": "",
           "Quoted": false
@@ -18388,6 +18772,12 @@
       [
         {
           "Value": "b\\.éa\r",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -18868,6 +19258,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\"\ta\n\t\na\t\n\n b",
           "Quoted": true
         }
@@ -18882,6 +19278,12 @@
       [
         {
           "Value": "é\"b",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -19961,6 +20363,12 @@
           "Value": "",
           "Quoted": false
         }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
       ]
     ]
   },
@@ -20577,6 +20985,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\\.",
           "Quoted": false
         }
@@ -20586,6 +21000,12 @@
           "Value": "",
           "Quoted": false
         },
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
         {
           "Value": "",
           "Quoted": false
@@ -20943,6 +21363,12 @@
         {
           "Value": "",
           "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         },
         {
           "Value": "",
@@ -21116,6 +21542,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": " ",
           "Quoted": false
         }
@@ -21168,6 +21600,12 @@
         {
           "Value": "",
           "Quoted": true
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         }
       ],
       [
@@ -21551,6 +21989,12 @@
       [
         {
           "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": true
         }
       ],
@@ -21575,7 +22019,19 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\r",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -21672,6 +22128,12 @@
         {
           "Value": " \taa \nb\",\t",
           "Quoted": true
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         }
       ],
       [
@@ -21796,6 +22258,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\" \t\\.b\n \"",
           "Quoted": true
         }
@@ -21850,6 +22318,12 @@
       [
         {
           "Value": "a\t\"",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -22150,6 +22624,12 @@
       [
         {
           "Value": "\r\"",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -22507,6 +22987,18 @@
       [
         {
           "Value": "\\.",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -23168,6 +23660,18 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "é\" \\.",
           "Quoted": false
         }
@@ -23626,6 +24130,18 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "b\\.\\.\"\"\"\t",
           "Quoted": false
         },
@@ -23669,6 +24185,12 @@
       [
         {
           "Value": "\\.é",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -24108,6 +24630,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\r\"a\"b\nba",
           "Quoted": true
         }
@@ -24318,7 +24846,25 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "éb\ra",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -24374,6 +24920,12 @@
       [
         {
           "Value": "\\.",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -24778,6 +25330,12 @@
         {
           "Value": "",
           "Quoted": true
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         }
       ],
       [
@@ -25553,6 +26111,12 @@
         {
           "Value": "\"\r",
           "Quoted": true
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         }
       ],
       [
@@ -26419,6 +26983,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "é",
           "Quoted": false
         }
@@ -26742,6 +27312,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\"\"\"\n\\.\n",
           "Quoted": true
         }
@@ -26955,6 +27531,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "a",
           "Quoted": false
         }
@@ -27004,6 +27586,12 @@
       [
         {
           "Value": "b\t\"\\.\"\"",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -27143,6 +27731,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\\.\\.",
           "Quoted": false
         }
@@ -27189,6 +27783,18 @@
       [
         {
           "Value": "b\t\\.",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -27576,6 +28182,12 @@
       [
         {
           "Value": "é",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -28346,6 +28958,12 @@
       [
         {
           "Value": "\\.b",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -29158,6 +29776,12 @@
         {
           "Value": "",
           "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         },
         {
           "Value": "",
@@ -29275,6 +29899,12 @@
       [
         {
           "Value": "a ",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -29454,6 +30084,18 @@
       [
         {
           "Value": "\r\t",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -29715,6 +30357,30 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\\.\r \t",
           "Quoted": true
         }
@@ -29917,6 +30583,12 @@
         {
           "Value": "",
           "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         },
         {
           "Value": "",
@@ -30049,6 +30721,12 @@
       [
         {
           "Value": "a\ré",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -30193,6 +30871,12 @@
         },
         {
           "Value": "a\"\"",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -30607,6 +31291,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "b\"\r\"\"é",
           "Quoted": false
         }
@@ -30730,6 +31420,18 @@
         {
           "Value": "",
           "Quoted": true
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         }
       ],
       [
@@ -30937,6 +31639,12 @@
       [
         {
           "Value": "é\ra",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -31153,6 +31861,12 @@
           "Value": "",
           "Quoted": false
         }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
       ]
     ]
   },
@@ -31268,6 +31982,12 @@
       [
         {
           "Value": "\\.",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -31398,6 +32118,12 @@
       [
         {
           "Value": "a",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -32009,6 +32735,18 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "b",
           "Quoted": false
         }
@@ -32126,6 +32864,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\té",
           "Quoted": false
         }
@@ -32210,6 +32954,12 @@
       [
         {
           "Value": "bb\tba ",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -32373,6 +33123,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "é",
           "Quoted": false
         }
@@ -32497,6 +33253,12 @@
       [
         {
           "Value": "ab",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -32708,6 +33470,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "ab",
           "Quoted": false
         },
@@ -32779,6 +33547,12 @@
       [
         {
           "Value": "é",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -33412,6 +34186,12 @@
         {
           "Value": "",
           "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         },
         {
           "Value": "\r",
@@ -33493,6 +34273,12 @@
         {
           "Value": "",
           "Quoted": true
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         }
       ],
       [
@@ -33611,6 +34397,12 @@
       [
         {
           "Value": "\\.\t\r b\"\"",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -33747,6 +34539,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "é",
           "Quoted": false
         }
@@ -33774,6 +34572,12 @@
       [
         {
           "Value": "b\r",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -34075,6 +34879,12 @@
       [
         {
           "Value": "\\.aa\" ",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -34553,6 +35363,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\\.",
           "Quoted": false
         }
@@ -34572,6 +35388,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\\.",
           "Quoted": false
         }
@@ -34579,6 +35401,12 @@
       [
         {
           "Value": "\\.\"\"a",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -34905,6 +35733,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\t",
           "Quoted": false
         }
@@ -34912,6 +35746,18 @@
       [
         {
           "Value": "b",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -35032,6 +35878,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\\. ",
           "Quoted": false
         }
@@ -35098,6 +35950,12 @@
       [
         {
           "Value": "\\.\rba",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -35192,6 +36050,12 @@
       [
         {
           "Value": "\t",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -35442,9 +36306,33 @@
         {
           "Value": "",
           "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         },
         {
           "Value": "\\.",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -35563,6 +36451,18 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\t",
           "Quoted": false
         }
@@ -35656,6 +36556,12 @@
       [
         {
           "Value": "b\\.\"",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -35892,6 +36798,24 @@
       [
         {
           "Value": "\r",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -36136,6 +37060,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\\.",
           "Quoted": false
         }
@@ -36173,7 +37103,19 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": " ",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -36268,6 +37210,12 @@
       [
         {
           "Value": "aé",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -36498,6 +37446,12 @@
       [
         {
           "Value": " bbaéé",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -37817,6 +38771,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "b",
           "Quoted": false
         }
@@ -37878,7 +38838,25 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\\.",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -37960,6 +38938,12 @@
       [
         {
           "Value": "éb",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -38420,6 +39404,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": " ",
           "Quoted": false
         },
@@ -38478,6 +39468,18 @@
       [
         {
           "Value": "é",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -38632,6 +39634,12 @@
       [
         {
           "Value": "b",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -39190,6 +40198,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "éébé",
           "Quoted": false
         }
@@ -39273,6 +40287,12 @@
         {
           "Value": "",
           "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         },
         {
           "Value": "\\.a\ra",
@@ -39295,6 +40315,18 @@
       [
         {
           "Value": "b\tb",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -39553,6 +40585,12 @@
       [
         {
           "Value": "\\.",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -39870,6 +40908,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": " ",
           "Quoted": false
         }
@@ -40094,6 +41138,12 @@
       [
         {
           "Value": "bé \r\té",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -40676,6 +41726,18 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "a",
           "Quoted": true
         }
@@ -40749,7 +41811,25 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "a\\.",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -40896,6 +41976,18 @@
       [
         {
           "Value": "a\\.éa",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -41260,6 +42352,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\\.",
           "Quoted": false
         }
@@ -41281,6 +42379,12 @@
     "comma": ",",
     "trim": true,
     "records": [
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
       [
         {
           "Value": "",
@@ -41663,9 +42767,21 @@
         {
           "Value": "",
           "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         },
         {
           "Value": "é",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -41755,6 +42871,18 @@
       [
         {
           "Value": "b \"\"",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -42058,6 +43186,12 @@
       [
         {
           "Value": "é é\"\"\"\"\"\"\\.\"\t\"b",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -42425,6 +43559,12 @@
         {
           "Value": "",
           "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         },
         {
           "Value": "",
@@ -42592,6 +43732,12 @@
         },
         {
           "Value": "é\t\"",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -42872,6 +44018,18 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\n",
           "Quoted": true
         }
@@ -42926,6 +44084,12 @@
       [
         {
           "Value": "b\r",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -43312,6 +44476,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\n b,\t\nb",
           "Quoted": true
         }
@@ -43623,6 +44793,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\"",
           "Quoted": true
         }
@@ -43834,6 +45010,12 @@
         {
           "Value": "",
           "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         },
         {
           "Value": "",
@@ -43869,6 +45051,18 @@
       [
         {
           "Value": "b",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -44021,6 +45215,12 @@
       [
         {
           "Value": "a\"",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -44318,6 +45518,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "aé",
           "Quoted": false
         },
@@ -44371,6 +45577,12 @@
       [
         {
           "Value": "\\.\"",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -44498,6 +45710,12 @@
       [
         {
           "Value": "\\.\t",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -45013,6 +46231,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\\.\"\"",
           "Quoted": false
         }
@@ -45208,6 +46432,12 @@
       [
         {
           "Value": " ",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -45494,6 +46724,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\t\\.\"é\\.",
           "Quoted": false
         }
@@ -45516,6 +46752,12 @@
           "Value": "",
           "Quoted": false
         },
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
         {
           "Value": "",
           "Quoted": false
@@ -45947,6 +47189,12 @@
       [
         {
           "Value": "\té\"",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -46825,6 +48073,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\ta\r\tb\"\"",
           "Quoted": false
         },
@@ -47150,6 +48404,12 @@
       [
         {
           "Value": "\ré a",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -48292,6 +49552,12 @@
         {
           "Value": "",
           "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         },
         {
           "Value": "",
@@ -48351,6 +49617,24 @@
     "comma": ",",
     "trim": true,
     "records": [
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
       [
         {
           "Value": "",
@@ -48551,6 +49835,12 @@
         {
           "Value": "",
           "Quoted": true
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         }
       ],
       [
@@ -48947,6 +50237,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "éa ",
           "Quoted": false
         }
@@ -49057,6 +50353,12 @@
       [
         {
           "Value": "\ré\t\r\r b\\.",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -49274,6 +50576,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\r\"é\"\\.a\\.\t\t\\. ",
           "Quoted": false
         }
@@ -49378,6 +50686,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\\.",
           "Quoted": false
         }
@@ -49464,6 +50778,12 @@
     "comma": ",",
     "trim": true,
     "records": [
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
       [
         {
           "Value": "",
@@ -49607,6 +50927,12 @@
         {
           "Value": "\"",
           "Quoted": true
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         }
       ],
       [
@@ -50157,6 +51483,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": ", b\n",
           "Quoted": true
         }
@@ -50367,6 +51699,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "bé",
           "Quoted": false
         }
@@ -50548,6 +51886,12 @@
       [
         {
           "Value": "é ",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -50782,6 +52126,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "a",
           "Quoted": false
         }
@@ -50879,6 +52229,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\"\"\t,\\.",
           "Quoted": true
         }
@@ -50925,6 +52281,12 @@
       [
         {
           "Value": "b\"\" \"\" \\.\"abé\t",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -51277,6 +52639,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\\.b",
           "Quoted": false
         }
@@ -51504,6 +52872,12 @@
       [
         {
           "Value": "é\téa",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -51899,6 +53273,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "ab",
           "Quoted": false
         }
@@ -52181,6 +53561,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "a\t ",
           "Quoted": false
         }
@@ -52239,6 +53625,12 @@
       [
         {
           "Value": "\\.b",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -53512,6 +54904,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "é",
           "Quoted": false
         }
@@ -54521,6 +55919,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": " \n",
           "Quoted": true
         }
@@ -54616,6 +56020,12 @@
       [
         {
           "Value": "bbb\\.é\tb\r\\.\ta",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -54900,6 +56310,12 @@
           "Value": "",
           "Quoted": false
         }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
       ]
     ]
   },
@@ -54922,6 +56338,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\t",
           "Quoted": false
         }
@@ -54929,6 +56351,12 @@
       [
         {
           "Value": "b\"\"",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -54979,6 +56407,12 @@
       [
         {
           "Value": "a",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -55492,6 +56926,18 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "a",
           "Quoted": false
         },
@@ -55583,6 +57029,12 @@
       [
         {
           "Value": "bb",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -56001,6 +57453,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "é\t\t \\.\"\"\"\r",
           "Quoted": false
         },
@@ -56171,6 +57629,12 @@
     "comma": ",",
     "trim": true,
     "records": [
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
       [
         {
           "Value": "",
@@ -56624,6 +58088,12 @@
         {
           "Value": "",
           "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         },
         {
           "Value": "é",
@@ -56807,6 +58277,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "bb\té \"  ",
           "Quoted": false
         }
@@ -56932,11 +58408,23 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\t\t",
           "Quoted": false
         },
         {
           "Value": "bé\"",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -57212,6 +58700,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "bb\"\r\"\"\"b",
           "Quoted": false
         },
@@ -57284,6 +58778,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "a\t",
           "Quoted": false
         }
@@ -57321,6 +58821,12 @@
     "comma": ",",
     "trim": true,
     "records": [
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
       [
         {
           "Value": "",
@@ -57620,6 +59126,12 @@
     "comma": ",",
     "trim": true,
     "records": [
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
       [
         {
           "Value": "",
@@ -57961,6 +59473,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "a",
           "Quoted": false
         }
@@ -58076,6 +59594,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "abb\\.\\.é\"",
           "Quoted": false
         }
@@ -58090,6 +59614,12 @@
       [
         {
           "Value": "a\\.\"\"\"\"\"",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -58115,6 +59645,12 @@
       [
         {
           "Value": "éé\r\t",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -58944,6 +60480,12 @@
         {
           "Value": "",
           "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         },
         {
           "Value": "b\"é\t\"\\.\t\"",
@@ -59377,6 +60919,18 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\"\t",
           "Quoted": true
         }
@@ -59550,6 +61104,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\r\t\"\"\r",
           "Quoted": false
         }
@@ -59627,6 +61187,12 @@
       [
         {
           "Value": "\\.\"\"é\"",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -60018,6 +61584,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "é\r\\.",
           "Quoted": false
         }
@@ -60193,6 +61765,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\\.\rb\\.\\.",
           "Quoted": false
         }
@@ -60242,6 +61820,24 @@
       [
         {
           "Value": "é",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -60629,6 +62225,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "bbb",
           "Quoted": false
         }
@@ -60726,6 +62328,12 @@
         },
         {
           "Value": "a",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -61383,7 +62991,19 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\t\"\"b",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -61446,6 +63066,12 @@
       [
         {
           "Value": " a",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -61638,6 +63264,18 @@
         {
           "Value": "",
           "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         },
         {
           "Value": "",
@@ -61739,6 +63377,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": " \"",
           "Quoted": false
         },
@@ -61750,6 +63394,18 @@
       [
         {
           "Value": "é\t \\.",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -61775,6 +63431,12 @@
       [
         {
           "Value": "\\.",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -61862,6 +63524,12 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "\\.",
           "Quoted": false
         }
@@ -61892,6 +63560,12 @@
     "comma": ",",
     "trim": true,
     "records": [
+      [
+        {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
       [
         {
           "Value": "",
@@ -61999,13 +63673,31 @@
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "bé",
           "Quoted": false
         }
       ],
       [
         {
+          "Value": "",
+          "Quoted": false
+        }
+      ],
+      [
+        {
           "Value": "b",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -62101,6 +63793,12 @@
       [
         {
           "Value": "a\t",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -62688,9 +64386,21 @@
         {
           "Value": "",
           "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
+          "Quoted": false
         },
         {
           "Value": "a",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],
@@ -63300,6 +65010,12 @@
       [
         {
           "Value": "\\. a",
+          "Quoted": false
+        }
+      ],
+      [
+        {
+          "Value": "",
           "Quoted": false
         }
       ],

@@ -267,7 +267,24 @@ fn package() -> Result<(), String> {
     if !workspace().join(&script).exists() {
         return Err(format!("no {script} for this OS"));
     }
-    run("bash", &[&script])
+    let bash = match (cfg!(windows), env::var_os("PATH")) {
+        (true, Some(path)) => git_bash(&path, &env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())),
+        _ => None,
+    };
+    run(bash.as_deref().and_then(Path::to_str).unwrap_or("bash"), &[&script])
+}
+
+// Windows finds System32's WSL launcher before any `bash` on PATH, so look for Git Bash by hand.
+fn git_bash(path: &std::ffi::OsStr, system_root: &str) -> Option<PathBuf> {
+    let system_root = system_root.to_lowercase();
+    env::split_paths(path).filter(|dir| !dir.to_string_lossy().to_lowercase().starts_with(&system_root)).find_map(
+        |dir| {
+            let own = dir.join("bash.exe");
+            let beside_git =
+                dir.join("git.exe").is_file().then(|| dir.parent().map(|git| git.join("bin").join("bash.exe")));
+            [Some(own), beside_git.flatten()].into_iter().flatten().find(|bash| bash.is_file())
+        },
+    )
 }
 
 fn current(root: &Path) -> Result<String, String> {
@@ -288,7 +305,7 @@ fn bump_version(args: &[String]) -> Result<(), String> {
         return Err(format!("the version is already {old}"));
     }
     let manifest = set_workspace_version(&manifest, &new)?;
-    let lock = set_lock_versions(&read(&lock_path)?, &old, &new);
+    let lock = set_lock_versions(&read(&lock_path)?, &old, &new)?;
     println!("{old} -> {new}");
     if dry_run {
         println!("dry run: nothing written");
@@ -379,22 +396,34 @@ fn set_workspace_version(manifest: &str, new: &str) -> Result<String, String> {
 }
 
 // Lock entries without a `source` are the workspace's own crates.
-fn set_lock_versions(lock: &str, old: &str, new: &str) -> String {
+fn set_lock_versions(lock: &str, old: &str, new: &str) -> Result<String, String> {
     let (from, to) = (format!("version = \"{old}\""), format!("version = \"{new}\""));
     let mut out = String::with_capacity(lock.len());
-    for (i, block) in lock.split("\n\n").enumerate() {
-        if i > 0 {
-            out.push_str("\n\n");
+    let mut changed = 0;
+    let mut lines = lock.split_inclusive('\n').peekable();
+    while lines.peek().is_some() {
+        let mut block = Vec::new();
+        while let Some(line) = lines.next_if(|line| !line.trim_end().is_empty()) {
+            block.push(line);
         }
-        let local = block.starts_with("[[package]]") && !block.lines().any(|line| line.starts_with("source = "));
-        for line in block.split_inclusive('\n') {
-            match line.strip_suffix('\n').unwrap_or(line) {
-                text if local && text == from => out.push_str(&line.replacen(&from, &to, 1)),
-                _ => out.push_str(line),
+        let local = block.first().is_some_and(|line| line.trim_end() == "[[package]]")
+            && !block.iter().any(|line| line.starts_with("source = "));
+        for line in block {
+            if local && line.trim_end() == from {
+                out.push_str(&line.replacen(&from, &to, 1));
+                changed += 1;
+            } else {
+                out.push_str(line);
             }
         }
+        while let Some(line) = lines.next_if(|line| line.trim_end().is_empty()) {
+            out.push_str(line);
+        }
     }
-    out
+    if changed == 0 {
+        return Err(format!("no workspace crate in Cargo.lock has version {old}"));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -433,6 +462,33 @@ mod tests {
         let lock = "version = 4\n\n[[package]]\nname = \"serde\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"barsql\"\nversion = \"0.1.0\"\ndependencies = [\n \"serde\",\n]\n";
         let expected =
             lock.replacen("name = \"barsql\"\nversion = \"0.1.0\"", "name = \"barsql\"\nversion = \"2.0.0\"", 1);
-        assert_eq!(set_lock_versions(lock, "0.1.0", "2.0.0"), expected);
+        assert_eq!(set_lock_versions(lock, "0.1.0", "2.0.0"), Ok(expected));
+    }
+
+    #[test]
+    fn git_bash_skips_the_system_folder_and_is_found_beside_git() {
+        let root = env::temp_dir().join(format!("xtask-git-bash-{}", std::process::id()));
+        let (system, git_cmd, git_bin) = (root.join("Windows/System32"), root.join("Git/cmd"), root.join("Git/bin"));
+        for dir in [&system, &git_cmd, &git_bin] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        for file in [system.join("bash.exe"), git_cmd.join("git.exe"), git_bin.join("bash.exe")] {
+            fs::write(file, "").unwrap();
+        }
+        let path = env::join_paths([&system, &git_cmd]).unwrap();
+        let system_root = root.join("WINDOWS").to_string_lossy().into_owned();
+        let found = git_bash(&path, &system_root);
+        let alone = git_bash(&env::join_paths([&system]).unwrap(), &system_root);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, Some(git_bin.join("bash.exe")));
+        assert_eq!(alone, None);
+    }
+
+    #[test]
+    fn a_crlf_lock_is_bumped_and_an_unchanged_lock_is_an_error() {
+        let lock = "version = 4\r\n\r\n[[package]]\r\nname = \"serde\"\r\nversion = \"0.1.0\"\r\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\r\n\r\n[[package]]\r\nname = \"barsql\"\r\nversion = \"0.1.0\"\r\n";
+        let expected = lock.replacen("\"barsql\"\r\nversion = \"0.1.0\"", "\"barsql\"\r\nversion = \"2.0.0\"", 1);
+        assert_eq!(set_lock_versions(lock, "0.1.0", "2.0.0"), Ok(expected));
+        assert!(set_lock_versions(lock, "9.9.9", "10.0.0").is_err());
     }
 }

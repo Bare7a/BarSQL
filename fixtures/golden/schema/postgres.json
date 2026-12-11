@@ -1491,7 +1491,7 @@
         "name": "customers",
         "kind": "table"
       },
-      "ddl": "CREATE TABLE \"golden\".\"customers\" (\n    \"id\" serial NOT NULL,\n    \"email\" text NOT NULL,\n    \"name\" character varying(100) DEFAULT 'anon'::character varying NOT NULL,\n    \"mood\" golden.mood,\n    \"created_at\" timestamp with time zone DEFAULT now() NOT NULL,\n    CONSTRAINT \"customers_name_check\" CHECK (length(name::text) > 0),\n    CONSTRAINT \"customers_pkey\" PRIMARY KEY (id),\n    CONSTRAINT \"customers_email_key\" UNIQUE (email)\n);\n\nCOMMENT ON TABLE \"golden\".\"customers\" IS 'Customers';"
+      "ddl": "CREATE TABLE \"golden\".\"customers\" (\n    \"id\" serial NOT NULL,\n    \"email\" text NOT NULL,\n    \"name\" character varying(100) DEFAULT 'anon'::character varying NOT NULL,\n    \"mood\" golden.mood,\n    \"created_at\" timestamp with time zone DEFAULT now() NOT NULL,\n    CONSTRAINT \"customers_name_check\" CHECK (length(name::text) > 0),\n    CONSTRAINT \"customers_pkey\" PRIMARY KEY (id),\n    CONSTRAINT \"customers_email_key\" UNIQUE (email)\n);\n\nCREATE INDEX customers_lower_email_idx ON golden.customers USING btree (lower(email));\n\nCOMMENT ON TABLE \"golden\".\"customers\" IS 'Customers';"
     },
     {
       "ref": {
@@ -1561,7 +1561,7 @@
         "name": "orders",
         "kind": "table"
       },
-      "ddl": "CREATE TABLE \"golden\".\"orders\" (\n    \"id\" bigint GENERATED ALWAYS AS IDENTITY NOT NULL,\n    \"customer_id\" integer NOT NULL,\n    \"total\" numeric(12,2) DEFAULT 0 NOT NULL,\n    \"status\" text DEFAULT 'new'::text NOT NULL,\n    \"total_with_tax\" numeric(12,2) GENERATED ALWAYS AS ((total * 1.2)) STORED,\n    CONSTRAINT \"orders_customer_id_fkey\" FOREIGN KEY (customer_id) REFERENCES golden.customers(id) ON DELETE CASCADE,\n    CONSTRAINT \"orders_pkey\" PRIMARY KEY (id)\n);\n\nCREATE INDEX \"orders_customer_idx\" ON \"golden\".\"orders\" USING btree (\"customer_id\");\n\nCREATE UNIQUE INDEX \"orders_status_partial_idx\" ON \"golden\".\"orders\" USING btree (\"customer_id\", \"status\");"
+      "ddl": "CREATE TABLE \"golden\".\"orders\" (\n    \"id\" bigint GENERATED ALWAYS AS IDENTITY NOT NULL,\n    \"customer_id\" integer NOT NULL,\n    \"total\" numeric(12,2) DEFAULT 0 NOT NULL,\n    \"status\" text DEFAULT 'new'::text NOT NULL,\n    \"total_with_tax\" numeric(12,2) GENERATED ALWAYS AS ((total * 1.2)) STORED,\n    CONSTRAINT \"orders_customer_id_fkey\" FOREIGN KEY (customer_id) REFERENCES golden.customers(id) ON DELETE CASCADE,\n    CONSTRAINT \"orders_pkey\" PRIMARY KEY (id)\n);\n\nCREATE INDEX orders_customer_idx ON golden.orders USING btree (customer_id);\n\nCREATE UNIQUE INDEX orders_status_partial_idx ON golden.orders USING btree (customer_id, status) WHERE (status <> 'cancelled'::text);"
     },
     {
       "ref": {

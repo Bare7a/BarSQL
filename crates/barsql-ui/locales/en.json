@@ -21,6 +21,17 @@
     "ready": "Update ready",
     "adminPrompt": "BarSQL needs your password to install the update.",
     "during": "During {{stage}}: {{message}}",
+    "lastFailure": {
+      "text": "The last try to install v{{version}} didn’t finish: {{reason}}",
+      "missing": "the downloaded update was gone.",
+      "noBackup": "the current version couldn’t be backed up.",
+      "swapFailed": "the new version couldn’t replace the current one.",
+      "restoreFailed": "the current version couldn’t be put back cleanly.",
+      "launchFailed": "the new version didn’t start.",
+      "appStillRunning": "BarSQL was still running.",
+      "adminFailed": "the administrator prompt was cancelled or the package manager failed.",
+      "readOnlyVolume": "BarSQL runs from a read-only location. Move it to your Applications folder first."
+    },
     "stage": {
       "check": "check",
       "download": "download",
@@ -58,13 +69,6 @@
     "showInFolder": "Show in folder"
   },
   "editor": {
-    "runAll": "Run all",
-    "replaceAll": "Replace all",
-    "findNext": "Find next",
-    "actionSaveQuery": "Save query",
-    "actionRunSelection": "Run selection",
-    "actionRunAll": "Run all",
-    "actionRenameSaved": "Rename saved query",
     "moveToDatabase": "Switch database",
     "databaseBusy": "Finish the transaction or edits first",
     "sql": {
@@ -206,6 +210,8 @@
     "copyMessage": "Copy message",
     "metaRows_one": "{{count}} row · {{ms}} ms",
     "metaRows_other": "{{count}} rows · {{ms}} ms",
+    "metaRowsSoFar_one": "{{count}} row so far",
+    "metaRowsSoFar_other": "{{count}} rows so far",
     "metaAffected_one": "{{count}} row affected · {{ms}} ms",
     "metaAffected_other": "{{count}} rows affected · {{ms}} ms",
     "metaDone": "Done · {{ms}} ms",
@@ -356,7 +362,9 @@
       "runSelection": "Run selection or statement",
       "commandPalette": "Command palette",
       "saveQueryAs": "Save query as"
-    }
+    },
+    "needsModifier": "Hold Ctrl or Alt with that key, or use a function key such as F5.",
+    "unbindable": "That key can’t be used in a shortcut. Choose a different one."
   },
   "tabs": {
     "close": "Close",
@@ -378,6 +386,14 @@
     "quitDescription_one": "One tab has an open transaction. Quitting rolls it back, and the changes made in it are lost.",
     "quitDescription_other": "{{count}} tabs have open transactions. Quitting rolls them back, and the changes made in them are lost.",
     "quitConfirm": "Roll back and quit",
+    "importTitle": "Stop the import and quit?",
+    "importDescription_one": "An import is still running. Quitting stops it between batches: the rows loaded so far stay, and the rest of the file isn't loaded.",
+    "importDescription_other": "{{count}} imports are still running. Quitting stops them between batches: the rows loaded so far stay, and the rest of each file isn't loaded.",
+    "importConfirm": "Stop and quit",
+    "disconnectTitle": "Roll back and disconnect?",
+    "disconnectDescription_one": "One tab on this connection has an open transaction or a running query. Disconnecting rolls the transaction back and stops the query, and the changes made in it are lost.",
+    "disconnectDescription_other": "{{count}} tabs on this connection have open transactions or running queries. Disconnecting rolls the transactions back and stops the queries, and the changes made in them are lost.",
+    "disconnectConfirm": "Disconnect",
     "rolledBack_one": "The connection closed, so the open transaction in {{tabs}} was rolled back.",
     "rolledBack_other": "The connection closed, so the open transactions in {{count}} tabs were rolled back: {{tabs}}.",
     "discardTitle": "Discard unapplied changes?",
@@ -391,8 +407,8 @@
   "toast": {
     "copiedMcpSetup": "MCP setup copied to clipboard",
     "historyDeleted": "History entry deleted",
-    "exportStopped_one": "Export stopped - {{fileName}} holds only the first row",
-    "exportStopped_other": "Export stopped - {{fileName}} holds only the first {{count}} rows"
+    "exportStopped_one": "Export stopped after 1 row - nothing was saved to {{fileName}}",
+    "exportStopped_other": "Export stopped after {{count}} rows - nothing was saved to {{fileName}}"
   },
   "menu": {
     "quickSearch": "Quick search",
@@ -424,11 +440,16 @@
     "commandPalette": "Command palette…"
   },
   "errors": {
+    "storeSetAsideTitle": "Some saved data couldn't be read",
+    "storeSetAsideMoved": "{{file}} couldn't be read ({{error}}), so BarSQL started it over. The old file was kept as {{copy}}.",
+    "storeSetAsideKept": "{{file}} couldn't be read ({{error}}) and was left in place. BarSQL won't write over it until it's fixed or removed.",
     "pathNotText": "Can't use {{path}}: its path isn't valid UTF-8. Rename it and try again.",
     "deleteQueryFailed": "Could not delete query",
     "deleteQueryFailedDetail": "The saved query is no longer in the library.",
     "deleteConnectionFailed": "Could not delete connection",
     "reorderConnectionsFailed": "Could not save the connection order",
+    "historyConnectionGone": "Could not open query",
+    "historyConnectionGoneDetail": "The connection this query ran on has been deleted.",
     "saveFolderFailed": "Could not save folder",
     "deleteFolderFailed": "Could not delete folder",
     "deleteHistoryFailed": "Could not delete history entry",
@@ -440,7 +461,8 @@
     "didYouMean": "Did you mean {{name}}?",
     "bug": "BarSQL hit a bug. The details are in crash.log in the data folder.",
     "moveQueryFailed": "Could not move query",
-    "addFolderFailed": "Could not add folder"
+    "addFolderFailed": "Could not add folder",
+    "fileChangedOnDisk": "The file changed on disk since BarSQL last read it, so nothing was written. BarSQL now shows the newer version; check it and try again."
   },
   "goToLine": { "title": "Go to line", "label": "Line, or line:column", "go": "Go" },
   "status": {
@@ -559,6 +581,11 @@
     "resultStatements_other": "Ran {{statements}} statements",
     "skipped_one": "{{skipped}} skipped",
     "skipped_other": "{{skipped}} skipped",
+    "partialRows_one": "{{rows}} row was imported before the error.",
+    "partialRows_other": "{{rows}} rows were imported before the error.",
+    "partialStatements_one": "{{statements}} statement ran before the error.",
+    "partialStatements_other": "{{statements}} statements ran before the error.",
+    "partialNone": "Nothing was imported.",
     "ignoredKeys": "Not loaded, as the preview never saw these keys: {{keys}}",
     "openTable": "Open table",
     "again": "Import another file",
@@ -568,10 +595,6 @@
     "notUtf8": "This file isn't UTF-8 text, so characters it can't read will import as �. Save it as UTF-8 and choose it again.",
     "fileRows_one": "{{rows}} row",
     "fileRows_other": "{{rows}} rows",
-    "doneRows_one": "Imported {{rows}} row, skipped {{skipped}}",
-    "doneRows_other": "Imported {{rows}} rows, skipped {{skipped}}",
-    "doneStatements_one": "Ran {{statements}} statement, skipped {{skipped}}",
-    "doneStatements_other": "Ran {{statements}} statements, skipped {{skipped}}",
     "notAColumn": "{{table}} has no column {{column}}",
     "mismatch": "Values that look like {{kind}} may not load into {{type}}"
   },
@@ -663,6 +686,8 @@
     "loading": "Loading columns…",
     "unknownTable": "Not found on this connection",
     "columnsFailed": "Columns didn't load",
+    "schemaFailed": "The connection's tables didn't load",
+    "disconnected": "Connect to list its columns",
     "removeTable": "Remove table",
     "setAlias": "Set alias…",
     "aliasTitle": "Alias for {{table}}",
@@ -755,7 +780,9 @@
     "compare": "Compare",
     "hint": "Pick the schema to bring up to date, then Compare.",
     "loading": "Comparing…",
+    "columnsFailed": "The columns of {{table}} didn't load, so nothing was compared: {{error}}",
     "same": "The schemas have the same tables and columns.",
+    "partial": "Only the first {{compared}} of the {{total}} tables in {{name}} were compared.",
     "missingTable": "missing in {{schema}} · {{count}} columns",
     "extraTable": "only in {{schema}}",
     "changedTable_one": "{{count}} column differs",
@@ -816,6 +843,10 @@
     "gone": "This table no longer exists.",
     "stale": "The table was changed elsewhere. Reload to see it, which drops your changes here.",
     "reload": "Reload",
+    "changedSince": "The table has changed since this tab loaded it, so nothing was applied. Reload it and make your changes again.",
+    "stepFailed": "Statement {{step}} of {{total}} failed: {{sql}}",
+    "stepsKept_one": "{{count}} statement before it stayed applied. The tab now shows the table as it is.",
+    "stepsKept_other": "{{count}} statements before it stayed applied. The tab now shows the table as it is.",
     "addRow": {
       "column": "Add column",
       "index": "Add index",
@@ -872,7 +903,6 @@
     }
   },
   "quickSearch": {
-    "title": "Quick search",
     "groupTabs": "Open tabs",
     "groupTables": "Tables",
     "groupSaved": "Saved queries",
@@ -881,10 +911,17 @@
     "open": "Open",
     "close": "Close"
   },
-  "uiZoom": {
-    "label": "UI zoom"
-  },
   "dialog": {
+    "pickSqlite": "Select SQLite database",
+    "pickSshKey": "Select SSH private key",
+    "pickKnownHosts": "Select known_hosts file",
+    "sqliteFiles": "SQLite Database",
+    "pickExtensions": "Select SQLite extensions",
+    "extensionFiles": "SQLite extension",
+    "pickImport": "Select file to import",
+    "dataFiles": "Data files",
+    "typeFiles": "{{ext}} files",
+    "allFiles": "All Files",
     "saveTo": "Save to",
     "saveToFile": "Creates {{file}}",
     "deleteSharedDescription": "Delete {{file}} from disk? Editor tabs linked to it stay open but are no longer synced."

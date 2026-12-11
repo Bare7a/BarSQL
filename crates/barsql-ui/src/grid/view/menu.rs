@@ -4,8 +4,8 @@ use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::*;
 
 use super::super::range::CellCoord;
-use super::super::selection::View;
-use super::{ClearSelection, Grid, GridEvent, SetNull, Target, ToggleDeleteRow, ViewCell, ViewCellValue};
+use super::super::selection::{GUTTER, View};
+use super::{ClearSelection, Grid, GridEvent, SetNull, Target, ToggleDeleteRow, ViewCell, ViewCellValue, Zone};
 use crate::grid::format_label;
 use crate::i18n::{t, t_count, t_with};
 use crate::toast;
@@ -19,6 +19,16 @@ fn on(grid: &Entity<Grid>, f: impl Fn(&mut Grid, &mut Window, &mut Context<Grid>
 
 fn emit(grid: &Entity<Grid>, event: impl Fn() -> GridEvent + 'static) -> Handler {
     on(grid, move |_, _, cx| cx.emit(event()))
+}
+
+// For items naming rows by index, which a reload since the menu opened points at other records.
+fn emit_rows(grid: &Entity<Grid>, cx: &App, event: impl Fn() -> GridEvent + 'static) -> Handler {
+    let generation = grid.read(cx).generation();
+    on(grid, move |grid, _, cx| {
+        if grid.generation() == generation {
+            cx.emit(event())
+        }
+    })
 }
 
 fn item(label: impl Into<SharedString>, handler: Handler) -> PopupMenuItem {
@@ -52,6 +62,32 @@ impl Grid {
         }
         self.publish(cx);
         cx.notify();
+    }
+
+    // For Shift+F10: the rows menu on whole rows or the gutter, the column menu on whole columns, else the cell menu.
+    pub(super) fn keyboard_menu_target(&self) -> Option<Target> {
+        let s = &self.selection;
+        if !s.has_columns() && (s.has_rows() || s.focus_col == GUTTER) {
+            let row = s.focus_row.and_then(|row| self.order.display_of(row)).unwrap_or(0);
+            return Some(Target::Gutter { row });
+        }
+        if s.has_rows() || !s.has_columns() {
+            return None;
+        }
+        let selected = |col: &usize| self.columns.get(*col).is_some_and(|&column| s.has_column(column));
+        let focused = usize::try_from(s.focus_col).ok().filter(selected);
+        let col = focused.or_else(|| (0..self.columns.len()).find(selected))?;
+        Some(Target::Header { col, zone: Zone::Title })
+    }
+
+    // The right-clicked cell, which may sit anywhere in the selection, else the focused one. Result row and column.
+    fn menu_cell(&self) -> Option<(usize, usize)> {
+        match self.menu_target {
+            Some(Target::Cell { row, col } | Target::Jump { row, col } | Target::Check { row, col }) => {
+                Some((self.order.global_at(row)?, *self.columns.get(col)?))
+            }
+            _ => self.focused_cell(),
+        }
     }
 
     pub(super) fn menu(
@@ -103,9 +139,12 @@ impl Grid {
     fn cell_menu(grid: &Entity<Self>, menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>) -> PopupMenu {
         let menu = Self::copy_items(grid, menu, window, cx).separator();
         let this = grid.read(cx);
-        let Some((row, column)) = this.focused_cell() else { return Self::selection_items(grid, menu, cx) };
+        let Some((row, column)) = this.menu_cell() else { return Self::selection_items(grid, menu, cx) };
+        let emit =
+            |grid: &Entity<Self>, event: fn(usize, usize) -> GridEvent| emit_rows(grid, cx, move || event(row, column));
+        let view_cell = |row, column| GridEvent::ViewCell { row, column };
         let Some(overlay) = this.overlay.clone() else {
-            let view = item(t(cx, "results.contextViewCell"), emit(grid, move || GridEvent::ViewCell { row, column }));
+            let view = item(t(cx, "results.contextViewCell"), emit(grid, view_cell));
             return Self::selection_items(grid, menu.item(view.action(Box::new(ViewCell))), cx);
         };
         let null = this.shown(row, column).is_null();
@@ -113,18 +152,17 @@ impl Grid {
         let locked = deleted || this.locked(row, column);
         let menu = if overlay.editable && !locked {
             menu.item(
-                item(t(cx, "tableView.contextEdit"), emit(grid, move || GridEvent::EditInViewer { row, column }))
+                item(t(cx, "tableView.contextEdit"), emit(grid, |row, column| GridEvent::EditInViewer { row, column }))
                     .action(Box::new(ViewCellValue)),
             )
         } else {
-            let view = item(t(cx, "results.contextViewCell"), emit(grid, move || GridEvent::ViewCell { row, column }));
-            menu.item(view.action(Box::new(ViewCell)))
+            menu.item(item(t(cx, "results.contextViewCell"), emit(grid, view_cell)).action(Box::new(ViewCell)))
         };
         let menu = match overlay.foreign.get(&column) {
             Some(table) => menu.item(
                 item(
                     t_with(cx, "tableView.viewForeignKey", &[("table", table)]),
-                    emit(grid, move || GridEvent::OpenForeignKey { row, column }),
+                    emit(grid, |row, column| GridEvent::OpenForeignKey { row, column }),
                 )
                 .disabled(null),
             ),
@@ -132,17 +170,19 @@ impl Grid {
         };
         let menu = match overlay.fixed || overlay.local {
             true => menu,
-            false => {
-                menu.item(item(t(cx, "grid.filterByValue"), emit(grid, move || GridEvent::FilterBy { row, column })))
-            }
+            false => menu
+                .item(item(t(cx, "grid.filterByValue"), emit(grid, |row, column| GridEvent::FilterBy { row, column }))),
         };
         if !overlay.editable {
             return Self::selection_items(grid, menu, cx);
         }
         let staged = overlay.staged.contains_key(&(row, column));
+        let generation = this.generation();
         let restore = on(grid, move |grid, _, cx| {
-            let value = grid.set.display(row, column).map(str::to_string);
-            cx.emit(GridEvent::EditCell { row, column, value });
+            if grid.generation() == generation {
+                let value = grid.set.display(row, column).map(str::to_string);
+                cx.emit(GridEvent::EditCell { row, column, value });
+            }
         });
         let delete_key = if deleted { "tableView.undeleteRow" } else { "tableView.deleteRow" };
         let menu = menu
@@ -150,7 +190,7 @@ impl Grid {
             .item(
                 item(
                     t(cx, "tableView.contextSetNull"),
-                    emit(grid, move || GridEvent::EditCell { row, column, value: None }),
+                    emit(grid, |row, column| GridEvent::EditCell { row, column, value: None }),
                 )
                 .action(Box::new(SetNull))
                 .disabled(null || locked),
@@ -158,7 +198,7 @@ impl Grid {
             .item(item(t(cx, "tableView.contextRestore"), restore).disabled(!staged))
             .separator()
             .item(
-                item(t(cx, delete_key), emit(grid, move || GridEvent::ToggleDelete(row)))
+                item(t(cx, delete_key), emit(grid, |row, _| GridEvent::ToggleDelete(row)))
                     .action(Box::new(ToggleDeleteRow)),
             );
         Self::selection_items(grid, menu, cx)
@@ -169,16 +209,16 @@ impl Grid {
         let menu = Self::copy_items(grid, menu, window, cx);
         let this = grid.read(cx);
         let editable = this.overlay.as_ref().is_some_and(|overlay| overlay.editable);
-        let mut rows: Vec<usize> = this.selection.rows.iter().copied().collect();
+        let rows = this.selection.rows_in_order(&this.view()).unwrap_or_default();
         if !editable || rows.is_empty() {
             return Self::selection_items(grid, menu, cx);
         }
-        rows.sort_by_key(|&row| this.order.display_of(row));
         let unmark = rows.iter().all(|&row| this.is_deleted(row));
         let key = if unmark { "tableView.unmarkRows" } else { "tableView.markRows" };
         let label = t_count(cx, key, rows.len() as i64, &[]);
         let menu = menu.separator().item(
-            item(label, emit(grid, move || GridEvent::DeleteRows(rows.clone()))).action(Box::new(ToggleDeleteRow)),
+            item(label, emit_rows(grid, cx, move || GridEvent::DeleteRows(rows.clone())))
+                .action(Box::new(ToggleDeleteRow)),
         );
         Self::selection_items(grid, menu, cx)
     }
@@ -220,10 +260,14 @@ impl Grid {
                 .separator(),
         };
         let menu = Self::copy_items(grid, menu, window, cx)
-            .item(PopupMenuItem::new(t(cx, "grid.copyColumnName")).on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
-                toast::success(t(cx, "toast.copiedClipboard"), cx);
-            }))
+            .item(item(
+                t(cx, "grid.copyColumnName"),
+                on(grid, move |grid, _, cx| {
+                    grid.copies += 1;
+                    cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
+                    toast::success(t(cx, "toast.copiedClipboard"), cx);
+                }),
+            ))
             .separator()
             .item(item(t(cx, "grid.hideColumn"), on(grid, move |grid, _, cx| grid.toggle_column(column, cx))))
             .item(

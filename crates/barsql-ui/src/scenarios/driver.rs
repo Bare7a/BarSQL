@@ -38,6 +38,7 @@ pub fn open(cx: &mut TestAppContext) -> Driver<'_> {
 // `connection` must return a saved connection, such as one of the compose databases.
 pub fn open_with(cx: &mut TestAppContext, connection: impl FnOnce(&Env) -> ConnectionConfig) -> Driver<'_> {
     let env = Env::new(cx);
+    let _ = env.bar.flush_history();
     let connection = connection(&env);
     let mut workspace = None;
     let window = cx.add_window(|window, cx| {
@@ -121,6 +122,13 @@ impl Driver<'_> {
         });
     }
 
+    // Waits until only the app's idle sweep runs on its runtime, so loads like the schema's follow-ups are done.
+    pub fn wait_background(&mut self) {
+        let runtime = self.env.runtime.handle().clone();
+        settle(self.cx, |_| runtime.metrics().num_alive_tasks() <= 1);
+        self.cx.run_until_parked();
+    }
+
     pub fn dispatch(&mut self, action: impl Action) {
         let was_open = self.dialog_open();
         self.cx.dispatch_action(action);
@@ -178,6 +186,8 @@ impl Driver<'_> {
 
     // Picks item `downs` with the keyboard. Separators don't count.
     pub fn context_menu(&mut self, selector: &'static str, downs: usize) {
+        // A tree row can come a load after the schema cache.
+        self.wait_shown(selector);
         let position = self.center(selector);
         self.context_menu_at(position, downs);
     }
@@ -314,9 +324,10 @@ impl Driver<'_> {
     pub fn set_sql(&mut self, sql: &str) {
         let tab = self.tab();
         self.cx.update(|window, cx| {
-            let editor = tab.read(cx).editor();
-            editor.update(cx, |state, cx| state.set_value(sql.to_string(), window, cx));
-            tab.update(cx, |tab, cx| tab.focus_editor(window, cx));
+            tab.update(cx, |tab, cx| {
+                tab.set_value(sql, window, cx);
+                tab.focus_editor(window, cx);
+            });
         });
         self.cx.run_until_parked();
     }
@@ -335,6 +346,9 @@ impl Driver<'_> {
         self.set_sql(sql);
         self.dispatch(crate::actions::RunAll);
         self.wait_idle();
+        // History is written behind the run; its failure toast comes from that write.
+        let _ = self.env.bar.flush_history();
+        self.cx.run_until_parked();
     }
 
     pub fn results(&mut self) -> Entity<ResultsPanel> {

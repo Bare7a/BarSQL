@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use barsql_app::update::{self, InstallEvent, Release, Stage, Staged};
+use barsql_app::update::{self, InstallEvent, Release, Stage, Staged, UpdateFailure};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollbarAxis;
@@ -141,6 +141,8 @@ pub struct UpdateDialog {
     stop: Arc<AtomicBool>,
     apply: Apply,
     notes_scroll: ScrollHandle,
+    // Why the last try to install the offered release didn't take.
+    failure: Option<UpdateFailure>,
 }
 
 impl Drop for UpdateDialog {
@@ -160,12 +162,25 @@ impl UpdateDialog {
                 update::spawn_helper(update::install(), staged, &release.version, prompt)
             }),
             notes_scroll: ScrollHandle::new(),
+            failure: None,
         };
         match state {
             Some(state) => this.state = state,
             None => this.start(cx),
         }
+        this.note_failure();
         this
+    }
+
+    // Shown once: the record goes as the offer comes up.
+    fn note_failure(&mut self) {
+        if let UpdateState::Available(release) = &self.state
+            && self.failure.is_none()
+            && let Some(failure) = update::update_failure().filter(|failure| failure.version == release.version)
+        {
+            update::dismiss_update_failure();
+            self.failure = Some(failure);
+        }
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
@@ -233,6 +248,7 @@ impl UpdateDialog {
 
     fn set_state(&mut self, state: UpdateState, cx: &mut Context<Self>) {
         self.state = state;
+        self.note_failure();
         cx.notify();
     }
 
@@ -446,6 +462,12 @@ impl Render for UpdateDialog {
             }
             _ => None,
         };
+        let failure = match (&self.state, &self.failure) {
+            (UpdateState::Available(_), Some(failure)) => Some(
+                div().debug_selector(|| "update-last-failure".into()).child(form::error(failure_text(failure, cx), cx)),
+            ),
+            _ => None,
+        };
         v_flex()
             .child(
                 modal::body()
@@ -457,15 +479,30 @@ impl Render for UpdateDialog {
                                 .child(div().text_color(theme.muted_foreground).child(subtitle)),
                         )
                     })
+                    .children(failure)
                     .children(body),
             )
             .children(self.footer(cx))
     }
 }
 
+// The helper's last log line follows the reason, as it names the OS error.
+pub(crate) fn failure_text(failure: &UpdateFailure, cx: &App) -> SharedString {
+    let reason = t(cx, &format!("update.lastFailure.{}", failure.reason().key()));
+    let text = t_with(cx, "update.lastFailure.text", &[("version", &failure.version), ("reason", &reason)]);
+    match failure.detail.trim() {
+        "" => text,
+        detail => format!("{text} ({detail})").into(),
+    }
+}
+
 // Scenarios stand in for the helper.
 #[cfg(test)]
 impl UpdateDialog {
+    pub(crate) fn set_failure(&mut self, failure: UpdateFailure) {
+        self.failure = Some(failure);
+    }
+
     pub(crate) fn state(&self) -> &UpdateState {
         &self.state
     }

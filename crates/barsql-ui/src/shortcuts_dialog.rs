@@ -45,6 +45,11 @@ impl ShortcutsDialog {
     }
 
     fn apply(&mut self, id: &str, binding: &Binding, cx: &mut Context<Self>) {
+        if let Some(key) = shortcuts::refusal(binding) {
+            self.error = Some(t(cx, key));
+            cx.notify();
+            return;
+        }
         if let Some(conflict) = shortcuts::find_conflict(id, binding, cx) {
             self.error = Some(taken_by(conflict, cx));
             cx.notify();

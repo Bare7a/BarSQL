@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,8 +10,7 @@ use barsql_core::{
     SqlDialect, TableInfo, TableSize, TriggerInfo,
 };
 use barsql_sql::ddl::{
-    DdlColumn, compose_create_table, join_ddl, render_constraint, render_create_index, terminate_statement,
-    unsupported_ddl,
+    DdlColumn, compose_create_table, join_ddl, render_constraint, terminate_statement, unsupported_ddl,
 };
 use barsql_sql::structure::check_body;
 use barsql_sql::{enum_values, qualified_table, quote_ident, quote_literal_in};
@@ -334,15 +333,18 @@ impl PgEngine {
                         SELECT pg_catalog.pg_get_constraintdef(con.oid, true) FROM pg_catalog.pg_constraint con
                         WHERE con.conrelid = c.oid AND con.contype = 'c' AND con.conkey = ARRAY[a.attnum]
                         ORDER BY con.conname
-                    )
+                    ),
+                    COALESCE(fk.refschema::text, '')
                 FROM pg_catalog.pg_attribute a
                 JOIN pg_catalog.pg_class c ON a.attrelid = c.oid
                 JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
                 LEFT JOIN pg_catalog.pg_attrdef ad ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum
                 LEFT JOIN LATERAL (
-                    SELECT ref.relname AS reftable, refatt.attname AS refcolumn, con.conname
+                    SELECT ref.relname AS reftable, refatt.attname AS refcolumn, con.conname,
+                        refns.nspname AS refschema
                     FROM pg_catalog.pg_constraint con
                     JOIN pg_catalog.pg_class ref ON ref.oid = con.confrelid
+                    JOIN pg_catalog.pg_namespace refns ON refns.oid = ref.relnamespace
                     JOIN pg_catalog.pg_attribute refatt ON refatt.attrelid = con.confrelid
                         AND refatt.attnum = con.confkey[array_position(con.conkey, a.attnum)]
                     WHERE con.conrelid = c.oid AND con.contype = 'f'
@@ -372,6 +374,7 @@ impl PgEngine {
                     default_val: get(r, 3)?,
                     is_primary: get(r, 4)?,
                     is_foreign: !foreign_table.is_empty(),
+                    foreign_schema: ColumnInfo::other_schema(&schema, get(r, 12)?),
                     foreign_table,
                     foreign_column: get(r, 6)?,
                     foreign_key: get(r, 7)?,
@@ -383,43 +386,104 @@ impl PgEngine {
             .collect()
     }
 
-    pub async fn list_indexes(self: &Arc<Self>, schema: &str, table: &str) -> Result<Vec<IndexInfo>, QueryError> {
-        let schema = self.schema_or(schema).to_string();
+    // Every index of the table by name, for the index list and the structure editor.
+    async fn index_rows(self: &Arc<Self>, schema: &str, table: &str) -> Result<Vec<IndexRow>, QueryError> {
+        // `definition` only for an index that is more than its key columns; indclass leaves out INCLUDE columns.
         let rows = self
             .rows(
-                "SELECT i.relname, ix.indisunique, ix.indisprimary, am.amname, a.attname
+                "SELECT i.relname::text, ix.indisunique, ix.indisprimary, am.amname::text,
+                    ARRAY(SELECT a.attname::text FROM unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord)
+                        JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
+                        ORDER BY k.ord),
+                    EXISTS (SELECT 1 FROM pg_catalog.pg_constraint c WHERE c.conindid = ix.indexrelid),
+                    CASE WHEN ix.indexprs IS NOT NULL OR ix.indpred IS NOT NULL
+                        OR cardinality(ix.indclass::oid[]) < cardinality(ix.indkey::int2[])
+                        OR 0 <> ANY (ix.indoption::int2[])
+                        OR EXISTS (SELECT 1 FROM unnest(ix.indclass::oid[]) AS c(opclass)
+                            JOIN pg_catalog.pg_opclass o ON o.oid = c.opclass WHERE NOT o.opcdefault)
+                        THEN pg_catalog.pg_get_indexdef(ix.indexrelid) ELSE '' END
                 FROM pg_catalog.pg_index ix
                 JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid
                 JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid
                 JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
                 JOIN pg_catalog.pg_am am ON am.oid = i.relam
-                LEFT JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
-                LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
                 WHERE n.nspname = $1 AND t.relname = $2
-                ORDER BY i.relname, k.ord",
+                ORDER BY i.relname",
                 &[&schema, &table],
             )
             .await?;
-        let mut out: Vec<IndexInfo> = Vec::new();
-        for r in &rows {
-            let name: String = get(r, 0)?;
-            if out.last().is_none_or(|idx| idx.name != name) && !out.iter().any(|idx| idx.name == name) {
-                out.push(IndexInfo {
-                    name: name.clone(),
-                    schema: schema.clone(),
-                    table: table.to_string(),
-                    is_unique: get(r, 1)?,
-                    is_primary: get(r, 2)?,
+        rows.iter()
+            .map(|r| {
+                Ok(IndexRow {
+                    name: get(r, 0)?,
+                    unique: get(r, 1)?,
+                    primary: get(r, 2)?,
                     method: get(r, 3)?,
-                    columns: Vec::new(),
-                });
-            }
-            let column: Option<String> = get(r, 4)?;
-            if let (Some(column), Some(idx)) = (column, out.iter_mut().find(|idx| idx.name == name)) {
-                idx.columns.push(column);
-            }
-        }
-        Ok(out)
+                    columns: get(r, 4)?,
+                    of_constraint: get(r, 5)?,
+                    definition: get(r, 6)?,
+                })
+            })
+            .collect()
+    }
+
+    // Every constraint of the table, by type and then name.
+    async fn constraint_rows(self: &Arc<Self>, schema: &str, table: &str) -> Result<Vec<ConstraintRow>, QueryError> {
+        let key_columns = |list: &str, relation: &str| {
+            format!(
+                "ARRAY(SELECT a.attname::text FROM unnest(con.{list}) WITH ORDINALITY AS k(attnum, ord)
+                    JOIN pg_catalog.pg_attribute a ON a.attrelid = con.{relation} AND a.attnum = k.attnum
+                    ORDER BY k.ord)"
+            )
+        };
+        let sql = format!(
+            "SELECT con.conname::text, con.contype::text, {}, pg_catalog.pg_get_constraintdef(con.oid, true),
+                COALESCE(rn.nspname::text, ''), COALESCE(rc.relname::text, ''), {},
+                con.confupdtype::text, con.confdeltype::text
+            FROM pg_catalog.pg_constraint con
+            JOIN pg_catalog.pg_class t ON t.oid = con.conrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+            LEFT JOIN pg_catalog.pg_class rc ON rc.oid = con.confrelid
+            LEFT JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace
+            WHERE n.nspname = $1 AND t.relname = $2
+            ORDER BY con.contype, con.conname",
+            key_columns("conkey", "conrelid"),
+            key_columns("confkey", "confrelid"),
+        );
+        self.rows(&sql, &[&schema, &table])
+            .await?
+            .iter()
+            .map(|r| {
+                Ok(ConstraintRow {
+                    name: get(r, 0)?,
+                    contype: get(r, 1)?,
+                    columns: get(r, 2)?,
+                    definition: get::<Option<String>>(r, 3)?.unwrap_or_default(),
+                    ref_schema: get(r, 4)?,
+                    ref_table: get(r, 5)?,
+                    ref_columns: get(r, 6)?,
+                    on_update: get(r, 7)?,
+                    on_delete: get(r, 8)?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn list_indexes(self: &Arc<Self>, schema: &str, table: &str) -> Result<Vec<IndexInfo>, QueryError> {
+        let schema = self.schema_or(schema).to_string();
+        let rows = self.index_rows(&schema, table).await?;
+        Ok(rows
+            .into_iter()
+            .map(|ix| IndexInfo {
+                name: ix.name,
+                schema: schema.clone(),
+                table: table.to_string(),
+                columns: ix.columns,
+                is_primary: ix.primary,
+                is_unique: ix.unique,
+                method: ix.method,
+            })
+            .collect())
     }
 
     pub async fn list_constraints(
@@ -428,48 +492,20 @@ impl PgEngine {
         table: &str,
     ) -> Result<Vec<ConstraintInfo>, QueryError> {
         let schema = self.schema_or(schema).to_string();
-        let rows = self
-            .rows(
-                "SELECT con.conname, con.contype::text,
-                    pg_catalog.pg_get_constraintdef(con.oid, true),
-                    COALESCE(reft.relname::text, ''),
-                    a.attname, refa.attname
-                FROM pg_catalog.pg_constraint con
-                JOIN pg_catalog.pg_class t ON t.oid = con.conrelid
-                JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
-                LEFT JOIN pg_catalog.pg_class reft ON reft.oid = con.confrelid
-                LEFT JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord) ON true
-                LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum
-                LEFT JOIN pg_catalog.pg_attribute refa ON refa.attrelid = con.confrelid
-                    AND refa.attnum = con.confkey[k.ord]
-                WHERE n.nspname = $1 AND t.relname = $2
-                ORDER BY con.contype, con.conname, k.ord",
-                &[&schema, &table],
-            )
-            .await?;
-        let mut out: Vec<ConstraintInfo> = Vec::new();
-        for r in &rows {
-            let name: String = get(r, 0)?;
-            if !out.iter().any(|c| c.name == name) {
-                out.push(ConstraintInfo {
-                    name: name.clone(),
-                    schema: schema.clone(),
-                    table: table.to_string(),
-                    kind: constraint_type_name(&get::<String>(r, 1)?),
-                    definition: get::<Option<String>>(r, 2)?.unwrap_or_default(),
-                    ref_table: get(r, 3)?,
-                    ..Default::default()
-                });
-            }
-            let c = out.iter_mut().find(|c| c.name == name).expect("constraint just added");
-            if let Some(column) = get::<Option<String>>(r, 4)? {
-                c.columns.push(column);
-            }
-            if let Some(column) = get::<Option<String>>(r, 5)? {
-                c.ref_columns.push(column);
-            }
-        }
-        Ok(out)
+        let rows = self.constraint_rows(&schema, table).await?;
+        Ok(rows
+            .into_iter()
+            .map(|c| ConstraintInfo {
+                name: c.name,
+                schema: schema.clone(),
+                table: table.to_string(),
+                kind: constraint_type_name(&c.contype),
+                columns: c.columns,
+                ref_table: c.ref_table,
+                ref_columns: c.ref_columns,
+                definition: c.definition,
+            })
+            .collect())
     }
 
     pub async fn list_triggers(self: &Arc<Self>, schema: &str, table: &str) -> Result<Vec<TriggerInfo>, QueryError> {
@@ -662,7 +698,6 @@ impl PgEngine {
             return Err(QueryError::message(format!("table {table} not found")));
         }
         let constraints = self.list_constraints(schema, table).await?;
-        let constrained: HashSet<&str> = constraints.iter().map(|c| c.name.as_str()).collect();
         let (foreign, inline): (Vec<_>, Vec<_>) =
             constraints.iter().partition(|c| split_foreign_keys && c.kind.eq_ignore_ascii_case("FOREIGN KEY"));
         let clauses: Vec<String> = inline.iter().map(|c| render_constraint(&PG, c)).filter(|c| !c.is_empty()).collect();
@@ -673,15 +708,24 @@ impl PgEngine {
             .map(|c| format!("ALTER TABLE {} ADD {c};", qualified_table(&PG, schema, table)))
             .collect();
         let mut blocks = vec![compose_create_table(&PG, schema, table, &cols, &clauses)];
-        for idx in self.list_indexes(schema, table).await? {
-            // Shares the constraint name, so the clause above already covers it.
-            if constrained.contains(idx.name.as_str()) {
-                continue;
-            }
-            let synth = render_create_index(&PG, &idx);
-            if !synth.is_empty() {
-                blocks.push(synth);
-            }
+        // As the server writes them, so expressions, predicates and INCLUDE survive. A constraint's index comes with
+        // its clause above.
+        let indexes = self
+            .rows(
+                "SELECT pg_catalog.pg_get_indexdef(ix.indexrelid)
+                FROM pg_catalog.pg_index ix
+                JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid
+                JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid
+                JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+                WHERE n.nspname = $1 AND t.relname = $2
+                  AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint c
+                      WHERE c.conrelid = ix.indrelid AND c.conindid = ix.indexrelid AND c.contype IN ('p', 'u', 'x'))
+                ORDER BY i.relname",
+                &[&schema, &table],
+            )
+            .await?;
+        for r in &indexes {
+            blocks.push(terminate_statement(&get::<Option<String>>(r, 0)?.unwrap_or_default()));
         }
         blocks.push(self.table_comments(schema, table).await?);
         Ok((join_ddl(&blocks), foreign_keys))
@@ -727,25 +771,14 @@ impl PgEngine {
                 let identity: String = get::<Option<String>>(r, 4)?.unwrap_or_default();
                 let generated: String = get::<Option<String>>(r, 5)?.unwrap_or_default();
                 let is_serial: bool = get(r, 7)?;
-                let mut col = DdlColumn {
+                let col = DdlColumn {
                     name: get(r, 0)?,
-                    data_type: data_type.clone(),
+                    data_type,
                     not_null: get(r, 2)?,
                     collation: get(r, 6)?,
                     ..Default::default()
                 };
-                match (generated.as_str(), identity.as_str()) {
-                    // A generated column's expression sits in pg_attrdef too, but it isn't a DEFAULT.
-                    ("s", _) => col.generated = default_expr,
-                    (_, "a") => col.identity = "ALWAYS".into(),
-                    (_, "d") => col.identity = "BY DEFAULT".into(),
-                    // The sequence is dropped with the table, so a nextval() default would not replay.
-                    _ if serial && is_serial && serial_type_for(&data_type).is_some() => {
-                        col.data_type = serial_type_for(&data_type).unwrap_or_default().into();
-                    }
-                    _ => col.default = default_expr,
-                }
-                Ok(col)
+                Ok(with_expression(col, &generated, &identity, default_expr, serial && is_serial))
             })
             .collect()
     }
@@ -780,6 +813,7 @@ impl PgEngine {
                 data_type: col.data_type,
                 default: col.default,
                 generated: col.generated,
+                generated_virtual: col.generated_virtual,
                 collation: col.collation,
                 ..Default::default()
             })
@@ -787,31 +821,13 @@ impl PgEngine {
         if columns.is_empty() {
             return Err(QueryError::message(format!("table {table} not found")));
         }
-        let key_columns = |list: &str, relation: &str| {
-            format!(
-                "ARRAY(SELECT a.attname::text FROM unnest(con.{list}) WITH ORDINALITY AS k(attnum, ord)
-                    JOIN pg_catalog.pg_attribute a ON a.attrelid = con.{relation} AND a.attnum = k.attnum
-                    ORDER BY k.ord)"
-            )
-        };
-        let sql = format!(
-            "SELECT con.conname::text, con.contype::text, {}, pg_catalog.pg_get_constraintdef(con.oid, true),
-                COALESCE(rn.nspname::text, ''), COALESCE(rc.relname::text, ''), {},
-                con.confupdtype::text, con.confdeltype::text
-            FROM pg_catalog.pg_constraint con
-            JOIN pg_catalog.pg_class t ON t.oid = con.conrelid
-            JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
-            LEFT JOIN pg_catalog.pg_class rc ON rc.oid = con.confrelid
-            LEFT JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace
-            WHERE n.nspname = $1 AND t.relname = $2 AND con.contype IN ('p', 'u', 'f', 'c')
-            ORDER BY con.conname",
-            key_columns("conkey", "conrelid"),
-            key_columns("confkey", "confrelid"),
-        );
+        let mut constraints = self.constraint_rows(&schema, table).await?;
+        constraints.retain(|c| matches!(c.contype.as_str(), "p" | "u" | "f" | "c"));
+        constraints.sort_by(|a, b| a.name.cmp(&b.name));
         let (mut primary_key, mut indexes, mut foreign_keys, mut checks) = (None, Vec::new(), Vec::new(), Vec::new());
-        for r in &self.rows(&sql, &[&schema, &table]).await? {
-            let (name, columns): (String, Vec<String>) = (get(r, 0)?, get(r, 2)?);
-            match get::<String>(r, 1)?.as_str() {
+        for c in constraints {
+            let (name, columns) = (c.name, c.columns);
+            match c.contype.as_str() {
                 "p" => primary_key = Some(PrimaryKey { name, columns }),
                 "u" => {
                     indexes.push(StructIndex { name, columns, unique: true, constraint: true, ..Default::default() })
@@ -819,42 +835,26 @@ impl PgEngine {
                 "f" => foreign_keys.push(ForeignKey {
                     name,
                     columns,
-                    ref_schema: get(r, 4)?,
-                    ref_table: get(r, 5)?,
-                    ref_columns: get(r, 6)?,
-                    on_update: RefAction::parse(&get::<String>(r, 7)?),
-                    on_delete: RefAction::parse(&get::<String>(r, 8)?),
+                    ref_schema: c.ref_schema,
+                    ref_table: c.ref_table,
+                    ref_columns: c.ref_columns,
+                    on_update: RefAction::parse(&c.on_update),
+                    on_delete: RefAction::parse(&c.on_delete),
                 }),
-                _ => checks.push(Check { name, expression: check_body(&get::<String>(r, 3)?) }),
+                _ => checks.push(Check { name, expression: check_body(&c.definition) }),
             }
         }
-        // Indexes no constraint stands for. An expression or partial one is kept as the server writes it.
-        let listed = self
-            .rows(
-                "SELECT i.relname::text, ix.indisunique, am.amname::text,
-                    ARRAY(SELECT a.attname::text FROM unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord)
-                        JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
-                        ORDER BY k.ord),
-                    CASE WHEN ix.indexprs IS NOT NULL OR ix.indpred IS NOT NULL
-                        THEN pg_catalog.pg_get_indexdef(ix.indexrelid) ELSE '' END
-                FROM pg_catalog.pg_index ix
-                JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid
-                JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid
-                JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
-                JOIN pg_catalog.pg_am am ON am.oid = i.relam
-                WHERE n.nspname = $1 AND t.relname = $2 AND NOT ix.indisprimary
-                  AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint c WHERE c.conindid = ix.indexrelid)
-                ORDER BY i.relname",
-                &[&schema, &table],
-            )
-            .await?;
-        for r in &listed {
+        // Indexes no constraint stands for, kept as the server writes them when more than their key columns.
+        for ix in self.index_rows(&schema, table).await? {
+            if ix.primary || ix.of_constraint {
+                continue;
+            }
             indexes.push(StructIndex {
-                name: get(r, 0)?,
-                unique: get(r, 1)?,
-                method: get(r, 2)?,
-                columns: get(r, 3)?,
-                definition: get(r, 4)?,
+                name: ix.name,
+                unique: ix.unique,
+                method: ix.method,
+                columns: ix.columns,
+                definition: ix.definition,
                 constraint: false,
             });
         }
@@ -926,6 +926,30 @@ impl PgEngine {
     }
 }
 
+struct IndexRow {
+    name: String,
+    unique: bool,
+    primary: bool,
+    method: String,
+    // Expression parts have no column and are left out.
+    columns: Vec<String>,
+    // A constraint, here or on another table, stands for it.
+    of_constraint: bool,
+    definition: String,
+}
+
+struct ConstraintRow {
+    name: String,
+    contype: String,
+    columns: Vec<String>,
+    definition: String,
+    ref_schema: String,
+    ref_table: String,
+    ref_columns: Vec<String>,
+    on_update: String,
+    on_delete: String,
+}
+
 fn constraint_type_name(contype: &str) -> String {
     match contype {
         "p" => "PRIMARY KEY".into(),
@@ -954,6 +978,25 @@ fn decode_trigger_type(tgtype: i32) -> (String, String) {
     (timing.into(), events.join(", "))
 }
 
+// attgenerated and attidentity decide what pg_attrdef's expression is.
+fn with_expression(mut col: DdlColumn, generated: &str, identity: &str, expr: String, serial: bool) -> DdlColumn {
+    match (generated, identity) {
+        // A generated column's expression sits in pg_attrdef too, but it isn't a DEFAULT. Postgres 18 adds virtual.
+        ("s" | "v", _) => {
+            col.generated = expr;
+            col.generated_virtual = generated == "v";
+        }
+        (_, "a") => col.identity = "ALWAYS".into(),
+        (_, "d") => col.identity = "BY DEFAULT".into(),
+        // The sequence is dropped with the table, so a nextval() default would not replay.
+        _ if serial && serial_type_for(&col.data_type).is_some() => {
+            col.data_type = serial_type_for(&col.data_type).unwrap_or_default().into();
+        }
+        _ => col.default = expr,
+    }
+    col
+}
+
 fn serial_type_for(data_type: &str) -> Option<&'static str> {
     match data_type {
         "smallint" => Some("smallserial"),
@@ -979,6 +1022,20 @@ mod tests {
         assert_eq!(decode_trigger_type(7), ("BEFORE".into(), "INSERT".into()));
         assert_eq!(constraint_type_name("x"), "EXCLUDE");
         assert_eq!(constraint_type_name("t"), "T");
+    }
+
+    #[test]
+    fn generated_columns_stored_or_virtual_have_no_default() {
+        let col = || DdlColumn { name: "total".into(), data_type: "integer".into(), ..Default::default() };
+        for kind in ["s", "v"] {
+            let generated = with_expression(col(), kind, "", "(a * 2)".into(), true);
+            assert_eq!((generated.generated.as_str(), generated.default.as_str()), ("(a * 2)", ""), "{kind}");
+            assert_eq!(generated.generated_virtual, kind == "v");
+        }
+        let plain = with_expression(col(), "", "", "42".into(), false);
+        assert_eq!((plain.generated.as_str(), plain.default.as_str()), ("", "42"));
+        assert_eq!(with_expression(col(), "", "d", "x".into(), false).identity, "BY DEFAULT");
+        assert_eq!(with_expression(col(), "", "", "nextval('s')".into(), true).data_type, "serial");
     }
 
     #[test]

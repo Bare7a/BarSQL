@@ -101,6 +101,8 @@
     "BEGIN",
     "CREATE TABLE \"barsql_new_e2e_people\" (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n    nick TEXT COLLATE NOCASE,\n    \"age\" REAL,\n    \"email\" TEXT NOT NULL DEFAULT '',\n    org_id INTEGER,\n    \"created_at\" TEXT,\n    CHECK (age >= 0),\n    CHECK (age >= 0),\n    CONSTRAINT \"fk_e2e_people_e2e_orgs\" FOREIGN KEY (\"org_id\") REFERENCES \"e2e_orgs\" (\"id\") ON DELETE CASCADE\n)",
     "INSERT INTO \"barsql_new_e2e_people\" (\"id\", \"nick\", \"age\", \"email\", \"org_id\") SELECT \"id\", \"nick\", \"age\", \"email\", \"org_id\" FROM \"e2e_people\"",
+    "DELETE FROM \"sqlite_sequence\" WHERE name = 'barsql_new_e2e_people'",
+    "INSERT INTO \"sqlite_sequence\" (name, seq) SELECT 'barsql_new_e2e_people', seq FROM \"sqlite_sequence\" WHERE name = 'e2e_people'",
     "DROP VIEW \"e2e_people_v\"",
     "DROP TABLE \"e2e_people\"",
     "ALTER TABLE \"barsql_new_e2e_people\" RENAME TO \"e2e_people\"",

@@ -7,13 +7,14 @@ mod sheet;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use barsql_app::{EditorTab, StructureRef};
 use barsql_core::{Check, ConnectionConfig, ForeignKey, StructColumn, StructIndex, TableStructure};
 use barsql_sql::structure::{
-    ChangePlan, ColumnRow, Draft, Problem, ProblemKind, Row, Section, changes, plan_changes, plan_create,
+    ChangePlan, ColumnRow, Draft, Problem, ProblemKind, Row, RowChange, Section, changed_rows, changes, plan_changes,
+    plan_create,
 };
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -72,6 +73,14 @@ fn slot(section: Section) -> usize {
     }
 }
 
+// What the sheets show from the schema cache, so a wake that changes none of it leaves them alone.
+#[derive(Default, PartialEq)]
+struct FromCache {
+    types: Vec<String>,
+    tables: Vec<String>,
+    targets: Vec<Option<schema::Columns>>,
+}
+
 #[derive(Default)]
 struct History {
     past: Vec<Draft>,
@@ -92,6 +101,7 @@ pub struct StructureTab {
     history: History,
     // One per section, in SECTIONS' order.
     sheets: [Sheet; 4],
+    from_cache: FromCache,
     preview: Entity<EditorState>,
     script: String,
     preview_open: bool,
@@ -102,6 +112,8 @@ pub struct StructureTab {
     stale: bool,
     // Only a new table has one.
     name_field: Option<Entity<InputState>>,
+    // For a reload asked for without one.
+    window: AnyWindowHandle,
     _load: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -138,7 +150,7 @@ impl StructureTab {
             subscriptions.push(cx.observe(&sheet.grid, |_, _, cx| cx.notify()));
         }
         // The pickers list what the schema holds, as it loads, in the language it's shown in.
-        subscriptions.push(cx.observe_global::<schema::Schemas>(|tab, cx| tab.sync(cx)));
+        subscriptions.push(cx.observe_global::<schema::Schemas>(|tab, cx| tab.schema_changed(cx)));
         subscriptions.push(cx.observe_global::<I18n>(|tab, cx| tab.sync(cx)));
         let mut this = Self {
             id: tab.id,
@@ -152,6 +164,7 @@ impl StructureTab {
             plan: Ok(ChangePlan::default()),
             history: History::default(),
             sheets,
+            from_cache: FromCache::default(),
             preview,
             script: String::new(),
             preview_open: true,
@@ -160,6 +173,7 @@ impl StructureTab {
             gone: false,
             stale: false,
             name_field,
+            window: window.window_handle(),
             _load: Task::ready(()),
             _subscriptions: subscriptions,
         };
@@ -232,8 +246,19 @@ impl StructureTab {
         }
     }
 
+    // A draft made against another server or database is dropped for the structure there.
     pub fn set_connection(&mut self, connection: ConnectionConfig, cx: &mut Context<Self>) {
+        let moved = connection.fingerprint() != self.connection.fingerprint();
         self.connection = connection;
+        if moved && self.persisted() {
+            self.load = Load::Loading;
+            self.original = None;
+            let window = self.window;
+            cx.spawn(async move |this, cx| {
+                window.update(cx, |_, window, cx| this.update(cx, |tab, cx| tab.load(window, cx))).ok();
+            })
+            .detach();
+        }
         self.sync(cx);
         cx.notify();
     }
@@ -292,20 +317,58 @@ impl StructureTab {
     }
 
     pub fn can_apply(&self) -> bool {
-        !self.gone && self.editable() && self.plan.as_ref().is_ok_and(|plan| !plan.is_empty())
+        !self.gone && !self.stale && self.editable() && self.plan.as_ref().is_ok_and(|plan| !plan.is_empty())
     }
 
     pub fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(plan) = self.plan.as_ref().ok().filter(|_| self.can_apply()).cloned() else { return };
-        let this = cx.entity().downgrade();
-        schema_actions::open_structure_apply(self.connection.clone(), plan, window, cx, move |cx| {
+        let snapshot = self.original.clone().map(|structure| schema_actions::Snapshot {
+            schema: self.schema.clone(),
+            table: self.table.clone(),
+            structure,
+        });
+        let (this, failed) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let on_done = move |cx: &mut App| {
             let _ = this.update(cx, |tab, cx| {
                 let created = tab.table.is_empty().then(|| tab.draft.name.clone());
                 let name = created.clone().unwrap_or_else(|| tab.table.clone());
                 toast::success(t_with(cx, "structure.applied", &[("name", &name)]), cx);
                 cx.emit(StructureTabEvent::Applied { created });
             });
-        });
+        };
+        let on_failed = move |kept: usize, cx: &mut App| {
+            let _ = failed.update(cx, |tab, cx| tab.apply_failed(kept, cx));
+        };
+        schema_actions::open_structure_apply(self.connection.clone(), plan, snapshot, window, cx, on_done, on_failed);
+    }
+
+    // Statements that stayed applied reload the tab and the tree, so the draft doesn't repeat them.
+    fn apply_failed(&mut self, kept: usize, cx: &mut Context<Self>) {
+        match kept {
+            0 => self.recheck(cx),
+            _ => {
+                cx.emit(StructureTabEvent::Applied { created: self.table.is_empty().then(|| self.draft.name.clone()) })
+            }
+        }
+    }
+
+    // After a failed or stopped apply: an engine without transactional DDL may have run part of the plan.
+    fn recheck(&mut self, cx: &mut Context<Self>) {
+        let Some(original) = self.original.clone().filter(|_| matches!(self.load, Load::Ready)) else { return };
+        let bar = state::bar(cx);
+        let (id, schema, table) = (self.connection.id.clone(), self.schema.clone(), self.table.clone());
+        let loaded = state::spawn(cx, async move { bar.table_structure(&id, &schema, &table).await });
+        cx.spawn(async move |this, cx| {
+            let Some(Ok(now)) = loaded.await else { return };
+            this.update(cx, |tab, cx| {
+                if now != original && tab.original.as_ref() == Some(&original) {
+                    tab.stale = true;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn after_apply(&mut self, created: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -342,10 +405,25 @@ impl StructureTab {
         &self.sheets[slot(section)]
     }
 
+    fn read_cache(&self, cx: &App) -> FromCache {
+        FromCache {
+            types: schema::column_types(cx, &self.connection.id),
+            tables: foreign_keys::tables(self, cx),
+            targets: foreign_keys::targets(self, cx),
+        }
+    }
+
+    fn schema_changed(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.load, Load::Ready) && self.read_cache(cx) != self.from_cache {
+            self.sync(cx);
+        }
+    }
+
     fn sync(&mut self, cx: &mut Context<Self>) {
         if !matches!(self.load, Load::Ready) {
             return;
         }
+        self.from_cache = self.read_cache(cx);
         let shapes = [
             columns::shape(self, cx),
             indexes::shape(self, cx),
@@ -426,9 +504,16 @@ impl StructureTab {
             }
             GridEvent::EditInViewer { row, column } if editable => {
                 let (name, value) = shown(grid, *row, *column, cx);
+                let generation = grid.read(cx).generation();
                 let (grid, row, column) = (grid.downgrade(), *row, *column);
+                // A reload since it opened may have put another row at `row`.
                 let on_save: cell_viewer::OnSave = Rc::new(move |value, _, cx| {
-                    grid.update(cx, |_, cx| cx.emit(GridEvent::EditCell { row, column, value })).ok();
+                    grid.update(cx, |grid, cx| {
+                        if grid.generation() == generation {
+                            cx.emit(GridEvent::EditCell { row, column, value });
+                        }
+                    })
+                    .ok();
                 });
                 cell_viewer::open_editor(name, String::new(), value, on_save, window, cx);
             }
@@ -464,7 +549,7 @@ impl StructureTab {
     fn drop_rows(&mut self, section: Section, rows: &[usize], window: &mut Window, cx: &mut Context<Self>) {
         let before = self.draft.clone();
         let draft = &mut self.draft;
-        match section {
+        let added = match section {
             Section::Columns | Section::Table => {
                 let columns = &draft.columns;
                 let rows: Vec<usize> = rows
@@ -472,12 +557,13 @@ impl StructureTab {
                     .copied()
                     .filter(|&row| columns.get(row).is_some_and(|line| line.column.generated.is_empty()))
                     .collect();
-                toggle_dropped(&mut draft.columns, &rows);
+                toggle_dropped(&mut draft.columns, &rows)
             }
             Section::Indexes => toggle_dropped(&mut draft.indexes, rows),
             Section::ForeignKeys => toggle_dropped(&mut draft.foreign_keys, rows),
             Section::Checks => toggle_dropped(&mut draft.checks, rows),
-        }
+        };
+        added.into_iter().for_each(|row| draft.remove_row(section, row));
         self.record(before, window, cx);
     }
 
@@ -583,50 +669,15 @@ impl StructureTab {
 
     // The rows the draft adds, changes and drops, by section in SECTIONS' order. A new table adds all of its rows.
     fn tally(&self) -> [(usize, usize, usize); 4] {
-        let (draft, original) = (&self.draft, self.original.as_ref());
-        let keys = original.and_then(|original| original.primary_key.as_ref()).map_or(&[][..], |key| &key.columns[..]);
-        // Indexes and keys take a renamed column's new name, which alone changes only the column.
-        let renamed: HashMap<&str, &str> = draft
-            .columns
-            .iter()
-            .filter_map(|row| Some((original?.columns.get(row.origin?)?.name.as_str(), row.column.name.as_str())))
-            .collect();
-        let follow = |names: &[String]| -> Vec<String> {
-            names
-                .iter()
-                .map(|name| renamed.get(name.as_str()).map_or_else(|| name.clone(), |new| new.to_string()))
-                .collect()
-        };
-        let count = |tally: &mut (usize, usize, usize), origin: Option<usize>, dropped: bool, changed: bool| match (
-            origin, dropped,
-        ) {
-            (None, _) => tally.0 += 1,
-            (Some(_), true) => tally.2 += 1,
-            (Some(_), false) => tally.1 += usize::from(changed),
-        };
-        let mut tallies = [(0, 0, 0); 4];
-        for row in &draft.columns {
-            let old = row.origin.and_then(|ix| original?.columns.get(ix));
-            let changed = old.is_some_and(|old| *old != row.column || keys.contains(&old.name) != row.primary);
-            count(&mut tallies[0], row.origin, row.dropped, changed);
-        }
-        for row in &draft.indexes {
-            let old = row.origin.and_then(|ix| original?.indexes.get(ix));
-            let changed =
-                old.is_some_and(|old| StructIndex { columns: follow(&old.columns), ..old.clone() } != row.value);
-            count(&mut tallies[1], row.origin, row.dropped, changed);
-        }
-        for row in &draft.foreign_keys {
-            let old = row.origin.and_then(|ix| original?.foreign_keys.get(ix));
-            let changed =
-                old.is_some_and(|old| ForeignKey { columns: follow(&old.columns), ..old.clone() } != row.value);
-            count(&mut tallies[2], row.origin, row.dropped, changed);
-        }
-        for row in &draft.checks {
-            let old = row.origin.and_then(|ix| original?.checks.get(ix));
-            count(&mut tallies[3], row.origin, row.dropped, old.is_some_and(|old| *old != row.value));
-        }
-        tallies
+        let empty = TableStructure::default();
+        let changed = changed_rows(self.original.as_ref().unwrap_or(&empty), &self.draft);
+        SECTIONS.map(|(section, _)| {
+            changed.section(section).iter().fold((0, 0, 0), |tally, (_, change)| match change {
+                RowChange::Added => (tally.0 + 1, tally.1, tally.2),
+                RowChange::Changed => (tally.0, tally.1 + 1, tally.2),
+                RowChange::Dropped => (tally.0, tally.1, tally.2 + 1),
+            })
+        })
     }
 
     fn total(&self) -> (usize, usize, usize) {
@@ -911,20 +962,22 @@ impl<T> Listed for Row<T> {
     }
 }
 
-// Marks the rows dropped, or brings them back when all of them are. An added row just goes.
-fn toggle_dropped<T: Listed>(list: &mut Vec<T>, rows: &[usize]) {
+// Marks the rows dropped, or brings them back when all of them are. Returns the added rows, last first, to remove.
+fn toggle_dropped<T: Listed>(list: &mut [T], rows: &[usize]) -> Vec<usize> {
     let mut rows: Vec<usize> = rows.iter().copied().filter(|&row| row < list.len()).collect();
     rows.sort_unstable();
     rows.dedup();
     let restore = !rows.is_empty() && rows.iter().all(|&row| *list[row].state().1);
+    let mut added = Vec::new();
     for &row in rows.iter().rev() {
         let (origin, dropped) = list[row].state();
         if origin.is_some() {
             *dropped = !restore;
         } else {
-            list.remove(row);
+            added.push(row);
         }
     }
+    added
 }
 
 fn section_id(section: Section) -> &'static str {

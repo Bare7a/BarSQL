@@ -2,13 +2,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use barsql_core::{DriverType, QueryError, ResultSummary, Value};
-use barsql_sql::{first_keyword, quote_ident, strip_leading_comments};
+use barsql_sql::{first_keyword, strip_leading_comments};
 use bytes::BytesMut;
 use futures_util::{StreamExt, pin_mut};
-use tokio_postgres::SimpleQueryMessage;
+use jiff::tz::TimeZone;
 use tokio_postgres::types::{Format, IsNull, ToSql, Type, to_sql_checked};
+use tokio_postgres::{SimpleColumn, SimpleQueryMessage, SimpleQueryRow};
 
-use super::{PgLease, READ_ONLY_SETUP, decode_error, pg_error, type_name};
+use super::{PgLease, READ_ONLY_SETUP, decode_error, pg_error, search_path_setup, type_name};
+use crate::cancel::mark_cancelled;
 use crate::event::{ScriptEvent, Sink, StatementResult, emit};
 use crate::script::{
     self, Buffered, StatementRun, StatementRunner, summary_for_exec, summary_for_rows, touches_transaction,
@@ -20,24 +22,22 @@ use super::values::Decoder;
 // A cancelled statement may keep streaming this long before its connection is abandoned.
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
 const RUN_SAVEPOINT: &str = "barsql_run";
+// An import uses up to three texts: full batches, the last one, and single rows.
+const PREPARED_KEPT: usize = 4;
 
 pub struct PgSession {
     lease: PgLease,
     in_transaction: bool,
     reporting: bool,
+    prepared: Prepared<tokio_postgres::Statement>,
 }
 
 impl PgSession {
     pub(crate) async fn new(lease: PgLease) -> Result<Self, QueryError> {
-        let schema = lease.engine().default_schema().to_string();
-        let session = Self { lease, in_transaction: false, reporting: false };
-        session.set_search_path(&schema).await?;
+        let setup = search_path_setup(&lease.engine().options.schema);
+        let session = Self { lease, in_transaction: false, reporting: false, prepared: Prepared::default() };
+        session.simple(&setup).await?;
         Ok(session)
-    }
-
-    async fn set_search_path(&self, schema: &str) -> Result<(), QueryError> {
-        let sql = format!("SET search_path TO {}, public", quote_ident(&DriverType::Postgres, schema));
-        self.lease.client().batch_execute(&sql).await.map_err(|err| pg_error(&err))
     }
 
     pub fn is_broken(&self) -> bool {
@@ -60,12 +60,15 @@ impl PgSession {
         sink: &Sink,
         cancel: &Cancel,
     ) -> Result<usize, QueryError> {
+        // A script may DEALLOCATE or DISCARD them.
+        self.prepared.clear();
         let guarded = self.in_transaction && self.simple(&format!("SAVEPOINT {RUN_SAVEPOINT}")).await.is_ok();
         let result = script::run_script(self, statements, sink, cancel).await;
         if guarded {
             let kept = !statements.iter().any(|s| moves_savepoints(s));
             // An aborted transaction recovers only this way, so try even if the savepoint may be gone.
-            let rewind = cancel.is_cancelled() && (kept || self.transaction_state().await == TxState::Aborted);
+            let rewind = cut_short(cancel.is_cancelled(), &result)
+                && (kept || self.transaction_state().await == TxState::Aborted);
             let rewound = rewind && self.simple(&format!("ROLLBACK TO SAVEPOINT {RUN_SAVEPOINT}")).await.is_ok();
             if kept || rewound {
                 let _ = self.simple(&format!("RELEASE SAVEPOINT {RUN_SAVEPOINT}")).await;
@@ -81,7 +84,9 @@ impl PgSession {
         script::buffered(self, sql, cancel).await
     }
 
+    // A transaction pooler may hand the transaction a server without the statements prepared before it.
     pub async fn begin(&mut self) -> Result<(), QueryError> {
+        self.prepared.clear();
         self.simple("BEGIN").await?;
         self.in_transaction = true;
         Ok(())
@@ -131,7 +136,36 @@ impl PgSession {
     pub async fn execute_params(&mut self, sql: &str, params: &[Value]) -> Result<u64, QueryError> {
         let params: Vec<TextParam> = params.iter().map(TextParam::from).collect();
         let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|p| p as &(dyn ToSql + Sync)).collect();
-        self.lease.client().execute(sql, &refs).await.map_err(|err| pg_error(&err))
+        let cached = self.prepared.get(sql);
+        let reused = cached.is_some();
+        let statement = match cached {
+            Some(statement) => statement,
+            None => self.prepare_kept(sql).await?,
+        };
+        match self.lease.client().execute(&statement, &refs).await {
+            // Failing before it ran, so outside a transaction it can run again.
+            Err(err)
+                if reused
+                    && !self.in_transaction
+                    && err.as_db_error().is_some_and(|db| stale_statement(db.code().code(), db.message())) =>
+            {
+                self.prepared.remove(sql);
+                let statement = self.prepare_kept(sql).await?;
+                self.lease.client().execute(&statement, &refs).await.map_err(|err| pg_error(&err))
+            }
+            result => result.map_err(|err| {
+                if err.as_db_error().is_some_and(|db| stale_statement(db.code().code(), db.message())) {
+                    self.prepared.remove(sql);
+                }
+                pg_error(&err)
+            }),
+        }
+    }
+
+    async fn prepare_kept(&mut self, sql: &str) -> Result<tokio_postgres::Statement, QueryError> {
+        let statement = self.lease.client().prepare(sql).await.map_err(|err| pg_error(&err))?;
+        self.prepared.insert(sql, statement.clone());
+        Ok(statement)
     }
 
     // The statement's notices so far. Dropped when no script is running.
@@ -160,41 +194,37 @@ impl StatementRunner for PgSession {
         sink: &Sink,
         cancel: &Cancel,
     ) -> StatementRun {
+        let run = self.stream_one(stmt, first_index, batch_rows, sink, cancel).await;
+        // A cancel that came too late for its statement would otherwise stop the next one.
+        if !self.lease.pending_cancel().settle(CANCEL_GRACE).await {
+            self.lease.broken = true;
+        }
+        run
+    }
+}
+
+impl PgSession {
+    async fn stream_one(
+        &mut self,
+        stmt: &str,
+        first_index: usize,
+        batch_rows: usize,
+        sink: &Sink,
+        cancel: &Cancel,
+    ) -> StatementRun {
         let started = Instant::now();
-        let _server_cancel = cancel.on_server(self.lease.engine().server_cancel(self.lease.cancel_token()));
+        let server_cancel = self.lease.engine().server_cancel(self.lease.cancel_token(), self.lease.pending_cancel());
+        let _server_cancel = cancel.on_server(server_cancel);
         let local = self.lease.engine().options.local.clone();
         // Ones raised by the session's own setup and probes.
         self.lease.notices().reset();
-        let fail = |error: QueryError, summary: Option<ResultSummary>| async move {
-            emit(
-                sink,
-                ScriptEvent::Result(Box::new(StatementResult {
-                    result_index: first_index,
-                    statement: stmt.into(),
-                    summary,
-                    error: Some(error.clone()),
-                    ..Default::default()
-                })),
-            )
-            .await;
-            StatementRun { sets: 1, error: Some(error) }
+        let fail = |error: QueryError, summary: Option<ResultSummary>| {
+            statement_result(sink, first_index, stmt, summary, Some(error))
         };
 
-        // set_config() can turn read-only off, so each statement turns it on again, pipelined with the prepare.
-        let read_only = async {
-            if self.read_only() {
-                let _ = self.simple(READ_ONLY_SETUP).await;
-            }
-        };
-        // The simple protocol reports no column types or origins, so prepare the statement to get them.
-        let (_, prepared) = tokio::join!(read_only, self.lease.client().prepare(stmt));
-        let (types, origins): (Vec<Type>, Vec<Option<ColumnOrigin>>) = match prepared {
-            Ok(prepared) => prepared.columns().iter().map(|c| (c.type_().clone(), origin(c))).unzip(),
-            Err(err) if err.as_db_error().is_some() || self.lease.client().is_closed() => {
-                self.send_notices(first_index, sink).await;
-                return fail(mark_cancelled(pg_error(&err), cancel), None).await;
-            }
-            Err(_) => (Vec::new(), Vec::new()),
+        let (types, origins) = match self.column_types(stmt, first_index, sink, cancel).await {
+            Ok(typed) => typed,
+            Err(error) => return fail(error, None).await,
         };
         let stream = match self.lease.client().simple_query_raw(stmt).await {
             Ok(stream) => stream,
@@ -236,22 +266,12 @@ impl StatementRunner for PgSession {
             };
             match message {
                 Some(Ok(SimpleQueryMessage::RowDescription(described))) => {
-                    let columns: Arc<[ColumnMeta]> = described
-                        .iter()
-                        .enumerate()
-                        .map(|(i, c)| ColumnMeta {
-                            name: c.name().to_string(),
-                            type_name: types.get(i).map(type_name).unwrap_or_default(),
-                            origin: origins.get(i).cloned().flatten(),
-                        })
-                        .collect();
-                    let decoders = (0..columns.len())
-                        .map(|i| types.get(i).map_or(Decoder::Text, |t| Decoder::for_oid(t.oid())))
-                        .collect();
+                    let (columns, decoders) = described_columns(&described, &types, &origins);
                     emit(
                         sink,
                         ScriptEvent::Meta {
                             result_index: first_index,
+                            statement_start: first_index,
                             columns: columns.clone(),
                             statement: stmt.into(),
                         },
@@ -261,23 +281,18 @@ impl StatementRunner for PgSession {
                     set = Some((columns, decoders, ChunkBuilder::new(width, batch_rows.min(1024)), 0));
                 }
                 Some(Ok(SimpleQueryMessage::Row(row))) => {
-                    let Some((columns, decoders, builder, rows)) = set.as_mut() else { continue };
-                    // After a SET client_encoding, like a LATIN1 dump's, the server's text may not be UTF-8.
-                    let decoded = decoders.iter().enumerate().try_for_each(|(i, decoder)| {
-                        decoder.push(row.try_get(i)?, &local, builder);
-                        Ok(())
-                    });
-                    if let Err(err) = decoded {
-                        let summary = close_set(set.take(), first_index, sink, started).await;
-                        self.send_notices(first_index, sink).await;
-                        return fail(decode_error(&err), summary).await;
-                    }
-                    builder.end_row();
-                    *rows += 1;
-                    if builder.rows() >= batch_rows {
-                        let full = std::mem::replace(builder, ChunkBuilder::new(columns.len(), batch_rows.min(1024)));
-                        emit(sink, ScriptEvent::Rows { result_index: first_index, chunk: Arc::new(full.finish()) })
-                            .await;
+                    let Some(open) = set.as_mut() else { continue };
+                    match push_row(open, &row, &local, batch_rows) {
+                        Ok(Some(full)) => {
+                            emit(sink, ScriptEvent::Rows { result_index: first_index, chunk: Arc::new(full.finish()) })
+                                .await;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            let summary = close_set(set.take(), first_index, sink, started).await;
+                            self.send_notices(first_index, sink).await;
+                            return fail(decode_error(&err), summary).await;
+                        }
                     }
                 }
                 Some(Ok(SimpleQueryMessage::CommandComplete(affected))) => {
@@ -286,17 +301,7 @@ impl StatementRunner for PgSession {
                         None => summary_for_exec(affected, started),
                     };
                     self.send_notices(first_index, sink).await;
-                    emit(
-                        sink,
-                        ScriptEvent::Result(Box::new(StatementResult {
-                            result_index: first_index,
-                            statement: stmt.into(),
-                            summary: Some(summary),
-                            ..Default::default()
-                        })),
-                    )
-                    .await;
-                    return StatementRun { sets: 1, error: None };
+                    return statement_result(sink, first_index, stmt, Some(summary), None).await;
                 }
                 Some(Ok(_)) => {}
                 Some(Err(err)) => {
@@ -308,6 +313,91 @@ impl StatementRunner for PgSession {
             }
         }
     }
+
+    // The simple protocol reports no column types or origins, so prepare the statement to get them.
+    async fn column_types(
+        &mut self,
+        stmt: &str,
+        first_index: usize,
+        sink: &Sink,
+        cancel: &Cancel,
+    ) -> Result<(Vec<Type>, Vec<Option<ColumnOrigin>>), QueryError> {
+        // set_config() can turn read-only off, so each statement turns it on again, pipelined with the prepare.
+        let read_only = async {
+            if self.read_only() {
+                let _ = self.simple(READ_ONLY_SETUP).await;
+            }
+        };
+        let prepare =
+            async { if may_return_rows(stmt) { Some(self.lease.client().prepare(stmt).await) } else { None } };
+        let (_, prepared) = tokio::join!(read_only, prepare);
+        Ok(match prepared {
+            None => (Vec::new(), Vec::new()),
+            Some(Ok(prepared)) => prepared.columns().iter().map(|c| (c.type_().clone(), origin(c))).unzip(),
+            // The driver can't prepare its type lookup again, so this connection is replaced after the run.
+            Some(Err(err))
+                if err.as_db_error().is_some_and(|db| lost_driver_statement(db.code().code(), db.message(), stmt)) =>
+            {
+                self.lease.broken = true;
+                (Vec::new(), Vec::new())
+            }
+            Some(Err(err)) if err.as_db_error().is_some() || self.lease.client().is_closed() => {
+                self.send_notices(first_index, sink).await;
+                return Err(mark_cancelled(pg_error(&err), cancel));
+            }
+            Some(Err(_)) => (Vec::new(), Vec::new()),
+        })
+    }
+}
+
+async fn statement_result(
+    sink: &Sink,
+    result_index: usize,
+    stmt: &str,
+    summary: Option<ResultSummary>,
+    error: Option<QueryError>,
+) -> StatementRun {
+    let result =
+        StatementResult { result_index, statement: stmt.into(), summary, error: error.clone(), ..Default::default() };
+    emit(sink, ScriptEvent::Result(Box::new(result))).await;
+    StatementRun { sets: 1, error }
+}
+
+fn described_columns(
+    described: &[SimpleColumn],
+    types: &[Type],
+    origins: &[Option<ColumnOrigin>],
+) -> (Arc<[ColumnMeta]>, Vec<Decoder>) {
+    let columns: Arc<[ColumnMeta]> = described
+        .iter()
+        .enumerate()
+        .map(|(i, c)| ColumnMeta {
+            name: c.name().to_string(),
+            type_name: types.get(i).map(type_name).unwrap_or_default(),
+            origin: origins.get(i).cloned().flatten(),
+        })
+        .collect();
+    let decoders =
+        (0..columns.len()).map(|i| types.get(i).map_or(Decoder::Text, |t| Decoder::for_oid(t.oid()))).collect();
+    (columns, decoders)
+}
+
+// After a SET client_encoding, like a LATIN1 dump's, the server's text may not be UTF-8.
+fn push_row(
+    set: &mut SetState,
+    row: &SimpleQueryRow,
+    local: &TimeZone,
+    batch_rows: usize,
+) -> Result<Option<ChunkBuilder>, tokio_postgres::Error> {
+    let (columns, decoders, builder, rows) = set;
+    decoders.iter().enumerate().try_for_each(|(i, decoder)| {
+        decoder.push(row.try_get(i)?, local, builder);
+        Ok(())
+    })?;
+    builder.end_row();
+    *rows += 1;
+    let full = builder.rows() >= batch_rows;
+    Ok(full.then(|| std::mem::replace(builder, ChunkBuilder::new(columns.len(), batch_rows.min(1024)))))
 }
 
 type SetState = (Arc<[ColumnMeta]>, Vec<Decoder>, ChunkBuilder, usize);
@@ -344,11 +434,100 @@ fn moves_savepoints(stmt: &str) -> bool {
     )
 }
 
-pub(crate) fn mark_cancelled(mut error: QueryError, cancel: &Cancel) -> QueryError {
-    if cancel.is_cancelled() {
-        error.cancelled = true;
+// Statements that can't return rows skip the prepare. RETURNING anywhere, even in a string, keeps it.
+fn may_return_rows(stmt: &str) -> bool {
+    let keyword = first_keyword(strip_leading_comments(stmt));
+    let rowless = matches!(
+        keyword.as_str(),
+        "INSERT"
+            | "UPDATE"
+            | "DELETE"
+            | "MERGE"
+            | "CREATE"
+            | "ALTER"
+            | "DROP"
+            | "TRUNCATE"
+            | "COMMENT"
+            | "GRANT"
+            | "REVOKE"
+            | "SET"
+            | "RESET"
+            | "BEGIN"
+            | "START"
+            | "COMMIT"
+            | "END"
+            | "ROLLBACK"
+            | "ABORT"
+            | "SAVEPOINT"
+            | "RELEASE"
+            | "LOCK"
+            | "DISCARD"
+            | "VACUUM"
+            | "CLUSTER"
+            | "REINDEX"
+            | "REFRESH"
+            | "LISTEN"
+            | "UNLISTEN"
+            | "NOTIFY"
+            | "CHECKPOINT"
+            | "DO"
+    );
+    !rowless || stmt.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w.eq_ignore_ascii_case("returning"))
+}
+
+// The driver's own statements are named s1, s2...; DISCARD ALL or a transaction pooler drops them on the server.
+fn lost_driver_statement(code: &str, message: &str, stmt: &str) -> bool {
+    let name = message.strip_prefix("prepared statement \"").and_then(|rest| rest.strip_suffix("\" does not exist"));
+    code == "26000"
+        && name.is_some_and(|name| {
+            name.strip_prefix('s').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                && !stmt.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w.eq_ignore_ascii_case(name))
+        })
+}
+
+// Gone from the server (DEALLOCATE, DISCARD ALL, another pooled server) or invalidated by a schema change.
+fn stale_statement(code: &str, message: &str) -> bool {
+    code == "26000" || (code == "0A000" && message.starts_with("cached plan must not change result type"))
+}
+
+// The statements execute_params prepared last, newest first.
+struct Prepared<S> {
+    kept: Vec<(String, S)>,
+}
+
+impl<S> Default for Prepared<S> {
+    fn default() -> Self {
+        Self { kept: Vec::new() }
     }
-    error
+}
+
+impl<S: Clone> Prepared<S> {
+    fn get(&mut self, sql: &str) -> Option<S> {
+        let at = self.kept.iter().position(|(text, _)| text == sql)?;
+        let entry = self.kept.remove(at);
+        let statement = entry.1.clone();
+        self.kept.insert(0, entry);
+        Some(statement)
+    }
+
+    fn insert(&mut self, sql: &str, statement: S) {
+        self.remove(sql);
+        self.kept.insert(0, (sql.to_owned(), statement));
+        self.kept.truncate(PREPARED_KEPT);
+    }
+
+    fn remove(&mut self, sql: &str) {
+        self.kept.retain(|(text, _)| text != sql);
+    }
+
+    fn clear(&mut self) {
+        self.kept.clear();
+    }
+}
+
+// A run that finished stays, even when Stop came too late to cut it short.
+fn cut_short(cancel_requested: bool, result: &Result<usize, QueryError>) -> bool {
+    cancel_requested && matches!(result, Err(error) if error.cancelled)
 }
 
 // Sent as text so the server converts the UI's strings and numbers to whatever the statement needs.
@@ -423,6 +602,99 @@ mod tests {
         for stmt in ["SELECT 1", "UPDATE t SET a = 1", "CALL p()", "DO $$ BEGIN NULL; END $$"] {
             assert!(!moves_savepoints(stmt), "{stmt}");
         }
+    }
+
+    #[test]
+    fn only_a_run_cut_short_by_its_cancel_is_rewound() {
+        assert!(!cut_short(true, &Ok(3)));
+        assert!(cut_short(true, &Err(QueryError::cancelled())));
+        assert!(!cut_short(false, &Err(QueryError::message("syntax error"))));
+        assert!(!cut_short(true, &Err(QueryError::message("syntax error"))));
+    }
+
+    #[test]
+    fn only_statements_that_may_return_rows_are_prepared() {
+        for stmt in [
+            "INSERT INTO t VALUES (1)",
+            "-- seed\ninsert into t select * from s",
+            "UPDATE t SET a = 1",
+            "DELETE FROM t",
+            "CREATE TABLE t AS SELECT 1",
+            "ALTER TABLE t ADD c int",
+            "SET search_path = x",
+            "DO $$ BEGIN NULL; END $$",
+            "COMMIT",
+        ] {
+            assert!(!may_return_rows(stmt), "{stmt}");
+        }
+        for stmt in [
+            "SELECT 1",
+            "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+            "INSERT INTO t VALUES (1) RETURNING id",
+            "update t set a = 1\nreturning\n*",
+            "MERGE INTO t USING s ON true WHEN MATCHED THEN DELETE RETURNING *",
+            "DELETE FROM t WHERE note = 'returning'",
+            "VALUES (1)",
+            "TABLE t",
+            "SHOW search_path",
+            "EXPLAIN INSERT INTO t VALUES (1)",
+            "CALL p()",
+            "FETCH ALL FROM c",
+            "EXECUTE q",
+            "COPY t TO STDOUT",
+            "",
+        ] {
+            assert!(may_return_rows(stmt), "{stmt}");
+        }
+    }
+
+    #[test]
+    fn a_driver_statement_dropped_by_the_server_is_told_apart() {
+        let lost = |name: &str| format!("prepared statement \"{name}\" does not exist");
+        assert!(lost_driver_statement("26000", &lost("s1"), "SELECT * FROM t"));
+        assert!(lost_driver_statement("26000", &lost("s12"), "SELECT 1"));
+        assert!(!lost_driver_statement("26000", &lost("s1"), "EXECUTE s1"));
+        assert!(!lost_driver_statement("26000", &lost("s1"), "explain execute S1(2)"));
+        assert!(!lost_driver_statement("26000", &lost("mine"), "EXECUTE mine"));
+        assert!(!lost_driver_statement("26000", &lost("s"), "SELECT 1"));
+        assert!(!lost_driver_statement("42P01", &lost("s1"), "SELECT 1"));
+    }
+
+    #[test]
+    fn prepared_statements_are_reused_and_bounded() {
+        let mut prepared = Prepared::default();
+        let prepares = std::cell::Cell::new(0);
+        let run = |prepared: &mut Prepared<usize>, sql: &str| {
+            prepared.get(sql).unwrap_or_else(|| {
+                prepares.set(prepares.get() + 1);
+                prepared.insert(sql, prepares.get());
+                prepares.get()
+            })
+        };
+        let batch = "INSERT INTO t VALUES ($1), ($2)";
+        let first = run(&mut prepared, batch);
+        for _ in 0..1000 {
+            assert_eq!(run(&mut prepared, batch), first);
+        }
+        assert_eq!(prepares.get(), 1);
+
+        for i in 0..PREPARED_KEPT {
+            run(&mut prepared, &format!("INSERT INTO t{i} VALUES ($1)"));
+        }
+        assert_eq!(prepared.kept.len(), PREPARED_KEPT);
+        assert!(prepared.get(batch).is_none(), "the oldest text is dropped");
+        prepared.remove("INSERT INTO t3 VALUES ($1)");
+        assert!(prepared.get("INSERT INTO t3 VALUES ($1)").is_none());
+        prepared.clear();
+        assert!(prepared.kept.is_empty());
+    }
+
+    #[test]
+    fn a_statement_the_server_lost_or_invalidated_is_stale() {
+        assert!(stale_statement("26000", "prepared statement \"s3\" does not exist"));
+        assert!(stale_statement("0A000", "cached plan must not change result type"));
+        assert!(!stale_statement("0A000", "cannot insert into column \"id\""));
+        assert!(!stale_statement("23505", "duplicate key value violates unique constraint \"t_pkey\""));
     }
 
     #[test]

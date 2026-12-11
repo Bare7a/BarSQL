@@ -6,7 +6,7 @@ use barsql_core::DriverType;
 use barsql_sql::dml::sql_type_for;
 use serde::{Deserialize, Serialize};
 
-use crate::csv::{CsvField, CsvReader, Source, csv_values};
+use crate::csv::{CsvReader, Source, csv_values};
 use crate::json_import::JsonShape;
 
 const CANDIDATE_DELIMITERS: [char; 4] = [',', ';', '\t', '|'];
@@ -70,21 +70,28 @@ pub fn sniff_delimiter(sample: &str) -> char {
     best.0
 }
 
+// Records, not lines: a line break inside quotes stays in its field.
 fn sample_lines(sample: &str, max: usize) -> Vec<String> {
-    let normalized = sample.replace("\r\n", "\n");
-    let raw: Vec<&str> = normalized.split('\n').collect();
     let mut out = Vec::new();
-    for (i, line) in raw.iter().enumerate() {
-        if line.is_empty() {
+    let (mut line, mut in_quotes) = (String::new(), false);
+    for c in sample.chars() {
+        if c == '"' {
+            in_quotes = !in_quotes;
+        } else if c == '\n' && !in_quotes {
+            let record = line.strip_suffix('\r').unwrap_or(&line);
+            if !record.is_empty() {
+                out.push(record.to_string());
+                if out.len() == max {
+                    return out;
+                }
+            }
+            line.clear();
             continue;
         }
-        if i == raw.len() - 1 && !sample.ends_with('\n') && !out.is_empty() {
-            break;
-        }
-        out.push(line.to_string());
-        if out.len() == max {
-            break;
-        }
+        line.push(c);
+    }
+    if out.is_empty() && !line.is_empty() {
+        out.push(line);
     }
     out
 }
@@ -127,24 +134,46 @@ pub const INFER_JSON: &str = "json";
 const INFER_ORDER: [&str; 5] = [INFER_BOOL, INFER_INT, INFER_FLOAT, INFER_DATE, INFER_TIMESTAMP];
 
 pub fn infer_column_type<S: AsRef<str>>(samples: &[S]) -> &'static str {
-    let mut fits = [true; 5];
-    let mut seen = false;
+    let mut fit = TypeFit::default();
     for raw in samples {
-        let v = raw.as_ref().trim();
+        fit.add(raw.as_ref());
+    }
+    fit.inferred()
+}
+
+// infer_column_type one value at a time.
+#[derive(Clone, Copy)]
+struct TypeFit {
+    fits: [bool; 5],
+    seen: bool,
+}
+
+impl Default for TypeFit {
+    fn default() -> Self {
+        Self { fits: [true; 5], seen: false }
+    }
+}
+
+impl TypeFit {
+    fn add(&mut self, raw: &str) {
+        let v = raw.trim();
         if v.is_empty() {
-            continue;
+            return;
         }
-        seen = true;
+        self.seen = true;
         for (i, t) in INFER_ORDER.iter().enumerate() {
-            if fits[i] && !matches_type(t, v) {
-                fits[i] = false;
+            if self.fits[i] && !matches_type(t, v) {
+                self.fits[i] = false;
             }
         }
     }
-    if !seen {
-        return INFER_TEXT;
+
+    fn inferred(&self) -> &'static str {
+        if !self.seen {
+            return INFER_TEXT;
+        }
+        INFER_ORDER.iter().zip(self.fits).find(|(_, fits)| *fits).map_or(INFER_TEXT, |(t, _)| t)
     }
-    INFER_ORDER.iter().zip(fits).find(|(_, fits)| *fits).map_or(INFER_TEXT, |(t, _)| t)
 }
 
 fn matches_type(t: &str, v: &str) -> bool {
@@ -236,14 +265,18 @@ pub fn preview_file(path: &Path, driver: &DriverType, opts: &CsvOptions) -> Resu
     }
     let mut file = File::open(path).map_err(|e| open_error(path, &e))?;
     let total_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let scanned = scan(&mut file, opts, total_bytes);
+    let scanned = scan(&mut file, opts, total_bytes, true);
     let mut reader = new_reader(file, opts)?;
     let Sample { columns, rows, truncated } = read_sample(&mut reader, opts.has_header, PREVIEW_ROW_LIMIT)?;
     if columns.is_empty() {
         return Err("the file has no columns".into());
     }
+    // From every row when the file was scanned.
     let inferred: Vec<String> = (0..columns.len())
-        .map(|i| infer_column_type(&rows.iter().filter_map(|r| r.get(i)).collect::<Vec<_>>()).to_string())
+        .map(|i| match &scanned {
+            Some(scan) => scan.types.get(i).copied().unwrap_or_default().inferred().to_string(),
+            None => infer_column_type(&rows.iter().filter_map(|r| r.get(i)).collect::<Vec<_>>()).to_string(),
+        })
         .collect();
     let sql_types = inferred.iter().map(|t| sql_type_for(driver, t).to_string()).collect();
     Ok(ImportPreview {
@@ -254,7 +287,7 @@ pub fn preview_file(path: &Path, driver: &DriverType, opts: &CsvOptions) -> Resu
         delimiter: reader.comma().to_string(),
         total_bytes,
         truncated,
-        total_rows: scanned.map_or(0, |scan| scan.rows),
+        total_rows: scanned.as_ref().map_or(0, |scan| scan.rows),
         not_utf8: scanned.is_some_and(|scan| scan.not_utf8) || reader.replaced() > 0,
         ..Default::default()
     })
@@ -273,17 +306,18 @@ pub fn open_error(path: &Path, err: &io::Error) -> String {
 // Uses the import's own reader settings. 0 when the file is too big to scan twice or a read fails part-way.
 // Always rewinds the file.
 pub fn count_rows(file: &mut File, opts: &CsvOptions, total_bytes: u64) -> u64 {
-    scan(file, opts, total_bytes).map_or(0, |scan| scan.rows)
+    scan(file, opts, total_bytes, false).map_or(0, |scan| scan.rows)
 }
 
-#[derive(Clone, Copy)]
 struct Scan {
     rows: u64,
     not_utf8: bool,
+    types: Vec<TypeFit>,
 }
 
-// count_rows' pass, which also notes bytes that weren't UTF-8. None where count_rows gives 0.
-fn scan(file: &mut File, opts: &CsvOptions, total_bytes: u64) -> Option<Scan> {
+// count_rows' pass, which also notes bytes that weren't UTF-8 and, with `infer`, each column's type. None where
+// count_rows gives 0.
+fn scan(file: &mut File, opts: &CsvOptions, total_bytes: u64, infer: bool) -> Option<Scan> {
     let scanned = (|| -> Option<Scan> {
         if total_bytes > MAX_ROW_COUNT_BYTES {
             return None;
@@ -293,11 +327,19 @@ fn scan(file: &mut File, opts: &CsvOptions, total_bytes: u64) -> Option<Scan> {
         if opts.has_header {
             reader.read().ok()?;
         }
-        let mut rows = 0;
+        let (mut rows, mut types) = (0, Vec::<TypeFit>::new());
         loop {
             match reader.read() {
-                Ok(Some(_)) => rows += 1,
-                Ok(None) => return Some(Scan { rows, not_utf8: reader.replaced() > 0 }),
+                Ok(Some(record)) => {
+                    rows += 1;
+                    if infer && types.len() < record.len() {
+                        types.resize(record.len(), TypeFit::default());
+                    }
+                    for (fit, field) in types.iter_mut().zip(record) {
+                        fit.add(&field.value);
+                    }
+                }
+                Ok(None) => return Some(Scan { rows, not_utf8: reader.replaced() > 0, types }),
                 Err(_) => return None,
             }
         }
@@ -341,10 +383,6 @@ fn pad_row(row: &[String], width: usize) -> Vec<String> {
     (0..width).map(|i| row.get(i).cloned().unwrap_or_default()).collect()
 }
 
-pub fn fields_values(record: &[CsvField]) -> Vec<String> {
-    csv_values(record)
-}
-
 fn is_zero(v: &usize) -> bool {
     *v == 0
 }
@@ -370,6 +408,7 @@ mod tests {
             ("onlyone\nvalue\n", ','),
             ("", ','),
             ("a;b;c\n1;2;3\n4;5", ';'),
+            ("id;note\r\n1;\"line one\r\nline, two, three\"\r\n2;x\r\n", ';'),
         ];
         for (input, want) in cases {
             assert_eq!(sniff_delimiter(input), want, "{input:?}");
@@ -429,6 +468,18 @@ mod tests {
             assert_eq!(infer_column_type(samples), want, "{samples:?}");
         }
         assert_eq!(infer_column_type(&["1e400"]), INFER_TEXT);
+    }
+
+    #[test]
+    fn types_fit_every_row_of_a_scanned_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late.csv");
+        let rows: String = (0..PREVIEW_ROW_LIMIT + 50).map(|i| format!("{i},{i}\n")).collect();
+        std::fs::write(&path, format!("id,code\n{rows}7,n/a\n")).unwrap();
+        let opts = CsvOptions { has_header: true, ..Default::default() };
+        let preview = preview_file(&path, &DriverType::Sqlite, &opts).unwrap();
+        assert!(preview.truncated);
+        assert_eq!(preview.inferred_types, [INFER_INT, INFER_TEXT]);
     }
 
     #[test]

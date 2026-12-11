@@ -2,8 +2,9 @@ mod bastion;
 
 use std::path::PathBuf;
 
-use barsql_core::SshConfig;
 use barsql_core::config::{SSH_AUTH_KEY, SSH_AUTH_PASSWORD};
+use barsql_core::{ConnectionConfig, DriverType, SshConfig};
+use barsql_db::Engine;
 use barsql_db::ssh::{SshOptions, SshTunnel, parse_private_key};
 use bastion::{PASSWORD, USER, known_hosts, start_bastion, start_echo};
 use russh::keys::PublicKey;
@@ -57,6 +58,32 @@ async fn a_refused_target_names_the_failing_hop() {
 }
 
 #[tokio::test]
+async fn a_loopback_forward_reports_why_the_target_is_unreachable() {
+    let bastion = start_bastion().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = ConnectionConfig {
+        driver: DriverType::MySql,
+        host: "127.0.0.1".into(),
+        port: 1,
+        username: "root".into(),
+        database: "app".into(),
+        ssh: SshConfig {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            port: i64::from(bastion.port),
+            username: USER.into(),
+            auth: SSH_AUTH_PASSWORD.into(),
+            password: PASSWORD.into(),
+            known_hosts: known_hosts(&dir, bastion.port, Some(&bastion.key)).display().to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let err = Engine::connect(&cfg).await.err().expect("refused target");
+    assert!(err.message.contains("from the bastion"), "{err:?}");
+}
+
+#[tokio::test]
 async fn public_key_auth_works_and_encrypted_keys_need_their_passphrase() {
     let bastion = start_bastion().await;
     let dir = tempfile::tempdir().unwrap();
@@ -92,7 +119,7 @@ async fn an_unknown_bastion_is_refused_with_guidance() {
         .await
         .err()
         .expect("unknown host key");
-    assert!(err.message.contains("ssh-keyscan"), "{err:?}");
+    assert!(err.message.contains(&format!("ssh-keyscan -H -p {} 127.0.0.1", bastion.port)), "{err:?}");
 }
 
 #[tokio::test]

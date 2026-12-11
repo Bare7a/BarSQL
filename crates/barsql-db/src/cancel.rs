@@ -74,6 +74,14 @@ impl Drop for ServerCancelGuard {
     }
 }
 
+// A driver error that comes from a cancel is reported as one.
+pub(crate) fn mark_cancelled(mut error: QueryError, cancel: &Cancel) -> QueryError {
+    if cancel.is_cancelled() {
+        error.cancelled = true;
+    }
+    error
+}
+
 // A task that didn't finish either panicked or was aborted, as the runtime does when it shuts down.
 pub fn join_error(error: JoinError) -> QueryError {
     match error.try_into_panic() {

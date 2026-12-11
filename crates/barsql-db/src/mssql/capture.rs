@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::future::Future;
 use std::pin::pin;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use regex::Regex;
 use tracing::field::{Field, Visit};
@@ -21,18 +21,9 @@ pub(crate) enum Token {
     Info(String),
     // The batch's first error also comes back from tiberius, with its line, state and class.
     Error { code: u32, message: String },
-    Done { kind: DoneKind, status: u16, rows: u64 },
+    // DONE, DONEPROC or DONEINPROC: the batch treats them alike.
+    Done { status: u16, rows: u64 },
     EnvChange(String),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DoneKind {
-    // A statement of the batch.
-    Statement,
-    // A procedure the batch ran.
-    Procedure,
-    // A statement inside such a procedure.
-    InProcedure,
 }
 
 // DONE status bits, MS-TDS 2.2.7.6.
@@ -45,7 +36,7 @@ pub(crate) const DONE_SERVER_ERROR: u16 = 0x100;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
     Error,
-    Done(DoneKind),
+    Done,
     EnvChange,
     Info,
 }
@@ -59,9 +50,7 @@ fn role(meta: &Metadata<'_>) -> Option<Role> {
     }
     match meta.line()? {
         330 => Some(Role::Error),
-        354 => Some(Role::Done(DoneKind::Statement)),
-        360 => Some(Role::Done(DoneKind::Procedure)),
-        366 => Some(Role::Done(DoneKind::InProcedure)),
+        354 | 360 | 366 => Some(Role::Done),
         398 => Some(Role::EnvChange),
         405 => Some(Role::Info),
         _ => None,
@@ -93,6 +82,25 @@ pub(crate) async fn captured<F: Future>(tokens: &mut Vec<Token>, fut: F) -> F::O
     .await
 }
 
+// Like `captured`, but `tokens` can be taken while `fut` still runs.
+pub(crate) async fn captured_in<F: Future>(tokens: &Mutex<Vec<Token>>, fut: F) -> F::Output {
+    let mut fut = pin!(fut);
+    std::future::poll_fn(|cx| {
+        let outer = CURRENT.with(|current| current.borrow_mut().replace(Vec::new()));
+        let polled = tracing::dispatcher::with_default(&DISPATCH, || fut.as_mut().poll(cx));
+        let new = CURRENT.with(|current| std::mem::replace(&mut *current.borrow_mut(), outer)).unwrap_or_default();
+        if !new.is_empty() {
+            tokens.lock().unwrap_or_else(PoisonError::into_inner).extend(new);
+        }
+        polled
+    })
+    .await
+}
+
+pub(crate) fn take(tokens: &Mutex<Vec<Token>>) -> Vec<Token> {
+    std::mem::take(&mut *tokens.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
 struct Capture;
 
 impl Subscriber for Capture {
@@ -122,7 +130,7 @@ impl Subscriber for Capture {
         event.record(&mut fields);
         let token = match role {
             Role::Error => Some(Token::Error { code: fields.code, message: fields.message }),
-            Role::Done(kind) => parse_done(&fields.message).map(|(status, rows)| Token::Done { kind, status, rows }),
+            Role::Done => parse_done(&fields.message).map(|(status, rows)| Token::Done { status, rows }),
             Role::EnvChange => Some(Token::EnvChange(fields.message)),
             Role::Info => Some(Token::Info(fields.message)),
         };

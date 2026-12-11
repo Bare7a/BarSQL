@@ -2,8 +2,10 @@ mod data;
 mod plot;
 
 use std::rc::Rc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use barsql_db::ResultChunk;
 use barsql_sql::display_type;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::PopupMenuItem;
@@ -45,6 +47,9 @@ struct Column {
     type_name: SharedString,
 }
 
+// The labels shown, by the data, whether they are dates and the words for a blank.
+type Labels = (Rc<ChartData>, bool, SharedString, Rc<[SharedString]>);
+
 // A quick look at a result: values against labels, as grouped bars or lines, set up in a panel beside the plot.
 pub struct ChartView {
     grid: Entity<Grid>,
@@ -60,6 +65,9 @@ pub struct ChartView {
     // data by the rows and the picks.
     profiles: Option<(usize, Rc<Vec<Profile>>)>,
     data: Option<(usize, Settings, Rc<ChartData>)>,
+    // The chunks both were read from; streaming only adds to them, applied edits swap them.
+    chunks: Vec<Weak<ResultChunk>>,
+    labels: Option<Labels>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -97,6 +105,8 @@ impl ChartView {
             plot_scroll: ScrollHandle::new(),
             profiles: None,
             data: None,
+            chunks: Vec::new(),
+            labels: None,
             _subscriptions: subscriptions,
         }
     }
@@ -104,6 +114,16 @@ impl ChartView {
     // Profiles the first rows, and groups the values again when the rows or the picks change.
     fn sync(&mut self, cx: &App) -> (Rc<Vec<Profile>>, Rc<ChartData>) {
         let set = self.grid.read(cx).set();
+        let chunks: Vec<&Arc<ResultChunk>> = set.chunks().map(|(_, chunk)| chunk).collect();
+        let swapped = self.chunks.len() > chunks.len()
+            || self.chunks.iter().zip(&chunks).any(|(seen, chunk)| !std::ptr::eq(seen.as_ptr(), Arc::as_ptr(chunk)));
+        if swapped {
+            self.profiles = None;
+            self.data = None;
+        }
+        if swapped || self.chunks.len() != chunks.len() {
+            self.chunks = chunks.into_iter().map(Arc::downgrade).collect();
+        }
         let profiled = set.rows().min(PROFILE_ROWS);
         let profiles = match &self.profiles {
             Some((rows, profiles)) if *rows == profiled => profiles.clone(),
@@ -134,12 +154,37 @@ impl ChartView {
         cx.notify();
     }
 
+    // Built again only when the data or the words for a blank change, since the plot repaints on every pointer move.
+    fn labels(&mut self, profiles: &[Profile], data: &Rc<ChartData>, cx: &App) -> Rc<[SharedString]> {
+        // Dates without a time of day drop the zeros.
+        let dates = profiles.get(self.settings.label).is_some_and(|p| p.temporal)
+            && data.labels.iter().flatten().all(|label| midnight(label).is_some());
+        let blank = t(cx, "chart.blank");
+        if let Some((seen, was_dates, was_blank, labels)) = &self.labels
+            && Rc::ptr_eq(seen, data)
+            && *was_dates == dates
+            && *was_blank == blank
+        {
+            return labels.clone();
+        }
+        let labels: Rc<[SharedString]> = data
+            .labels
+            .iter()
+            .map(|label| match label.as_deref() {
+                Some(label) if dates => midnight(label).unwrap_or(label).into(),
+                label => label_text(label, &blank),
+            })
+            .collect();
+        self.labels = Some((data.clone(), dates, blank, labels.clone()));
+        labels
+    }
+
     fn plot_area(
         &self,
         rows: usize,
         columns: &[Column],
-        profiles: &[Profile],
         data: &Rc<ChartData>,
+        labels: Rc<[SharedString]>,
         window: &mut Window,
         cx: &App,
     ) -> AnyElement {
@@ -168,17 +213,6 @@ impl ChartView {
         let gutter = tick_labels.iter().map(|label| measure_text_width(label, font, window)).fold(0., f32::max) + 12.;
         let colors: Rc<[Hsla]> = data.series.iter().map(|series| slot_color(series.slot, theme)).collect();
         let names: Rc<[SharedString]> = data.series.iter().map(|series| series_name(series, columns, cx)).collect();
-        // Dates without a time of day drop the zeros.
-        let dates = profiles.get(self.settings.label).is_some_and(|p| p.temporal)
-            && data.labels.iter().flatten().all(|label| midnight(label).is_some());
-        let labels: Rc<[SharedString]> = data
-            .labels
-            .iter()
-            .map(|label| match label.as_deref() {
-                Some(label) if dates => midnight(label).unwrap_or(label).into(),
-                label => label_text(label, cx),
-            })
-            .collect();
         let width = min_width(labels.len(), data.series.len(), kind);
         let header = h_flex()
             .flex_none()
@@ -414,6 +448,7 @@ impl ChartView {
 impl Render for ChartView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (profiles, data) = self.sync(cx);
+        let labels = self.labels(&profiles, &data, cx);
         let grid = self.grid.read(cx);
         let (set, dialect) = (grid.set(), grid.dialect());
         let rows = set.rows();
@@ -425,9 +460,7 @@ impl Render for ChartView {
         h_flex()
             .size_full()
             .debug_selector(|| "result-chart".into())
-            .child(
-                div().flex_1().min_w_0().h_full().child(self.plot_area(rows, &columns, &profiles, &data, window, cx)),
-            )
+            .child(div().flex_1().min_w_0().h_full().child(self.plot_area(rows, &columns, &data, labels, window, cx)))
             .child(self.panel(&columns, &profiles, data.combines(), window, cx))
     }
 }
@@ -581,10 +614,10 @@ fn midnight(label: &str) -> Option<&str> {
 }
 
 // NULL as the grid writes it, and an empty label as words. A label keeps to one line.
-fn label_text(label: Option<&str>, cx: &App) -> SharedString {
+fn label_text(label: Option<&str>, blank: &SharedString) -> SharedString {
     match label {
         None => "NULL".into(),
-        Some("") => t(cx, "chart.blank"),
+        Some("") => blank.clone(),
         Some(text) => text.replace(['\n', '\r'], " ").into(),
     }
 }
@@ -599,7 +632,7 @@ mod tests {
     use std::rc::Rc;
     use std::sync::Arc;
 
-    use barsql_db::{ChunkBuilder, ColumnMeta};
+    use barsql_db::{ChunkBuilder, ColumnMeta, ResultSet};
     use gpui_kit::component::Root;
     use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 
@@ -650,5 +683,53 @@ mod tests {
         view.update(cx, |view, cx| view.edit(cx, |s| s.aggregate = Aggregate::Average));
         push(&[("East", "5")], cx);
         assert_eq!(picks(&view, cx), (0, vec![1], Aggregate::Average), "a used panel keeps its picks");
+    }
+
+    // Applied edits keep the row count, so the chart has to notice the rows themselves changed.
+    #[gpui_kit::test]
+    fn applied_edits_redraw_the_values(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let columns: Arc<[ColumnMeta]> = vec![
+            ColumnMeta { name: "region".into(), type_name: "TEXT".into(), ..Default::default() },
+            ColumnMeta { name: "sales".into(), type_name: "INTEGER".into(), ..Default::default() },
+        ]
+        .into();
+        let chunk = |sales: [&str; 2]| {
+            let mut chunk = ChunkBuilder::new(2, 2);
+            for (region, sales) in ["North", "South"].into_iter().zip(sales) {
+                chunk.push_text(|s| s.push_str(region));
+                chunk.push_number(|s| s.push_str(sales));
+                chunk.end_row();
+            }
+            Arc::new(chunk.finish())
+        };
+        let slot = Rc::new(RefCell::new(None));
+        let (out, set_columns) = (slot.clone(), columns.clone());
+        let window = cx.add_window(move |window, cx| {
+            let grid = cx.new(|cx| Grid::new(set_columns, cx));
+            let view = cx.new(|cx| ChartView::new(grid.clone(), window, cx));
+            *out.borrow_mut() = Some((grid, view.clone()));
+            Root::new(view, window, cx)
+        });
+        let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+        let (grid, view) = slot.borrow_mut().take().unwrap();
+        grid.update(cx, |grid, cx| grid.push(chunk(["3", "4"]), cx));
+        let values = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            view.read_with(cx, |view, _| view.shown().unwrap().series[0].values.clone())
+        };
+        assert_eq!(values(cx), [Some(3.), Some(4.)]);
+        let labels = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            view.read_with(cx, |view, _| view.labels.as_ref().map(|(.., labels)| labels.clone()).unwrap())
+        };
+        let first = labels(cx);
+        assert_eq!(&*first, ["North", "South"]);
+        assert!(Rc::ptr_eq(&first, &labels(cx)), "labels are kept between draws");
+        let mut edited = ResultSet::new(columns);
+        edited.push(chunk(["3", "40"]));
+        grid.update(cx, |grid, cx| grid.replace_set(edited, &[], cx));
+        assert_eq!(values(cx), [Some(3.), Some(40.)]);
+        assert!(!Rc::ptr_eq(&first, &labels(cx)), "and built again for new data");
     }
 }

@@ -85,7 +85,9 @@ fn the_command_palette_lists_what_the_focus_can_run(cx: &mut TestAppContext) {
     assert!(has(&idle, "Run all") && has(&idle, "Toggle sidebar") && has(&idle, "Begin transaction"), "{idle:?}");
     assert!(!has(&idle, "Commit transaction"));
     app.click("begin-txn");
-    app.wait_idle();
+    // A lone BEGIN leaves the tab idle before the server answers it.
+    let tab = app.tab();
+    app.settle(|cx| cx.update(|_, cx| tab.read(cx).in_transaction()));
     let open = labels(&mut app);
     assert!(has(&open, "Commit transaction") && has(&open, "Roll back transaction"), "{open:?}");
     assert!(!has(&open, "Begin transaction"));

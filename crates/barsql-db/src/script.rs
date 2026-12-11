@@ -151,8 +151,8 @@ pub(crate) async fn plan_rows<R: StatementRunner>(
     result
 }
 
-// The result set holding `column`. A measured plan comes after the statement's own results, which are dropped as
-// they arrive.
+// The result sets holding `column`, one per planned statement of a batch. A measured plan comes after each
+// statement's own results, which are dropped as they arrive.
 async fn plan_set<R: StatementRunner>(
     runner: &mut R,
     sql: &str,
@@ -166,26 +166,25 @@ async fn plan_set<R: StatementRunner>(
         run
     };
     let collect = async {
-        let mut plan: Option<(usize, PlanRows)> = None;
+        let mut plan: Option<PlanRows> = None;
+        let mut sets = Vec::new();
         while let Ok(event) = rx.recv().await {
             match event {
-                ScriptEvent::Meta { result_index, columns, .. }
-                    if plan.is_none() && columns.iter().any(|c| c.name == column) =>
-                {
-                    let names = columns.iter().map(|c| c.name.clone()).collect();
-                    plan = Some((result_index, PlanRows { columns: names, rows: Vec::new() }));
+                ScriptEvent::Meta { result_index, columns, .. } if columns.iter().any(|c| c.name == column) => {
+                    sets.push(result_index);
+                    let names = || columns.iter().map(|c| c.name.clone()).collect();
+                    plan.get_or_insert_with(|| PlanRows { columns: names(), rows: Vec::new() });
                 }
-                ScriptEvent::Rows { result_index, chunk } => {
-                    if let Some((_, rows)) = plan.as_mut().filter(|(ix, _)| *ix == result_index) {
-                        for r in 0..chunk.rows() {
-                            rows.rows.push((0..chunk.columns()).map(|c| chunk.cell(r, c).to_value()).collect());
-                        }
+                ScriptEvent::Rows { result_index, chunk } if sets.contains(&result_index) => {
+                    let rows = &mut plan.as_mut().expect("opened by its Meta").rows;
+                    for r in 0..chunk.rows() {
+                        rows.push((0..chunk.columns()).map(|c| chunk.cell(r, c).to_value()).collect());
                     }
                 }
                 _ => {}
             }
         }
-        plan.map(|(_, rows)| rows)
+        plan
     };
     let (run, plan) = tokio::join!(run, collect);
     match (run.error, plan) {
@@ -293,7 +292,8 @@ async fn run_plan<R: StatementRunner>(
             .await;
         }
         Err(_) => {
-            let meta = ScriptEvent::Meta { result_index: index, columns: res.columns.clone(), statement: stmt.into() };
+            let (columns, statement) = (res.columns.clone(), stmt.into());
+            let meta = ScriptEvent::Meta { result_index: index, statement_start: index, columns, statement };
             emit(sink, meta).await;
             let summary = res.summary.clone();
             if res.rows() > 0 {
@@ -350,4 +350,47 @@ pub(crate) fn touches_transaction(stmt: &str) -> bool {
             | "CALL"
             | "DO"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use barsql_sql::SHOWPLAN_COLUMN;
+
+    use super::*;
+    use crate::ChunkBuilder;
+
+    // STATISTICS XML on a two-statement batch: each statement's rows, then its plan.
+    struct Measured;
+
+    impl StatementRunner for Measured {
+        fn driver(&self) -> DriverType {
+            DriverType::SqlServer
+        }
+
+        async fn stream_statement(&mut self, _: &str, first: usize, _: usize, sink: &Sink, _: &Cancel) -> StatementRun {
+            let sets = [("id", "1"), (SHOWPLAN_COLUMN, "<a/>"), ("n", "2"), (SHOWPLAN_COLUMN, "<b/>")];
+            for (i, (name, value)) in sets.into_iter().enumerate() {
+                let columns: Arc<[ColumnMeta]> = vec![ColumnMeta { name: name.into(), ..Default::default() }].into();
+                let meta = ScriptEvent::Meta {
+                    result_index: first + i,
+                    statement_start: first,
+                    columns,
+                    statement: "".into(),
+                };
+                emit(sink, meta).await;
+                let mut builder = ChunkBuilder::new(1, 1);
+                builder.push_text(|s| s.push_str(value));
+                builder.end_row();
+                emit(sink, ScriptEvent::Rows { result_index: first + i, chunk: Arc::new(builder.finish()) }).await;
+            }
+            StatementRun { sets: sets.len(), error: None }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_measured_batch_keeps_every_statements_plan() {
+        let plan = plan_set(&mut Measured, "SELECT 1; SELECT 2", SHOWPLAN_COLUMN, &Cancel::new()).await.unwrap();
+        assert_eq!(plan.columns, [SHOWPLAN_COLUMN]);
+        assert_eq!(plan.rows, [vec![Value::Text("<a/>".into())], vec![Value::Text("<b/>".into())]]);
+    }
 }

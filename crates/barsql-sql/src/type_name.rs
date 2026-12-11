@@ -11,13 +11,18 @@ pub fn display_type(dialect: Option<SqlDialect>, raw: &str) -> String {
     }
 }
 
-// A quoted name keeps its case: `"Mood"` is not `mood`.
+// A quoted name or label keeps its case: `"Mood"` is not `mood`, nor `enum('LIVE')` `enum('live')`.
 fn lowercase_unquoted(raw: &str) -> String {
-    let mut quoted = false;
+    let mut quote: Option<char> = None;
     raw.chars()
         .map(|c| {
-            quoted ^= c == '"';
-            if quoted { c } else { c.to_ascii_lowercase() }
+            let inside = quote.is_some();
+            match quote {
+                Some(open) if c == open => quote = None,
+                None if matches!(c, '"' | '\'') => quote = Some(c),
+                _ => {}
+            }
+            if inside || quote.is_some() { c } else { c.to_ascii_lowercase() }
         })
         .collect()
 }
@@ -207,6 +212,9 @@ mod tests {
             (Some(SqlDialect::Sqlite), "VARCHAR(255)", "varchar(255)"),
             (Some(SqlDialect::MySql), "INT UNSIGNED", "int unsigned"),
             (Some(SqlDialect::TSql), "NVARCHAR(50)", "nvarchar(50)"),
+            (Some(SqlDialect::MySql), "ENUM('Draft','LIVE','it''s \"X\"')", "enum('Draft','LIVE','it''s \"X\"')"),
+            (Some(SqlDialect::MySql), "SET('A','b') NOT NULL", "set('A','b') not null"),
+            (Some(SqlDialect::Postgres), "\"Mood\"[]", "\"Mood\"[]"),
             (Some(SqlDialect::ClickHouse), "Nullable(String)", "Nullable(String)"),
             (Some(SqlDialect::ClickHouse), "DateTime64(3)", "DateTime64(3)"),
             (None, "TEXT", "text"),

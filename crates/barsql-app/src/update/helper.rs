@@ -172,39 +172,137 @@ impl Log {
     }
 }
 
+// Why the last Restart & Apply didn't install `version`, as the helper left it in the data folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateFailure {
+    pub version: String,
+    // The helper's exit code, see run_helper.
+    pub code: i32,
+    // The update log's last line, such as the OS error.
+    pub detail: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureReason {
+    Missing,
+    NoBackup,
+    SwapFailed,
+    RestoreFailed,
+    LaunchFailed,
+    AppStillRunning,
+    AdminFailed,
+    ReadOnlyVolume,
+}
+
+impl FailureReason {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::NoBackup => "noBackup",
+            Self::SwapFailed => "swapFailed",
+            Self::RestoreFailed => "restoreFailed",
+            Self::LaunchFailed => "launchFailed",
+            Self::AppStillRunning => "appStillRunning",
+            Self::AdminFailed => "adminFailed",
+            Self::ReadOnlyVolume => "readOnlyVolume",
+        }
+    }
+}
+
+impl UpdateFailure {
+    pub fn reason(&self) -> FailureReason {
+        match self.code {
+            12 => FailureReason::NoBackup,
+            13 => FailureReason::SwapFailed,
+            14 | 16 => FailureReason::RestoreFailed,
+            15 => FailureReason::LaunchFailed,
+            17 => FailureReason::AppStillRunning,
+            18 => FailureReason::AdminFailed,
+            19 => FailureReason::ReadOnlyVolume,
+            _ => FailureReason::Missing,
+        }
+    }
+}
+
+// Beside update.log: version, exit code and detail on three lines.
+const FAILURE_FILE: &str = "update-failure.txt";
+
+fn failure_path() -> PathBuf {
+    barsql_core::paths::data_dir().join(FAILURE_FILE)
+}
+
+// The failure of an update to a version newer than this build, so a later successful install clears it.
+pub fn update_failure() -> Option<UpdateFailure> {
+    read_failure(&failure_path(), crate::VERSION)
+}
+
+pub fn dismiss_update_failure() {
+    let _ = fs::remove_file(failure_path());
+}
+
+pub(crate) fn read_failure(path: &Path, current: &str) -> Option<UpdateFailure> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    let (version, code) = (lines.next()?.to_string(), lines.next()?.parse().ok()?);
+    let detail = lines.next().unwrap_or_default().to_string();
+    super::is_newer(&version, current).then_some(UpdateFailure { version, code, detail })
+}
+
+// Writes the failure beside the job's log, or removes an older one once the update is in place.
+fn record_outcome(job: &Job, code: i32) {
+    let Some(log) = &job.log else { return };
+    let path = log.with_file_name(FAILURE_FILE);
+    if code == 0 {
+        let _ = fs::remove_file(path);
+        return;
+    }
+    let text = fs::read_to_string(log).unwrap_or_default();
+    let last = text.lines().rfind(|line| !line.trim().is_empty()).unwrap_or_default();
+    let detail = last.split_once(' ').map_or(last, |(_, rest)| rest);
+    let _ = fs::write(path, format!("{}\n{code}\n{detail}\n", job.version));
+}
+
 // Exit codes: 10 the target is missing, 11 the new build is missing, 12 no backup, 13 the swap failed and
 // the backup is back, 14 the restore failed too, 15/16 the same after a failed launch, 17 the app didn't
-// exit, 18 the admin step was refused or failed. After 11, 12, 13 and 18 the old build launches again.
+// exit, 18 the admin step was refused or failed, 19 the app is on a read-only volume. After 11, 12, 13, 18
+// and 19 the old build launches again.
 pub(crate) fn run_helper(job: &Job, host: &impl Host) -> i32 {
     claim_staging(&job.new);
     let mut log = Log::create(job.log.as_deref());
     log.line(format!("helper start: target={} new={} pid={}", job.target.display(), job.new.display(), job.parent));
     if fs::symlink_metadata(&job.target).is_err() {
         log.line("target missing");
+        record_outcome(job, 10);
         return 10;
     }
     if job.parent > 0 && !host.exited(job.parent, PARENT_TIMEOUT) {
         log.line("the app did not exit in time, nothing changed");
+        record_outcome(job, 17);
         return 17;
     }
     let backup = backup_path(&job.target);
     let (code, as_admin) = put_in_place(job, &backup, host, &mut log);
+    // Recorded before each launch, so the started app finds it.
+    record_outcome(job, code);
     let code = match code {
         0 => match host.launch(&job.target) {
             Ok(()) => 0,
             Err(error) if as_admin => {
                 log.line(format!("launch failed: {error}, and the admin step kept no backup"));
+                record_outcome(job, 16);
                 16
             }
             Err(error) => {
                 log.line(format!("launch failed: {error}, restoring the backup"));
                 match restore(&backup, &job.target) {
                     Ok(()) => {
+                        record_outcome(job, 15);
                         let _ = host.launch(&job.target);
                         15
                     }
                     Err(error) => {
                         log.line(format!("restore failed: {error}"));
+                        record_outcome(job, 16);
                         16
                     }
                 }
@@ -247,7 +345,7 @@ fn put_in_place(job: &Job, backup: &Path, host: &impl Host, log: &mut Log) -> (i
         Ok(()) => (swap(&job.target, &job.new, backup, false, log), false),
         Err(error) if error.kind() == io::ErrorKind::ReadOnlyFilesystem => {
             log.line(format!("the app is on a read-only volume: {error}"));
-            (12, false)
+            (19, false)
         }
         Err(error) => {
             log.line(format!("asking for admin rights: {error}"));
@@ -412,7 +510,11 @@ fn register_version(target: &Path, version: &str, log: &mut Log) {
 #[cfg(not(windows))]
 fn register_version(_: &Path, _: &str, _: &mut Log) {}
 
-fn restore(backup: &Path, target: &Path) -> io::Result<()> {
+pub(crate) fn restore(backup: &Path, target: &Path) -> io::Result<()> {
+    // The target can be the helper's own running image, which Windows only lets go aside.
+    if cfg!(windows) {
+        return replace_target(target, backup, false);
+    }
     let _ = remove_any(target);
     rename_or_copy(backup, target)
 }
@@ -569,8 +671,9 @@ pub(crate) fn copy_any(from: &Path, to: &Path) -> io::Result<()> {
         }
         return Ok(());
     }
-    fs::copy(from, to)?;
-    Ok(())
+    // Not fs::copy: as root on macOS it clones the file and keeps its owner.
+    io::copy(&mut File::open(from)?, &mut File::create(to)?)?;
+    fs::set_permissions(to, meta.permissions())
 }
 
 #[cfg(unix)]
@@ -619,14 +722,24 @@ fn alive(pid: u32) -> bool {
 }
 
 fn launch(target: &Path) -> io::Result<()> {
-    let mut command = if cfg!(target_os = "macos") && target.extension().is_some_and(|ext| ext == "app") {
+    let open = cfg!(target_os = "macos") && target.extension().is_some_and(|ext| ext == "app");
+    let command = if open {
         let mut open = Command::new("open");
         open.arg("-n").arg(target);
         open
     } else {
         Command::new(target)
     };
+    start(command, open)
+}
+
+// `open` exits once the app has started, with an error when it couldn't.
+pub(crate) fn start(mut command: Command, wait: bool) -> io::Result<()> {
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     detach(&mut command);
-    command.spawn().map(|_| ())
+    if !wait {
+        return command.spawn().map(|_| ());
+    }
+    let status = command.status()?;
+    if status.success() { Ok(()) } else { Err(io::Error::other(format!("{command:?} failed: {status}"))) }
 }

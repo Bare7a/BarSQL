@@ -1,21 +1,23 @@
 mod schema;
 mod values;
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use barsql_core::{ConnectionConfig, DriverType, MessageLevel, QueryError, ServerMessage, Value};
-use barsql_sql::{first_keyword, strip_leading_comments};
+use barsql_sql::{first_keyword, quote_ident, strip_leading_comments};
 use jiff::tz::{Offset, TimeZone};
 use mysql_async::consts::StatusFlags;
 use mysql_async::prelude::Queryable;
 use mysql_async::{Column, Conn, Opts, OptsBuilder, Pool, PoolConstraints, PoolOpts, Row, SslOpts, Value as MyValue};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::cancel::mark_cancelled;
+use crate::engine::port_or;
 use crate::event::{MAX_MESSAGES, ScriptEvent, Sink, StatementResult, emit};
-use crate::postgres::port_or;
 use crate::script::{self, Buffered, StatementRun, StatementRunner, summary_for_exec, summary_for_rows};
-use crate::ssh::{Forward, SshOptions, TunnelSlot};
+use crate::ssh::{Forward, ForwardFailure, SshOptions, TunnelSlot};
 use crate::temporal::parse_offset;
 use crate::tls::TlsMode;
 use crate::{Cancel, ChunkBuilder, ColumnMeta, ColumnOrigin};
@@ -25,6 +27,10 @@ pub use values::{Decoder, type_name};
 
 const MAX_CONNECTIONS: usize = 10;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+// A cancelled statement may keep running this long before its connection is abandoned.
+const CANCEL_GRACE: Duration = Duration::from_secs(5);
+// So a connection whose server went away errors instead of waiting forever.
+const KEEPALIVE: Duration = Duration::from_secs(60);
 // Sessions start in UTC, as dumps do, whatever the server's zone. NOW() and TIMESTAMP literals follow it too.
 const SESSION_SETUP: &str = "SET time_zone = '+00:00'";
 // Makes the server refuse writes the SQL check can't see, like one inside a function.
@@ -41,6 +47,18 @@ pub struct MyConnectOptions {
     pub ssl_mode: String,
     pub ssh: Option<SshOptions>,
     pub read_only: bool,
+}
+
+// The USE is there because COM_RESET_CONNECTION keeps the database the last user switched to.
+fn session_setup(schema: &str, read_only: bool) -> Vec<String> {
+    let mut setup = vec![SESSION_SETUP.to_string()];
+    if !schema.is_empty() {
+        setup.push(format!("USE {}", quote_ident(&DriverType::MySql, schema)));
+    }
+    if read_only {
+        setup.push(READ_ONLY_SETUP.to_string());
+    }
+    setup
 }
 
 // Verify against the real host name, even through a tunnel.
@@ -73,6 +91,7 @@ pub struct MyEngine {
     opts: Opts,
     pool: Pool,
     permits: Arc<Semaphore>,
+    mariadb: OnceLock<bool>,
     _forward: Option<Forward>,
 }
 
@@ -98,13 +117,14 @@ impl MyEngine {
             .pass(Some(options.password.clone()))
             .db_name(Some(options.schema.clone()).filter(|s| !s.is_empty()))
             .prefer_socket(false)
+            .tcp_keepalive(Some(KEEPALIVE))
             .ssl_opts(ssl)
             .pool_opts(pool_opts)
             // Runs again each time the pool resets a connection.
-            .setup(vec![SESSION_SETUP])
+            .setup(session_setup(&options.schema, false))
             .into();
         let pooled: Opts = if options.read_only {
-            OptsBuilder::from_opts(opts.clone()).setup(vec![SESSION_SETUP, READ_ONLY_SETUP]).into()
+            OptsBuilder::from_opts(opts.clone()).setup(session_setup(&options.schema, true)).into()
         } else {
             opts.clone()
         };
@@ -114,6 +134,7 @@ impl MyEngine {
             opts,
             pool,
             permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            mariadb: OnceLock::new(),
             _forward: forward,
         });
         let conn = engine.get_conn().await?;
@@ -139,6 +160,13 @@ impl MyEngine {
         Ok(MyLease { conn, _permit: permit })
     }
 
+    // Catalog reads change no session state, so the pool needn't reset the connection after them.
+    pub(crate) async fn catalog_lease(self: &Arc<Self>) -> Result<MyLease, QueryError> {
+        let mut lease = self.lease().await?;
+        lease.conn.reset_connection(false);
+        Ok(lease)
+    }
+
     pub async fn session(self: &Arc<Self>) -> Result<MySession, QueryError> {
         let lease = self.lease().await?;
         let id = lease.conn.id();
@@ -149,6 +177,7 @@ impl MyEngine {
             in_transaction: false,
             reporting: false,
             time_zone: TimeZone::UTC,
+            abandoned: false,
         })
     }
 
@@ -161,7 +190,7 @@ impl MyEngine {
         tokio::time::timeout(CONNECT_TIMEOUT, self.pool.get_conn())
             .await
             .map_err(|_| QueryError::message("dial tcp: i/o timeout"))?
-            .map_err(my_error)
+            .map_err(|err| connect_error(err, self._forward.as_ref().map(|f| &f.failure)))
     }
 
     // Uses a fresh connection outside the pool so KILL works even when every pooled one is busy.
@@ -193,6 +222,8 @@ pub struct MySession {
     in_transaction: bool,
     reporting: bool,
     time_zone: TimeZone,
+    // Left to a statement a cancel couldn't stop.
+    abandoned: bool,
 }
 
 impl MySession {
@@ -203,7 +234,7 @@ impl MySession {
     // The driver drops the connection on an I/O error. MySQL's notice that it closed an idle one arrives out of
     // turn, which counts as one.
     pub fn is_broken(&self) -> bool {
-        self.lease.conn.is_disconnected()
+        self.abandoned || self.lease.conn.is_disconnected()
     }
 
     // The server rolls back what a closed connection had open.
@@ -351,11 +382,31 @@ impl StatementRunner for MySession {
         if self.read_only() && !reads_diagnostics(stmt) {
             let _ = self.lease.conn.query_drop(READ_ONLY_SETUP).await;
         }
+        let at = AtomicUsize::new(first_index);
         let run = {
             // Only while the statement runs, so a late cancel can't kill the queries after it.
             let _server_cancel = cancel.on_server(self.engine.server_cancel(self.id));
             let conn = &mut self.lease.conn;
-            stream_query(conn, stmt, first_index, batch_rows, self.reporting, &self.time_zone, sink, cancel).await
+            let (reporting, zone) = (self.reporting, &self.time_zone);
+            let query = stream_query(conn, stmt, first_index, batch_rows, reporting, zone, sink, cancel, &at);
+            until_abandoned(query, cancel, CANCEL_GRACE).await
+        };
+        // The KILL didn't land, or the connection is gone, so the connection is left to its statement.
+        let Some(run) = run else {
+            self.abandoned = true;
+            let error = QueryError::cancelled();
+            let index = at.load(Ordering::SeqCst);
+            if index == usize::MAX {
+                return StatementRun { sets: 0, error: Some(error) };
+            }
+            let result = StatementResult {
+                result_index: index,
+                statement: stmt.into(),
+                error: Some(error.clone()),
+                ..Default::default()
+            };
+            emit(sink, ScriptEvent::Result(Box::new(result))).await;
+            return StatementRun { sets: index - first_index + 1, error: Some(error) };
         };
         self.sync_transaction().await;
         if may_set_time_zone(stmt) && !self.is_broken() {
@@ -363,6 +414,17 @@ impl StatementRunner for MySession {
         }
         run
     }
+}
+
+// None when `run` is still going `grace` after a cancel.
+async fn until_abandoned<F: Future>(run: F, cancel: &Cancel, grace: Duration) -> Option<F::Output> {
+    let mut run = std::pin::pin!(run);
+    tokio::select! {
+        biased;
+        output = &mut run => return Some(output),
+        _ = cancel.cancelled() => {}
+    }
+    tokio::time::timeout(grace, run).await.ok()
 }
 
 // With `reporting`, a result's info line (like "Rows matched: 1  Changed: 1  Warnings: 0") comes before it as a
@@ -377,6 +439,8 @@ async fn stream_query(
     zone: &TimeZone,
     sink: &Sink,
     cancel: &Cancel,
+    // The result set being read, or usize::MAX once each has its result.
+    at: &AtomicUsize,
 ) -> StatementRun {
     let started = Instant::now();
     let mut index = first_index;
@@ -409,6 +473,7 @@ async fn stream_query(
         Err(err) => return fail(index, mark_cancelled(my_error(err), cancel)).await,
     };
     loop {
+        at.store(index, Ordering::SeqCst);
         let columns: Arc<[Column]> = result.columns().unwrap_or_else(|| Arc::from(Vec::new()));
         if columns.is_empty() {
             let affected = result.affected_rows();
@@ -434,7 +499,9 @@ async fn stream_query(
                 .map(|c| ColumnMeta { name: c.name_str().into_owned(), type_name: type_name(c), origin: origin(c) })
                 .collect();
             let decoders: Vec<Decoder> = columns.iter().map(Decoder::for_column).collect();
-            emit(sink, ScriptEvent::Meta { result_index: index, columns: meta.clone(), statement: stmt.into() }).await;
+            let (columns, statement) = (meta.clone(), stmt.into());
+            let event = ScriptEvent::Meta { result_index: index, statement_start: first_index, columns, statement };
+            emit(sink, event).await;
             let mut builder = ChunkBuilder::new(meta.len(), batch_rows.min(1024));
             let mut rows = 0usize;
             let failed = loop {
@@ -480,6 +547,7 @@ async fn stream_query(
         }
     }
     drop(result);
+    at.store(usize::MAX, Ordering::SeqCst);
     if reporting && warnings > 0 && !cancel.is_cancelled() {
         let messages = show_warnings(conn).await;
         let dropped = usize::from(warnings).saturating_sub(messages.len());
@@ -513,13 +581,6 @@ fn push_text_row(row: &Row, decoders: &[Decoder], zone: &TimeZone, builder: &mut
     builder.end_row();
 }
 
-fn mark_cancelled(mut error: QueryError, cancel: &Cancel) -> QueryError {
-    if cancel.is_cancelled() {
-        error.cancelled = true;
-    }
-    error
-}
-
 pub(crate) fn my_value(value: &Value) -> MyValue {
     match value {
         Value::Null => MyValue::NULL,
@@ -527,6 +588,14 @@ pub(crate) fn my_value(value: &Value) -> MyValue {
         Value::Int(i) => MyValue::Int(*i),
         Value::Float(f) => MyValue::Double(*f),
         Value::Text(s) => MyValue::Bytes(s.clone().into_bytes()),
+    }
+}
+
+// A new connection the tunnel had no channel for fails with the tunnel's reason, not the closed socket.
+fn connect_error(err: mysql_async::Error, tunnel: Option<&ForwardFailure>) -> QueryError {
+    match tunnel {
+        Some(tunnel) if !matches!(err, mysql_async::Error::Server(_)) => tunnel.take().unwrap_or_else(|| my_error(err)),
+        _ => my_error(err),
     }
 }
 
@@ -578,6 +647,45 @@ mod tests {
         assert!(MyConnectOptions::from_config(&cfg).unwrap().ssh.is_none());
         cfg.driver = DriverType::Postgres;
         assert!(crate::postgres::PgConnectOptions::from_config(&cfg).unwrap().ssh.is_none());
+    }
+
+    #[test]
+    fn a_connection_the_tunnel_refused_says_why() {
+        let closed = || mysql_async::Error::Io(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        let tunnel = ForwardFailure::default();
+        assert_eq!(connect_error(closed(), Some(&tunnel)).message, my_error(closed()).message);
+        tunnel.set(Some(QueryError::message("ssh tunnel: cannot reach db:3306 from the bastion: refused")));
+        let server = || {
+            mysql_async::Error::Server(mysql_async::ServerError {
+                code: 1045,
+                message: "Access denied".into(),
+                state: "28000".into(),
+            })
+        };
+        assert_eq!(connect_error(server(), Some(&tunnel)).message, "Access denied");
+        let err = connect_error(closed(), Some(&tunnel));
+        assert!(err.message.contains("from the bastion"), "{err:?}");
+        assert_eq!(connect_error(closed(), Some(&tunnel)).message, my_error(closed()).message, "said once");
+        assert_eq!(connect_error(closed(), None).message, my_error(closed()).message);
+    }
+
+    #[tokio::test]
+    async fn a_statement_the_cancel_cant_stop_is_abandoned() {
+        let cancel = Cancel::new();
+        assert_eq!(until_abandoned(async { 7 }, &cancel, Duration::ZERO).await, Some(7));
+        cancel.cancel();
+        let hung = until_abandoned(std::future::pending::<()>(), &cancel, Duration::from_millis(10));
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), hung).await, Ok(None));
+        let stopping = until_abandoned(tokio::time::sleep(Duration::from_millis(10)), &cancel, Duration::from_secs(5));
+        assert_eq!(stopping.await, Some(()));
+    }
+
+    #[test]
+    fn pooled_connections_return_to_the_configured_schema() {
+        assert_eq!(session_setup("shop", false), [SESSION_SETUP, "USE `shop`"]);
+        assert_eq!(session_setup("we`ird", true), [SESSION_SETUP, "USE `we``ird`", READ_ONLY_SETUP]);
+        assert_eq!(session_setup("", false), [SESSION_SETUP]);
+        assert_eq!(session_setup("", true), [SESSION_SETUP, READ_ONLY_SETUP]);
     }
 
     #[test]

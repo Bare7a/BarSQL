@@ -2,8 +2,7 @@ use std::fmt::Write as _;
 
 use super::LiteRef;
 use crate::ChunkBuilder;
-use crate::display::{push_bytes, push_float};
-use crate::postgres::MAX_SAFE_INTEGER;
+use crate::display::{MAX_SAFE_INTEGER, push_float};
 use crate::temporal::Timestamp;
 
 // Only TEXT in these columns parses as a time. Integers stay numbers.
@@ -11,7 +10,8 @@ pub fn is_time_type(decl_upper: &str) -> bool {
     matches!(decl_upper, "DATE" | "DATETIME" | "TIMESTAMP")
 }
 
-pub fn push(value: LiteRef<'_>, time_column: bool, out: &mut ChunkBuilder) {
+// Text as stored and a BLOB always in hex, since edits find their row by the shown value.
+pub fn push(value: LiteRef<'_>, _time_column: bool, out: &mut ChunkBuilder) {
     match value {
         LiteRef::Null => out.push_null(),
         LiteRef::Integer(i) if i128::from(i).abs() <= MAX_SAFE_INTEGER => out.push_number(|s| {
@@ -21,14 +21,11 @@ pub fn push(value: LiteRef<'_>, time_column: bool, out: &mut ChunkBuilder) {
             let _ = write!(s, "{i}");
         }),
         LiteRef::Real(f) => out.push_number(|s| push_float(f, s)),
-        LiteRef::Text(bytes) => {
-            let text = String::from_utf8_lossy(bytes);
-            match time_column.then(|| parse_time(&text)).flatten() {
-                Some(rfc3339) => out.push_text(|s| s.push_str(&rfc3339)),
-                None => out.push_text(|s| s.push_str(&text)),
-            }
-        }
-        LiteRef::Blob(bytes) => out.push_text(|s| push_bytes(bytes, s)),
+        LiteRef::Text(bytes) => out.push_text(|s| s.push_str(&String::from_utf8_lossy(bytes))),
+        LiteRef::Blob(bytes) => out.push_text(|s| {
+            s.push_str("\\x");
+            s.push_str(&hex::encode(bytes));
+        }),
     }
 }
 

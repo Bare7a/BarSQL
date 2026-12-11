@@ -64,7 +64,7 @@
       "mysql": null,
       "postgres": {
         "analyze": false,
-        "sql": "EXPLAIN (FORMAT JSON) SELECT 1"
+        "sql": "EXPLAIN (ANALYZE false, FORMAT JSON) SELECT 1"
       },
       "sqlite": null,
       "tsql": null

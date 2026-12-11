@@ -1,9 +1,10 @@
+use std::cell::OnceCell;
 use std::sync::Arc;
 use std::time::Duration;
 
 use barsql_core::DriverType;
 use barsql_db::Cell;
-use barsql_io::{RowField, match_ranges, row_fields, row_json};
+use barsql_io::{RowField, RowValues, match_ranges};
 use barsql_sql::display_type;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -33,6 +34,8 @@ const FILTER_DEBOUNCE: Duration = Duration::from_millis(150);
 // Rows wait for the focus to rest for SETTLE after one took SLOW_SHOW to lay out, so held arrow keys keep up.
 const SLOW_SHOW: Duration = Duration::from_millis(8);
 const SETTLE: Duration = Duration::from_millis(100);
+// Rows holding more cell text than this always wait for the focus to rest.
+const LARGE_ROW: usize = 256 * 1024;
 const HIDE_NULLS_KEY: &str = "barsql-json-hide-nulls";
 const VIEW_KEY: &str = "barsql-json-view";
 // Long values show their first lines; the cell viewer has the rest.
@@ -65,17 +68,22 @@ pub enum JsonPanelEvent {
 // Filters by key or value. Wrapping the filter in slashes makes it a regex.
 pub struct JsonPanel {
     row: Option<RowRef>,
+    // The row's cells, parsed once per row.
+    values: Option<RowValues>,
     next: Option<Option<RowRef>>,
     settling: Option<Task<()>>,
     filter: Entity<InputState>,
     editor: Entity<EditorState>,
     // Filter matches in `shown`.
     marks: RangeDecorationCollection,
-    shown: String,
+    // The row's JSON or the no-match note, built when the JSON view or Copy needs it.
+    shown: OnceCell<(String, bool)>,
+    query: String,
+    no_match: SharedString,
     // False while `shown` is the no-match note.
     matched: bool,
-    // `shown` hasn't reached the editor, which only the JSON view fills, as filling it highlights the text.
-    editor_stale: bool,
+    // What the editor holds, which only the JSON view fills, as filling it highlights the text.
+    editor_text: Option<String>,
     hide_nulls: bool,
     view: View,
     fields: Vec<RowField>,
@@ -109,14 +117,17 @@ impl JsonPanel {
         ];
         Self {
             row: None,
+            values: None,
             next: None,
             settling: None,
             filter,
             editor,
             marks,
-            shown: String::new(),
+            shown: OnceCell::new(),
+            query: String::new(),
+            no_match: SharedString::default(),
             matched: false,
-            editor_stale: false,
+            editor_text: None,
             hide_nulls: setting_bool(cx, HIDE_NULLS_KEY, false),
             view: match setting(cx, VIEW_KEY).as_deref() {
                 Some("fields") => View::Fields,
@@ -159,9 +170,19 @@ impl JsonPanel {
     }
 
     fn set_row(&mut self, row: Option<RowRef>, window: &mut Window, cx: &mut Context<Self>) {
+        self.values =
+            row.as_ref().map(|row| RowValues::new(&row.set, row.staged.as_deref(), row.row, &row.columns, row.dialect));
         self.row = row;
         self.refresh(window, cx);
         self.update_references(cx);
+    }
+
+    fn shown(&self) -> &(String, bool) {
+        self.shown.get_or_init(|| {
+            let json = self.values.as_ref().and_then(|values| values.json(&self.query, self.hide_nulls));
+            let matched = json.is_some();
+            (json.unwrap_or_else(|| self.no_match.to_string()), matched)
+        })
     }
 
     fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -185,37 +206,34 @@ impl JsonPanel {
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = &self.row else {
+        let Some(large) = self.values.as_ref().map(|values| values.text_len() > LARGE_ROW) else {
             cx.notify();
             return;
         };
         let started = cx.background_executor().now();
-        let query = self.filter.read(cx).value();
-        let (set, staged, dialect) = (&row.set, row.staged.as_deref(), row.dialect);
-        let json = row_json(set, staged, row.row, &row.columns, &query, self.hide_nulls, dialect);
+        self.query = self.filter.read(cx).value().to_string();
+        self.no_match = t(cx, "jsonViewer.noMatch");
+        self.shown = OnceCell::new();
         self.update_fields(cx);
-        self.matched = json.is_some();
-        let text = json.unwrap_or_else(|| t(cx, "jsonViewer.noMatch").to_string());
-        if text != self.shown {
-            self.shown = text;
-            self.editor_stale = true;
-        }
         if self.view == View::Json {
-            if self.editor_stale {
-                self.editor_stale = false;
-                let text = self.shown.clone();
+            let (text, matched) = self.shown().clone();
+            self.matched = matched;
+            if self.editor_text.as_ref() != Some(&text) {
+                self.editor_text = Some(text.clone());
                 self.editor.update(cx, |state, cx| state.set_value(text, window, cx));
             }
             // Set after the text, since replacing it would shift them.
             let color = cx.theme().primary.opacity(TINT_BORDER);
-            let found = if self.matched { match_ranges(&self.shown, &query) } else { Vec::new() };
+            let found = if self.matched { match_ranges(&self.shown().0, &self.query) } else { Vec::new() };
             let marks = found
                 .into_iter()
                 .map(|range| RangeDecoration::new(range).with_style(RangeDecorationStyle::Fill).with_color(color))
                 .collect();
             self.marks.set(marks, cx);
+        } else {
+            self.matched = self.values.as_ref().is_some_and(|values| values.matches(&self.query, self.hide_nulls));
         }
-        if self.settling.is_none() && cx.background_executor().now() - started >= self.slow_show {
+        if self.settling.is_none() && (large || cx.background_executor().now() - started >= self.slow_show) {
             self.settle(window, cx);
         }
         cx.notify();
@@ -230,11 +248,8 @@ impl JsonPanel {
 
     // Only the field list reads them.
     fn update_fields(&mut self, cx: &App) {
-        self.fields = match (&self.row, self.view) {
-            (Some(row), View::Fields) => {
-                let query = self.filter.read(cx).value();
-                row_fields(&row.set, row.staged.as_deref(), row.row, &row.columns, &query, self.hide_nulls, row.dialect)
-            }
+        self.fields = match (&self.values, self.view) {
+            (Some(values), View::Fields) => values.fields(&self.filter.read(cx).value(), self.hide_nulls),
             _ => Vec::new(),
         };
     }
@@ -270,7 +285,7 @@ impl JsonPanel {
 
     // Copies what's shown, filter applied.
     fn copy(&self, cx: &mut App) {
-        cx.write_to_clipboard(ClipboardItem::new_string(self.shown.clone()));
+        cx.write_to_clipboard(ClipboardItem::new_string(self.shown().0.clone()));
         toast::success(t(cx, "toast.copiedClipboard"), cx);
     }
 
@@ -282,7 +297,7 @@ impl JsonPanel {
 
     #[cfg(test)]
     pub fn text(&self) -> Option<&str> {
-        self.row.as_ref().map(|_| self.shown.as_str())
+        self.row.as_ref().map(|_| self.shown().0.as_str())
     }
 
     fn field(
@@ -716,6 +731,49 @@ mod tests {
         assert_eq!(values, [Some("7".to_string()), Some("bob".to_string())]);
     }
 
+    #[gpui_kit::test]
+    fn the_fields_view_builds_the_json_only_for_copy(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let (panel, cx) = cx.add_window_view(JsonPanel::new);
+        panel.update_in(cx, |panel, window, cx| panel.set_view(View::Fields, window, cx));
+        panel.update_in(cx, |panel, window, cx| panel.show(Some(row()), None, window, cx));
+        let built = |cx: &mut VisualTestContext| panel.read_with(cx, |panel, _| panel.shown.get().is_some());
+        assert!(!built(cx));
+        set_filter(&panel, "nick", cx);
+        assert!(!built(cx));
+        assert!(panel.read_with(cx, |panel, _| panel.matched));
+        cx.update(|window, cx| window.click("json-panel-copy", cx));
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("{\n  \"name\": {\n    \"nick\": \"ann\"\n  }\n}"));
+        set_filter(&panel, "zzz", cx);
+        assert!(!panel.read_with(cx, |panel, _| panel.matched), "Copy is off");
+    }
+
+    #[gpui_kit::test]
+    fn large_rows_wait_for_the_focus_to_rest(cx: &mut TestAppContext) {
+        let _env = Env::new(cx);
+        let (panel, cx) = cx.add_window_view(JsonPanel::new);
+        let columns: Arc<[ColumnMeta]> =
+            [ColumnMeta { name: "body".into(), type_name: "TEXT".into(), ..Default::default() }].into();
+        let mut builder = ChunkBuilder::new(1, 2);
+        for letter in ['a', 'b'] {
+            builder.push_text(|s| s.extend(std::iter::repeat_n(letter, super::LARGE_ROW + 1)));
+            builder.end_row();
+        }
+        let mut set = ResultSet::new(columns);
+        set.push(Arc::new(builder.finish()));
+        let show = |number, cx: &mut VisualTestContext| {
+            panel.update_in(cx, |panel, window, cx| panel.show(Some(numbered(&set, number)), None, window, cx))
+        };
+        let number = |cx: &mut VisualTestContext| panel.read_with(cx, |panel, _| panel.row.as_ref().unwrap().number);
+        show(1, cx);
+        show(2, cx);
+        assert_eq!(number(cx), 1, "not laid out per row change");
+        cx.executor().advance_clock(SETTLE);
+        cx.run_until_parked();
+        assert_eq!(number(cx), 2);
+    }
+
     fn set_filter(panel: &Entity<JsonPanel>, text: &'static str, cx: &mut VisualTestContext) {
         panel.update_in(cx, |panel, window, cx| {
             panel.filter.update(cx, |state, cx| state.set_value(text, window, cx));
@@ -810,7 +868,7 @@ mod tests {
         settle(cx, |cx| loaded(cx).is_some());
         let first = loaded(cx).unwrap();
         show(None, cx);
-        show(Some(people.clone()), cx);
+        show(Some(people), cx);
         assert!(!asking(cx), "a table seen before asks no more");
         assert_eq!(first.len(), 1);
         cx.update(|window, cx| window.click(("json-reference", 0usize), cx));
@@ -844,7 +902,7 @@ mod tests {
         panel.update_in(cx, |panel, window, cx| panel.show(Some(row()), None, window, cx));
         set_filter(&panel, "NICK", cx);
         let marked = panel.read_with(cx, |panel, cx| {
-            panel.marks.get_ranges(cx).into_iter().map(|range| panel.shown[range].to_string()).collect::<Vec<_>>()
+            panel.marks.get_ranges(cx).into_iter().map(|range| panel.shown().0[range].to_string()).collect::<Vec<_>>()
         });
         assert_eq!(marked, ["nick"]);
         set_filter(&panel, "", cx);

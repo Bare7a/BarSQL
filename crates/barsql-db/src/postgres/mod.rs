@@ -3,18 +3,26 @@ mod session;
 mod types;
 mod values;
 
+use std::io;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use barsql_core::{ConnectionConfig, MessageLevel, QueryError, ServerMessage};
+use barsql_core::{ConnectionConfig, DriverType, MessageLevel, QueryError, ServerMessage, Value};
+use barsql_sql::quote_ident;
 use jiff::tz::TimeZone;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
 use tokio_postgres::config::SslMode;
 use tokio_postgres::error::{DbError, ErrorPosition, Severity};
 use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::{AsyncMessage, CancelToken, Client, Config, NoTls};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
+use crate::engine::port_or;
 use crate::event::{MessageBuffer, ScriptEvent};
 use crate::ssh::{SshOptions, TunnelSlot};
 use crate::tls::TlsMode;
@@ -23,7 +31,6 @@ pub use session::PgSession;
 pub(crate) use session::pg_literal;
 pub use types::type_name;
 pub use values::Decoder;
-pub(crate) use values::MAX_SAFE_INTEGER;
 
 pub(crate) const MAX_CONNECTIONS: usize = 10;
 const MAX_IDLE: usize = 2;
@@ -55,7 +62,7 @@ impl PgConnectOptions {
             password: cfg.password.clone(),
             database: cfg.database.clone(),
             ssl_mode: cfg.ssl_mode.clone(),
-            schema: if cfg.schema.is_empty() { "public".into() } else { cfg.schema.clone() },
+            schema: cfg.schema.clone(),
             ssh: if cfg.ssh.enabled { Some(SshOptions::from_config(&cfg.ssh)?) } else { None },
             read_only: cfg.read_only,
             local: TimeZone::system(),
@@ -83,11 +90,16 @@ pub(crate) fn pg_config(options: &PgConnectOptions, tls: TlsMode) -> Config {
     config
 }
 
-pub(crate) fn port_or(port: i64, default: u16) -> Result<u16, QueryError> {
-    if port == 0 {
-        return Ok(default);
+// The configured schema goes in front of the server's own path, which keeps "$user" and ALTER ROLE settings.
+pub(crate) fn search_path_setup(schema: &str) -> String {
+    if schema.is_empty() {
+        return "RESET search_path".into();
     }
-    u16::try_from(port).map_err(|_| QueryError::message(format!("invalid port {port}")))
+    format!(
+        "RESET search_path; SELECT pg_catalog.set_config('search_path', pg_catalog.concat_ws(', ', {}, \
+         NULLIF(pg_catalog.current_setting('search_path'), '')), false)",
+        pg_literal(&Value::Text(quote_ident(&DriverType::Postgres, schema)))
+    )
 }
 
 pub struct PgEngine {
@@ -102,6 +114,70 @@ pub(crate) struct PgConn {
     pub(crate) client: Client,
     pub(crate) cancel: CancelToken,
     pub(crate) notices: Arc<Notices>,
+    pub(crate) pending_cancel: Arc<PendingCancel>,
+}
+
+// A cancel request on its way. Until the server has acted on it, it can stop whatever the connection runs next.
+#[derive(Default)]
+pub(crate) struct PendingCancel(Mutex<Option<JoinHandle<()>>>);
+
+impl PendingCancel {
+    fn set(&self, task: JoinHandle<()>) {
+        *self.lock() = Some(task);
+    }
+
+    // False when the request is still on its way after `wait`.
+    pub(crate) async fn settle(&self, wait: Duration) -> bool {
+        let Some(task) = self.lock().take() else {
+            return true;
+        };
+        tokio::time::timeout(wait, task).await.is_ok()
+    }
+
+    fn unsettled(&self) -> bool {
+        self.lock().is_some()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<JoinHandle<()>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+// Shutting down waits for the server to close its end, which it does once it has acted on the request, as libpq does.
+struct AwaitClose<S> {
+    stream: S,
+    shut: bool,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for AwaitClose<S> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for AwaitClose<S> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.shut {
+            ready!(Pin::new(&mut self.stream).poll_shutdown(cx))?;
+            self.shut = true;
+        }
+        let mut scratch = [0u8; 64];
+        loop {
+            let mut buf = ReadBuf::new(&mut scratch);
+            match ready!(Pin::new(&mut self.stream).poll_read(cx, &mut buf)) {
+                Ok(()) if !buf.filled().is_empty() => {}
+                _ => return Poll::Ready(Ok(())),
+            }
+        }
+    }
 }
 
 // The connection's notices, collected by its task as they arrive. A notice comes in before the CommandComplete
@@ -174,11 +250,11 @@ impl PgEngine {
     }
 
     pub fn default_schema(&self) -> &str {
-        &self.options.schema
+        if self.options.schema.is_empty() { "public" } else { &self.options.schema }
     }
 
     pub(crate) fn schema_or<'a>(&'a self, schema: &'a str) -> &'a str {
-        if schema.is_empty() { &self.options.schema } else { schema }
+        if schema.is_empty() { self.default_schema() } else { schema }
     }
 
     pub(crate) async fn lease(self: &Arc<Self>) -> Result<PgLease, QueryError> {
@@ -236,45 +312,66 @@ impl PgEngine {
         let (client, notices) = tokio::time::timeout(CONNECT_TIMEOUT, open)
             .await
             .map_err(|_| QueryError::message("failed to connect: timeout"))??;
-        client.batch_execute(SESSION_SETUP).await.map_err(|err| pg_error(&err))?;
+        // Catalog reads use the pool too, so they resolve names like the tabs do.
+        let setup = format!("{SESSION_SETUP}; {}", search_path_setup(&self.options.schema));
+        client.batch_execute(&setup).await.map_err(|err| pg_error(&err))?;
         if self.options.read_only {
             client.batch_execute(READ_ONLY_SETUP).await.map_err(|err| pg_error(&err))?;
         }
         let cancel = client.cancel_token();
-        Ok(PgConn { client, cancel, notices })
+        Ok(PgConn { client, cancel, notices, pending_cancel: Arc::default() })
     }
 
     // Runs on the caller's runtime. If the cancel can't reach the server, the statement keeps running.
-    pub(crate) fn server_cancel(self: &Arc<Self>, token: CancelToken) -> impl Fn() + Send + Sync + 'static {
+    pub(crate) fn server_cancel(
+        self: &Arc<Self>,
+        token: CancelToken,
+        pending: Arc<PendingCancel>,
+    ) -> impl Fn() + Send + Sync + 'static {
         let engine = self.clone();
         let runtime = tokio::runtime::Handle::try_current().ok();
         move || {
             let (Some(runtime), engine, token) = (runtime.clone(), engine.clone(), token.clone()) else {
                 return;
             };
-            runtime.spawn(async move {
+            pending.set(runtime.spawn(async move {
                 let _ = engine.send_cancel(token).await;
-            });
+            }));
         }
     }
 
     async fn send_cancel(&self, token: CancelToken) -> Result<(), QueryError> {
+        let (host, port) = (self.options.host.as_str(), self.options.port);
         match (&self.tunnel, self.tls.client_config()) {
-            (None, None) => token.cancel_query(NoTls).await,
-            (None, Some(tls)) => token.cancel_query(MakeRustlsConnect::new(tls)).await,
-            (Some(slot), tls) => {
-                let stream = slot.open(&self.options.host, self.options.port).await?;
-                match tls {
-                    None => token.cancel_query_raw(stream, NoTls).await,
-                    Some(tls) => {
-                        let Ok(connector) =
-                            MakeTlsConnect::<russh::ChannelStream<russh::client::Msg>>::make_tls_connect(
-                                &mut MakeRustlsConnect::new(tls),
-                                &self.options.host,
-                            );
-                        token.cancel_query_raw(stream, connector).await
-                    }
-                }
+            (Some(slot), _) => self.cancel_over(token, slot.open(host, port).await?).await,
+            // A Unix socket, which only the driver connects to.
+            (None, None) if host.starts_with('/') => token.cancel_query(NoTls).await.map_err(|err| pg_error(&err)),
+            (None, Some(tls)) if host.starts_with('/') => {
+                token.cancel_query(MakeRustlsConnect::new(tls)).await.map_err(|err| pg_error(&err))
+            }
+            (None, _) => {
+                let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
+                    .await
+                    .map_err(|_| QueryError::message("failed to connect: timeout"))?
+                    .map_err(|err| QueryError::message(err.to_string()))?;
+                self.cancel_over(token, stream).await
+            }
+        }
+    }
+
+    async fn cancel_over<S>(&self, token: CancelToken, stream: S) -> Result<(), QueryError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let stream = AwaitClose { stream, shut: false };
+        match self.tls.client_config() {
+            None => token.cancel_query_raw(stream, NoTls).await,
+            Some(tls) => {
+                let Ok(connector) = MakeTlsConnect::<AwaitClose<S>>::make_tls_connect(
+                    &mut MakeRustlsConnect::new(tls),
+                    &self.options.host,
+                );
+                token.cancel_query_raw(stream, connector).await
             }
         }
         .map_err(|err| pg_error(&err))
@@ -333,6 +430,10 @@ impl PgLease {
     pub(crate) fn notices(&self) -> &Notices {
         &self.conn.as_ref().expect("leased connection").notices
     }
+
+    pub(crate) fn pending_cancel(&self) -> Arc<PendingCancel> {
+        self.conn.as_ref().expect("leased connection").pending_cancel.clone()
+    }
 }
 
 impl Drop for PgLease {
@@ -340,7 +441,7 @@ impl Drop for PgLease {
         let Some(conn) = self.conn.take() else {
             return;
         };
-        if self.reusable && !self.broken && !conn.client.is_closed() {
+        if self.reusable && !self.broken && !conn.client.is_closed() && !conn.pending_cancel.unsettled() {
             let mut idle = self.engine.lock_idle();
             if idle.len() < MAX_IDLE {
                 idle.push(conn);
@@ -379,7 +480,7 @@ pub(crate) fn pg_error(err: &tokio_postgres::Error) -> QueryError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use barsql_core::DriverType;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn options(password: &str) -> PgConnectOptions {
         let cfg = ConnectionConfig {
@@ -400,5 +501,43 @@ mod tests {
         assert_eq!(config.get_dbname(), Some("blog"));
         assert_eq!(config.get_user(), Some("postgres"));
         assert_eq!(pg_config(&options("secret"), TlsMode::Disable).get_password(), Some(&b"secret"[..]));
+    }
+
+    #[test]
+    fn the_search_path_keeps_the_servers_own() {
+        assert_eq!(options("").schema, "");
+        assert_eq!(search_path_setup(""), "RESET search_path");
+        let setup = search_path_setup("it's");
+        assert!(setup.starts_with("RESET search_path; SELECT pg_catalog.set_config('search_path', "), "{setup}");
+        assert!(setup.contains(r#"concat_ws(', ', '"it''s"', NULLIF(pg_catalog.current_setting('search_path'), ''))"#));
+    }
+
+    #[tokio::test]
+    async fn a_cancel_request_waits_for_the_server_to_close() {
+        let (client, mut server) = tokio::io::duplex(64);
+        let mut stream = AwaitClose { stream: client, shut: false };
+        let shutdown = tokio::spawn(async move {
+            stream.write_all(b"cancel").await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        let mut got = [0u8; 6];
+        server.read_exact(&mut got).await.unwrap();
+        server.write_all(b"noise").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!shutdown.is_finished(), "returned before the server closed");
+        drop(server);
+        tokio::time::timeout(Duration::from_secs(5), shutdown).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unsettled_cancel_reports_itself() {
+        let pending = PendingCancel::default();
+        assert!(pending.settle(Duration::ZERO).await);
+        pending.set(tokio::spawn(async {}));
+        assert!(pending.unsettled());
+        assert!(pending.settle(Duration::from_secs(5)).await);
+        assert!(!pending.unsettled());
+        pending.set(tokio::spawn(std::future::pending()));
+        assert!(!pending.settle(Duration::from_millis(10)).await);
     }
 }

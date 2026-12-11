@@ -200,7 +200,7 @@ fn arrows_move_the_focus_and_shift_extends_a_range(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("down right");
     assert_eq!(read(&grid, cx, |g| (g.selection.focus_row, g.selection.focus_col)), (Some(1), 1));
     cx.simulate_keystrokes("shift-down shift-right");
-    assert_eq!(read(&grid, cx, |g| g.selection.range), Some(CellRange { r0: 1, r1: 2, c0: 1, c1: 2 }));
+    assert_eq!(read(&grid, cx, |g| g.selection.range()), Some(CellRange { r0: 1, r1: 2, c0: 1, c1: 2 }));
     assert_eq!(read(&grid, cx, |g| g.selection_counts()), (2, 2));
     cx.simulate_keystrokes("escape");
     assert_eq!(read(&grid, cx, |g| g.selection_counts()), (0, 0));
@@ -215,7 +215,7 @@ fn header_titles_select_columns_and_chevrons_sort(cx: &mut TestAppContext) {
     let (_env, grid, cx) = open(cx, 20);
     let title = header_title(&grid, 1, cx);
     cx.simulate_click(title, Modifiers::default());
-    assert_eq!(read(&grid, cx, |g| g.selection.columns.clone()), BTreeSet::from([1]));
+    assert_eq!(read(&grid, cx, |g| g.selection.columns()), BTreeSet::from([1]));
     assert_eq!(read(&grid, cx, |g| g.selection_counts()), (20, 1));
 
     let chevron = header_chevron(&grid, 0, cx);
@@ -363,11 +363,11 @@ fn dragging_selects_a_range_and_a_click_clears_it(cx: &mut TestAppContext) {
     cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
     cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
     cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
-    assert_eq!(read(&grid, cx, |g| g.selection.range), Some(CellRange { r0: 0, r1: 2, c0: 0, c1: 1 }));
+    assert_eq!(read(&grid, cx, |g| g.selection.range()), Some(CellRange { r0: 0, r1: 2, c0: 0, c1: 1 }));
 
     let shift_target = cell(&grid, 4, 2, cx);
     cx.simulate_click(shift_target, shift());
-    assert_eq!(read(&grid, cx, |g| g.selection.range), Some(CellRange { r0: 0, r1: 4, c0: 0, c1: 2 }));
+    assert_eq!(read(&grid, cx, |g| g.selection.range()), Some(CellRange { r0: 0, r1: 4, c0: 0, c1: 2 }));
 
     let elsewhere = cell(&grid, 5, 1, cx);
     cx.simulate_click(elsewhere, Modifiers::default());
@@ -381,7 +381,7 @@ fn the_gutter_selects_whole_rows(cx: &mut TestAppContext) {
     let (one, three) = (gutter(&grid, 1, cx), gutter(&grid, 3, cx));
     cx.simulate_click(one, Modifiers::default());
     cx.simulate_click(three, shift());
-    assert_eq!(read(&grid, cx, |g| g.selection.rows.clone()), BTreeSet::from([1, 2, 3]));
+    assert_eq!(read(&grid, cx, |g| g.selection.rows()), BTreeSet::from([1, 2, 3]));
     assert_eq!(read(&grid, cx, |g| g.selection_counts()), (3, 3));
 }
 
@@ -691,7 +691,7 @@ fn column_edges_resize_and_fit_resets_them(cx: &mut TestAppContext) {
     cx.simulate_mouse_move(point(edge.x + px(50.), edge.y), MouseButton::Left, Modifiers::default());
     cx.simulate_mouse_up(point(edge.x + px(50.), edge.y), MouseButton::Left, Modifiers::default());
     assert_eq!(read(&grid, cx, |g| g.width_px(0)), before + px(50.));
-    assert!(read(&grid, cx, |g| g.selection.columns.is_empty()), "a resize is no column click");
+    assert!(read(&grid, cx, |g| g.selection.columns().is_empty()), "a resize is no column click");
 
     grid.update(cx, |grid, cx| grid.fit_columns(cx));
     cx.run_until_parked();
@@ -833,13 +833,39 @@ fn shift_f10_opens_the_selections_menu(cx: &mut TestAppContext) {
     press(cx, title, MouseButton::Right);
     assert!(matches!(read(&grid, cx, |g| g.menu_target), Some(Target::Header { col: 1, .. })));
     cx.simulate_keystrokes("escape");
+    refocus(&grid, cx);
+    // A plain arrow drops the column the right-click selected.
+    cx.simulate_keystrokes("right shift-f10");
+    assert_eq!(read(&grid, cx, |g| g.menu_target), None);
+    assert!(!focused(&grid, cx), "the menu opened and took the focus");
+}
+
+fn refocus(grid: &Entity<Grid>, cx: &mut VisualTestContext) {
     cx.update(|window, cx| {
         let focus = grid.read(cx).focus_handle.clone();
         window.focus(&focus, cx);
     });
+}
+
+// Whole rows or the gutter open the rows menu from the keyboard, whole columns the column menu.
+#[gpui_kit::test]
+fn shift_f10_opens_the_rows_or_column_menu_on_whole_rows_or_columns(cx: &mut TestAppContext) {
+    let (_env, grid, cx) = open(cx, 5);
+    let row = gutter(&grid, 2, cx);
+    cx.simulate_click(row, Modifiers::default());
     cx.simulate_keystrokes("shift-f10");
-    assert_eq!(read(&grid, cx, |g| g.menu_target), None);
-    assert!(!focused(&grid, cx), "the menu opened and took the focus");
+    assert_eq!(read(&grid, cx, |g| g.menu_target), Some(Target::Gutter { row: 2 }));
+    assert!(!focused(&grid, cx), "the menu opened");
+    cx.simulate_keystrokes("escape");
+    refocus(&grid, cx);
+    let title = header_title(&grid, 1, cx);
+    cx.simulate_click(title, Modifiers::default());
+    cx.simulate_keystrokes("shift-f10");
+    assert_eq!(read(&grid, cx, |g| g.menu_target), Some(Target::Header { col: 1, zone: super::Zone::Title }));
+    cx.simulate_keystrokes("escape");
+    refocus(&grid, cx);
+    cx.simulate_keystrokes("left left shift-f10");
+    assert_eq!(read(&grid, cx, |g| g.menu_target), Some(Target::Gutter { row: 2 }), "the focus on the gutter");
 }
 
 // As a right-click there, Shift+F10 in a cell's editor opens no grid menu, whose items act on the old value.
@@ -893,7 +919,7 @@ fn a_click_on_something_over_a_lane_doesnt_scroll_the_grid(cx: &mut TestAppConte
 fn a_wider_theme_track_stays_in_its_lane(cx: &mut TestAppContext) {
     let (_env, grid, cx) = scrolling_both_ways(cx);
     cx.update(|window, cx| {
-        let scrollbar = gpui_kit::base::Theme::global(cx).scrollbar.clone();
+        let scrollbar = gpui_kit::base::Theme::global(cx).scrollbar;
         let styles = scrollbar.styles().clone().track(|track| track.width(px(30.)));
         gpui_kit::base::Theme::global_mut(cx).scrollbar = scrollbar.with_styles(styles);
         window.refresh();
@@ -1050,9 +1076,48 @@ fn tab_moves_the_editor_along_the_row(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter x tab y tab");
     assert_eq!(*edits.borrow(), [(0, 0, Some("annx".into())), (0, 2, Some("ny".into()))]);
     assert!(!read(&grid, cx, |g| g.is_editing()), "the locked last cell takes no editor");
-    cx.simulate_keystrokes("enter shift-tab escape");
-    assert_eq!(edits.borrow().last(), Some(&(0, 2, Some("n".into()))));
+    cx.simulate_keystrokes("enter z shift-tab escape");
+    assert_eq!(edits.borrow().last(), Some(&(0, 2, Some("nz".into()))));
     assert_eq!(read(&grid, cx, |g| (g.focused_cell(), g.is_editing())), (Some((0, 0)), false));
+}
+
+// (a, b, c) holding 'abc', '' and NULL, in an editable table view.
+fn blanks(cx: &mut TestAppContext) -> (Entity<Grid>, &mut VisualTestContext) {
+    let columns: Arc<[ColumnMeta]> = ["a", "b", "c"]
+        .map(|name| ColumnMeta { name: name.into(), type_name: "TEXT".into(), ..Default::default() })
+        .to_vec()
+        .into();
+    let mut builder = ChunkBuilder::new(3, 1);
+    builder.push_text(|s| s.push_str("abc"));
+    builder.push_text(|_| {});
+    builder.push_null();
+    builder.end_row();
+    let (grid, cx) = mount_with(columns, builder, cx);
+    grid.update(cx, |grid, cx| grid.set_overlay(TableOverlay { editable: true, ..Default::default() }, cx));
+    (grid, cx)
+}
+
+// Passing through cells, or typing and deleting back, stages nothing: an empty string doesn't turn into NULL.
+#[gpui_kit::test]
+fn an_untouched_editor_stages_nothing(cx: &mut TestAppContext) {
+    let _env = Env::new(cx);
+    let (grid, cx) = blanks(cx);
+    let edits = edits(&grid, cx);
+    cx.simulate_keystrokes("enter tab tab enter");
+    cx.simulate_keystrokes("enter shift-tab x backspace shift-tab");
+    cx.simulate_keystrokes("x backspace enter");
+    assert!(edits.borrow().is_empty(), "{:?}", edits.borrow());
+    assert!(!read(&grid, cx, |g| g.is_editing()));
+}
+
+// Clearing a value still stages NULL, and typing into an empty string stages the text.
+#[gpui_kit::test]
+fn a_cleared_cell_stages_null_and_a_typed_one_its_text(cx: &mut TestAppContext) {
+    let _env = Env::new(cx);
+    let (grid, cx) = blanks(cx);
+    let edits = edits(&grid, cx);
+    cx.simulate_keystrokes("enter backspace backspace backspace tab x enter");
+    assert_eq!(*edits.borrow(), [(0, 0, None), (0, 1, Some("x".into()))]);
 }
 
 // An owner can size the grid to its rows before it first paints: the header and every row, as they're painted.
@@ -1094,6 +1159,210 @@ fn a_locked_cell_does_not_edit(cx: &mut TestAppContext) {
     assert_eq!(*edits.borrow(), [(1, 0, Some("2x".into()))]);
 }
 
+// The grid's events these tests follow, by name.
+fn heard(grid: &Entity<Grid>, cx: &mut VisualTestContext) -> Rc<RefCell<Vec<String>>> {
+    let heard = Rc::new(RefCell::new(Vec::new()));
+    let sink = heard.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(grid, move |_, event: &GridEvent, _| {
+            let name = match event {
+                GridEvent::ViewCell { row, column } => format!("view {row},{column}"),
+                GridEvent::EditInViewer { row, column } => format!("edit {row},{column}"),
+                GridEvent::EditCell { row, column, value } => format!("stage {row},{column} {value:?}"),
+                GridEvent::Apply => "apply".into(),
+                GridEvent::Refresh => "refresh".into(),
+                GridEvent::LoadMore => "more".into(),
+                _ => return,
+            };
+            sink.borrow_mut().push(name);
+        })
+        .detach()
+    });
+    heard
+}
+
+// Highlight, count and totals follow the selected records, as Copy does, through a sort, a hidden column and new rows.
+#[gpui_kit::test]
+fn the_selection_follows_its_records(cx: &mut TestAppContext) {
+    let (_env, grid, cx) = open(cx, 5);
+    let (zero, one) = (gutter(&grid, 0, cx), gutter(&grid, 1, cx));
+    cx.simulate_click(zero, Modifiers::default());
+    cx.simulate_click(one, shift());
+    grid.update(cx, |grid, cx| grid.toggle_sort(0, cx));
+    assert_eq!(read(&grid, cx, |g| g.selection.range()), Some(CellRange::full_rows(3, 4, 3)), "ids 5 and 4 went last");
+    assert_eq!(read(&grid, cx, |g| g.aggregate().map(|a| a.columns[0].sum)), Some(9.0));
+
+    let (start, end) = (cell(&grid, 0, 1, cx), cell(&grid, 1, 2, cx));
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    grid.update(cx, |grid, cx| grid.toggle_column(0, cx));
+    assert_eq!(read(&grid, cx, |g| g.selection.range()), Some(CellRange { r0: 0, r1: 1, c0: 0, c1: 1 }));
+    assert_eq!(read(&grid, cx, |g| (g.selection_counts(), g.aggregate().map(|a| a.cells))), ((2, 2), Some(4)));
+
+    let title = header_title(&grid, 0, cx);
+    cx.simulate_click(title, Modifiers::default());
+    grid.update(cx, |grid, cx| grid.push(Arc::new(sample(3).finish()), cx));
+    assert_eq!(read(&grid, cx, |g| (g.selection_counts(), g.copy_target().rows.len())), ((8, 1), 8));
+}
+
+#[gpui_kit::test]
+fn the_selection_follows_a_sort_in_the_background(cx: &mut TestAppContext) {
+    let (_env, grid, cx) = open(cx, 30_000);
+    let (zero, one) = (gutter(&grid, 0, cx), gutter(&grid, 1, cx));
+    cx.simulate_click(zero, Modifiers::default());
+    cx.simulate_click(one, shift());
+    grid.update(cx, |grid, cx| grid.toggle_sort(0, cx));
+    cx.run_until_parked();
+    assert_eq!(read(&grid, cx, |g| g.selection.range()), Some(CellRange::full_rows(29_998, 29_999, 3)));
+}
+
+// A right-click inside a selection gives the menu the cell under the pointer, not the focused one.
+#[gpui_kit::test]
+fn a_right_click_in_the_selection_acts_on_that_cell(cx: &mut TestAppContext) {
+    let (_env, grid, cx) = open(cx, 5);
+    let heard = heard(&grid, cx);
+    cx.simulate_keystrokes(&format!("{}-a", modifier()));
+    let at = cell(&grid, 3, 2, cx);
+    press(cx, at, MouseButton::Right);
+    // Copy, Copy as, Export, then View cell.
+    cx.simulate_keystrokes("down down down down enter");
+    assert_eq!(*heard.borrow(), ["view 3,2"]);
+    assert_eq!(read(&grid, cx, |g| g.selection_counts()), (5, 3), "the selection stays");
+}
+
+// A menu opened before a reload does nothing: its row now holds another record.
+#[gpui_kit::test]
+fn a_menu_from_before_a_reload_does_nothing(cx: &mut TestAppContext) {
+    let (_env, grid, cx) = open(cx, 5);
+    grid.update(cx, |grid, cx| grid.set_overlay(TableOverlay { editable: true, ..Default::default() }, cx));
+    let heard = heard(&grid, cx);
+    let at = cell(&grid, 1, 1, cx);
+    // Copy, Copy as, Export, then Edit.
+    press(cx, at, MouseButton::Right);
+    cx.simulate_keystrokes("down down down down enter");
+    assert_eq!(*heard.borrow(), ["edit 1,1"]);
+    press(cx, at, MouseButton::Right);
+    cx.simulate_keystrokes("down down down down");
+    let mut set = ResultSet::new(columns());
+    set.push(Arc::new(sample_of(5, 1..5).finish()));
+    grid.update(cx, |grid, cx| grid.replace_set(set, &[0], cx));
+    draw(cx);
+    assert!(!focused(&grid, cx), "the menu is still open");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(*heard.borrow(), ["edit 1,1"]);
+}
+
+// The grid with a field beside it, which a click can move the focus to.
+struct Beside {
+    grid: Entity<Grid>,
+    field: gpui_kit::FocusHandle,
+}
+
+impl Render for Beside {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let field = div().id("field").track_focus(&self.field).h(px(20.));
+        div().size_full().child(field).child(div().h(px(300.)).child(self.grid.clone()))
+    }
+}
+
+// A click on another control commits the editor and leaves the focus on that control.
+#[gpui_kit::test]
+fn a_commit_on_blur_leaves_the_focus_where_it_went(cx: &mut TestAppContext) {
+    let _env = Env::new(cx);
+    let grid = cx.new(|cx| Grid::new(columns(), cx));
+    grid.update(cx, |grid, cx| grid.push(Arc::new(sample(3).finish()), cx));
+    let (host, field) = (grid.clone(), cx.update(|cx| cx.focus_handle()));
+    let other = field.clone();
+    let window = cx.add_window(move |window, cx| {
+        let beside = cx.new(|_| Beside { grid: host, field: other });
+        Root::new(beside, window, cx)
+    });
+    let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+    cx.update(|window, cx| {
+        window.activate_window();
+        let focus = grid.read(cx).focus_handle.clone();
+        window.focus(&focus, cx);
+    });
+    grid.update(cx, |grid, cx| grid.set_overlay(TableOverlay { editable: true, ..Default::default() }, cx));
+    let heard = heard(&grid, cx);
+    cx.simulate_keystrokes("right enter x");
+    draw(cx);
+    cx.update(|window, cx| window.focus(&field, cx));
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(*heard.borrow(), ["stage 0,1 Some(\"name 0x\")"]);
+    assert!(cx.update(|window, _| field.is_focused(window)), "the field keeps the focus");
+}
+
+// Ctrl+S and F5 in a cell's editor stage its text before they apply or refresh.
+#[gpui_kit::test]
+fn apply_and_refresh_commit_the_editor_first(cx: &mut TestAppContext) {
+    let (_env, grid, cx) = open(cx, 3);
+    grid.update(cx, |grid, cx| grid.set_overlay(TableOverlay { editable: true, ..Default::default() }, cx));
+    let heard = heard(&grid, cx);
+    cx.simulate_keystrokes(&format!("right enter x {}-s", modifier()));
+    cx.simulate_keystrokes("down enter y f5");
+    let staged = ["stage 0,1 Some(\"name 0x\")", "apply", "stage 1,1 Some(\"name 1y\")", "refresh"];
+    assert_eq!(*heard.borrow(), staged);
+}
+
+// A table view's grid of `rows` rows, its rows paged in by the server.
+fn paged(rows: usize, cx: &mut TestAppContext) -> (Env, Entity<Grid>, &mut VisualTestContext) {
+    let (env, grid, cx) = open(cx, rows);
+    grid.update(cx, |grid, cx| grid.set_overlay(TableOverlay::default(), cx));
+    draw(cx);
+    cx.run_until_parked();
+    (env, grid, cx)
+}
+
+fn more(heard: &Rc<RefCell<Vec<String>>>) -> usize {
+    heard.borrow().iter().filter(|name| *name == "more").count()
+}
+
+// Rows that end inside the grid ask for the next page without a scroll.
+#[gpui_kit::test]
+fn a_page_shorter_than_the_grid_asks_for_more(cx: &mut TestAppContext) {
+    let (_env, grid, cx) = open(cx, 3);
+    let heard = heard(&grid, cx);
+    grid.update(cx, |grid, cx| grid.set_overlay(TableOverlay::default(), cx));
+    draw(cx);
+    cx.run_until_parked();
+    assert_eq!(more(&heard), 1);
+    draw(cx);
+    cx.run_until_parked();
+    assert_eq!(more(&heard), 1, "once until a fetch ends");
+}
+
+// A request the owner turned down asks again once the view has left the bottom and come back.
+#[gpui_kit::test]
+fn a_declined_page_is_asked_for_again(cx: &mut TestAppContext) {
+    let (_env, grid, cx) = paged(200, cx);
+    let heard = heard(&grid, cx);
+    for (y, asked) in [(1_000_000., 1), (0., 1), (1_000_000., 2)] {
+        grid.update(cx, |grid, cx| {
+            grid.scroll.scroll_to(px(0.), y);
+            cx.notify();
+        });
+        draw(cx);
+        cx.run_until_parked();
+        assert_eq!(more(&heard), asked, "at {y}");
+    }
+}
+
+// A replacing load starts at the top, not where the old rows were scrolled to.
+#[gpui_kit::test]
+fn a_replacing_load_starts_at_the_top(cx: &mut TestAppContext) {
+    let (_env, grid, cx) = paged(200, cx);
+    grid.update(cx, |grid, cx| {
+        grid.scroll.scroll_to(px(0.), 2000.);
+        grid.reset(columns(), cx);
+        grid.push(Arc::new(sample(100).finish()), cx);
+    });
+    assert_eq!(read(&grid, cx, |g| g.scroll.y()), 0.);
+}
+
 // A fixed list keeps its order, so its header chevrons don't sort.
 #[gpui_kit::test]
 fn a_fixed_list_does_not_sort(cx: &mut TestAppContext) {
@@ -1114,4 +1383,150 @@ fn a_fixed_list_does_not_sort(cx: &mut TestAppContext) {
     let chevron = header_chevron(&grid, 0, cx);
     cx.simulate_click(chevron, Modifiers::default());
     assert_eq!(*sorts.borrow(), 0);
+}
+
+// The pointer where hidden columns were drawn, before the next layout, lands on nothing.
+#[gpui_kit::test]
+fn the_pointer_over_columns_hidden_since_the_last_layout_hits_nothing(cx: &mut TestAppContext) {
+    let (_env, grid, cx) = open(cx, 3);
+    grid.update(cx, |grid, cx| grid.set_overlay(TableOverlay::default(), cx));
+    draw(cx);
+    let at = cell(&grid, 0, 2, cx);
+    let hit = grid.update(cx, |grid, cx| {
+        grid.toggle_column(1, cx);
+        grid.toggle_column(2, cx);
+        grid.hit(at)
+    });
+    assert_eq!(hit, None);
+}
+
+#[gpui_kit::test]
+fn the_generation_changes_only_when_the_rows_are_swapped_out(cx: &mut TestAppContext) {
+    let (_env, grid, cx) = open(cx, 3);
+    let generation = |cx: &mut VisualTestContext| read(&grid, cx, |g| g.generation());
+    let first = generation(cx);
+    grid.update(cx, |grid, cx| grid.push(Arc::new(sample(2).finish()), cx));
+    assert_eq!(generation(cx), first, "rows added");
+    grid.update(cx, |grid, cx| grid.reset(columns(), cx));
+    let reset = generation(cx);
+    assert_ne!(reset, first);
+    let mut set = ResultSet::new(columns());
+    set.push(Arc::new(sample(2).finish()));
+    grid.update(cx, |grid, cx| grid.replace_set(set, &[], cx));
+    assert_ne!(generation(cx), reset);
+}
+
+// A large copy that finishes after a later small one leaves the small one on the clipboard.
+#[gpui_kit::test]
+fn a_copy_overtaken_by_a_later_one_leaves_the_clipboard_alone(cx: &mut TestAppContext) {
+    let (_env, grid, cx) = open(cx, 3);
+    cx.update(|window, cx| {
+        grid.update(cx, |grid, cx| {
+            grid.copy_all(ExportFormat::Csv, window, cx);
+            grid.copy(true, window, cx);
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).as_deref(), Some("3"));
+}
+
+// Rows streaming in under a background sort wait for it, which then sorts once more for them.
+#[gpui_kit::test]
+fn rows_pushed_during_a_background_sort_wait_for_it(cx: &mut TestAppContext) {
+    let (_env, grid, cx) = open(cx, 30_000);
+    grid.update(cx, |grid, cx| {
+        grid.toggle_sort(1, cx);
+        grid.push(Arc::new(sample(10).finish()), cx);
+        grid.push(Arc::new(sample(10).finish()), cx);
+    });
+    draw(cx);
+    let target = read(&grid, cx, |g| g.sorting.as_ref().map(|(target, _)| target.1));
+    assert_eq!(target, Some(30_000), "no new sort per chunk");
+    cx.run_until_parked();
+    let state = read(&grid, cx, |g| (g.order.len(), g.ordered_for.1, g.sorting.is_some()));
+    assert_eq!(state, (30_020, 30_020, false));
+    assert_eq!(read(&grid, cx, |g| g.order.global_at(0)), Some(0), "name 0 sorts first");
+}
+
+// The one-line editor reshapes its whole line per key, so a value longer than the cell shows opens in the viewer.
+#[gpui_kit::test]
+fn a_value_longer_than_the_cell_shows_is_edited_in_the_viewer(cx: &mut TestAppContext) {
+    let _env = Env::new(cx);
+    let mut builder = ChunkBuilder::new(3, 2);
+    for text in ["é".repeat(MAX_CELL_CHARS), "é".repeat(MAX_CELL_CHARS + 1)] {
+        builder.push_number(|s| s.push('1'));
+        builder.push_text(|s| s.push_str(&text));
+        builder.push_null();
+        builder.end_row();
+    }
+    let (grid, cx) = mount(builder, cx);
+    grid.update(cx, |grid, cx| grid.set_overlay(TableOverlay { editable: true, ..Default::default() }, cx));
+    let viewed = Rc::new(RefCell::new(Vec::new()));
+    let sink = viewed.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&grid, move |_, event: &GridEvent, _| {
+            if let GridEvent::EditInViewer { row, column } = event {
+                sink.borrow_mut().push((*row, *column));
+            }
+        })
+        .detach()
+    });
+    cx.simulate_keystrokes("right enter");
+    assert!(read(&grid, cx, |g| g.editing.is_some()), "a value the cell shows whole edits in place");
+    cx.simulate_keystrokes("escape down enter");
+    assert_eq!(*viewed.borrow(), [(1, 1)]);
+    assert!(read(&grid, cx, |g| g.editing.is_none()));
+}
+
+// A few rows of long text sort off the UI thread too, where short ones sort at once.
+#[gpui_kit::test]
+fn a_column_of_long_text_sorts_in_the_background(cx: &mut TestAppContext) {
+    let _env = Env::new(cx);
+    let long = "x".repeat(super::SYNC_SORT_BYTES / 4);
+    let mut builder = ChunkBuilder::new(3, 5);
+    for row in 0..5 {
+        builder.push_number(|s| s.push_str(&row.to_string()));
+        builder.push_text(|s| s.push_str(&long));
+        builder.push_text(|s| s.push_str("short"));
+        builder.end_row();
+    }
+    let (grid, cx) = mount(builder, cx);
+    let sorting = |column, cx: &mut VisualTestContext| {
+        grid.update(cx, |grid, cx| grid.sort_to(Some((column, false)), cx));
+        read(&grid, cx, |g| g.sorting.is_some())
+    };
+    assert!(!sorting(2, cx), "25 bytes sort inline");
+    assert!(sorting(1, cx), "5 MB sort in the background");
+    cx.run_until_parked();
+    assert!(read(&grid, cx, |g| g.sorting.is_none() && g.ordered_for.1 == 5));
+}
+
+// Pointer state names cells of the old rows, so new rows drop it; only a column edge drag survives the same columns.
+#[gpui_kit::test]
+fn new_rows_forget_what_the_pointer_held(cx: &mut TestAppContext) {
+    let (_env, grid, cx) = open(cx, 3);
+    let point_at = |grid: &mut Grid, press: super::Press| {
+        grid.press = Some(press);
+        grid.hover = Some(Target::Cell { row: 2, col: 2 });
+        grid.menu_target = Some(Target::Gutter { row: 2 });
+    };
+    let resize = || super::Press::Resize { column: 2, start_x: px(0.), start_width: px(50.) };
+    let held = |grid: &Grid| (grid.press.is_some(), grid.hover.is_some(), grid.menu_target.is_some());
+    grid.update(cx, |grid, cx| {
+        point_at(grid, super::Press::Cells);
+        grid.clear_overlay(cx);
+    });
+    assert_eq!(read(&grid, cx, held), (false, false, false), "overlay cleared");
+    grid.update(cx, |grid, cx| {
+        point_at(grid, resize());
+        grid.replace_set(ResultSet::new(columns()), &[], cx);
+    });
+    assert_eq!(read(&grid, cx, held), (true, false, false), "rows replaced, the drag goes on");
+    let fewer: Arc<[ColumnMeta]> = columns()[..1].to_vec().into();
+    grid.update(cx, |grid, cx| {
+        point_at(grid, resize());
+        grid.reset(fewer, cx);
+    });
+    assert_eq!(read(&grid, cx, held), (false, false, false), "the dragged column is gone");
+    cx.simulate_mouse_move(point(px(300.), px(10.)), None, Modifiers::default());
 }

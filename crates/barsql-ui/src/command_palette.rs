@@ -1,7 +1,7 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use gpui_kit::component::input::{Enter, GoToDefinition, InputEvent, InputState, MoveDown, MoveUp};
+use gpui_kit::component::input::{GoToDefinition, InputState};
 use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme, WindowExt, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -10,11 +10,12 @@ use gpui_kit::*;
 use crate::actions::*;
 use crate::editor_commands::{SelectAllOccurrences, ToggleComment};
 use crate::form;
-use crate::fuzzy::rank_candidate;
+use crate::fuzzy::Pattern;
 use crate::i18n::t;
-use crate::modal::{self, AtTop as _};
+use crate::modal;
+use crate::quick_search::launcher::{self, Launcher};
 use crate::scrollbars::HoverScrollbar as _;
-use crate::tokens::{RADIUS_LG, TEXT_BASE, TEXT_XS};
+use crate::tokens::{TEXT_BASE, TEXT_XS};
 
 pub struct Command {
     pub label: String,
@@ -99,24 +100,19 @@ pub fn commands(focus: &FocusHandle, window: &Window, cx: &App) -> Vec<Command> 
 
 // Indices into `commands` with the matched character ranges, best first. An empty query keeps menu order.
 pub fn rank(query: &str, commands: &[Command]) -> Vec<(usize, Vec<Range<usize>>)> {
-    let query = query.trim().to_lowercase();
+    // The matcher folds case per character, as it does the label.
+    let pattern = Pattern::new(query.trim());
     let mut matches: Vec<(usize, f64, Vec<Range<usize>>)> = commands
         .iter()
         .enumerate()
         .filter_map(|(ix, command)| {
             let tag = command.tag.as_deref().unwrap_or_default();
-            rank_candidate(&query, &command.label, &[tag]).map(|m| (ix, m.score, m.ranges))
+            pattern.rank(&command.label, &[tag]).map(|m| (ix, m.score, m.ranges))
         })
         .collect();
     // Stable, so equal scores keep menu order.
     matches.sort_by(|a, b| b.1.total_cmp(&a.1));
     matches.into_iter().map(|(ix, _, ranges)| (ix, ranges)).collect()
-}
-
-// Converts character ranges to byte ranges.
-fn byte_ranges(text: &str, ranges: &[Range<usize>]) -> Vec<Range<usize>> {
-    let offsets: Vec<usize> = text.char_indices().map(|(at, _)| at).chain([text.len()]).collect();
-    ranges.iter().filter_map(|range| Some(*offsets.get(range.start)?..*offsets.get(range.end)?)).collect()
 }
 
 type OnCursor = Rc<dyn Fn(&Command, &mut Window, &mut App)>;
@@ -150,13 +146,8 @@ impl CommandPalette {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-        let subscription = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::Change) {
-                let query = input.read(cx).value().to_string();
-                this.set_query(&query, window, cx);
-            }
-        });
+        let (input, subscription) =
+            launcher::input(placeholder, window, cx, |this, query, window, cx| this.set_query(&query, window, cx));
         let items = rank("", &commands);
         let scroll = ScrollHandle::new();
         scroll.scroll_to_item(active);
@@ -186,27 +177,59 @@ impl CommandPalette {
         self.items.get(self.active_ix()).map(|(ix, _)| self.commands[*ix].label.clone()).unwrap_or_default()
     }
 
-    fn active_ix(&self) -> usize {
-        self.active.min(self.items.len().saturating_sub(1))
-    }
-
-    fn step(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.items.is_empty() {
-            return;
-        }
-        let current = self.active_ix();
-        self.active = if down { (current + 1).min(self.items.len() - 1) } else { current.saturating_sub(1) };
-        self.scroll.scroll_to_item(self.active);
-        self.cursor_moved(window, cx);
-        cx.notify();
-    }
-
     // Keys and typing move the cursor; hovering only highlights, so the mouse doesn't flash previews.
     fn cursor_moved(&self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(on_cursor), Some((ix, _))) = (&self.hooks.on_cursor, self.items.get(self.active_ix())) else {
             return;
         };
         on_cursor(&self.commands[*ix], window, cx);
+    }
+
+    fn row(&self, row: usize, active: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let muted = cx.theme().muted_foreground;
+        let (ix, ranges) = &self.items[row];
+        let command = &self.commands[*ix];
+        let label = launcher::label(&command.label, ranges, cx);
+        let el = h_flex()
+            .id(("command-palette-item", row))
+            .debug_selector(move || format!("command-palette-item-{row}"))
+            .h(rems(modal::LAUNCHER_ROW_REM))
+            .gap(rems(0.923))
+            .px(rems(0.923));
+        let keys = command.shortcut.as_ref().map(|shortcut| form::keys(shortcut, cx));
+        launcher::row(el, row, active, cx)
+            .child(div().flex_1().min_w_0().truncate().text_size(TEXT_BASE).child(label))
+            // Key caps, as the app shows shortcuts everywhere. A tag is a word, so it's plain text.
+            .when_some(keys, |el, keys| el.child(keys.flex_none().text_size(TEXT_XS).text_color(muted)))
+            .when_some(command.tag.clone().filter(|_| command.shortcut.is_none()), |el, tag| {
+                el.child(div().flex_none().text_size(TEXT_XS).text_color(muted).child(tag))
+            })
+    }
+}
+
+impl Launcher for CommandPalette {
+    fn input(&self) -> &Entity<InputState> {
+        &self.input
+    }
+
+    fn active(&self) -> usize {
+        self.active
+    }
+
+    fn set_active(&mut self, ix: usize) {
+        self.active = ix;
+    }
+
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn step(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.move_cursor(down) {
+            self.scroll.scroll_to_item(self.active);
+            self.cursor_moved(window, cx);
+            cx.notify();
+        }
     }
 
     // Closing gives focus back to where the palette was opened from, which then takes the action.
@@ -216,48 +239,10 @@ impl CommandPalette {
         window.close_dialog(cx);
         window.dispatch_action(action, cx);
     }
-
-    fn row(&self, row: usize, active: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let theme = cx.theme();
-        let (ix, ranges) = &self.items[row];
-        let command = &self.commands[*ix];
-        let highlight =
-            HighlightStyle { color: Some(theme.foreground.blend(theme.primary.opacity(0.7))), ..Default::default() };
-        let label = StyledText::new(command.label.clone())
-            .with_highlights(byte_ranges(&command.label, ranges).into_iter().map(|range| (range, highlight)));
-        h_flex()
-            .id(("command-palette-item", row))
-            .debug_selector(move || format!("command-palette-item-{row}"))
-            .h(rems(modal::LAUNCHER_ROW_REM))
-            .gap(rems(0.923))
-            .px(rems(0.923))
-            .cursor_pointer()
-            .when(active, |el| el.bg(theme.accent))
-            .hover(|style| style.bg(theme.accent))
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered && this.active != row {
-                    this.active = row;
-                    cx.notify();
-                }
-            }))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.active = row;
-                this.confirm(window, cx);
-            }))
-            .child(div().flex_1().min_w_0().truncate().text_size(TEXT_BASE).child(label))
-            // Key caps, as the app shows shortcuts everywhere. A tag is a word, so it's plain text.
-            .when_some(command.shortcut.clone(), |el, shortcut| {
-                el.child(form::keys(&shortcut, cx).flex_none().text_size(TEXT_XS).text_color(theme.muted_foreground))
-            })
-            .when_some(command.tag.clone().filter(|_| command.shortcut.is_none()), |el, tag| {
-                el.child(div().flex_none().text_size(TEXT_XS).text_color(theme.muted_foreground).child(tag))
-            })
-    }
 }
 
 impl Render for CommandPalette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
         let rem = window.rem_size();
         let max_height = (rem * 32.308).min(window.viewport_size().height - rem * 16.923).max(px(0.));
         let active = self.active_ix();
@@ -273,25 +258,7 @@ impl Render for CommandPalette {
                 .children(rows);
             div().relative().child(list).hover_scrollbar(&self.scroll, ScrollbarAxis::Vertical).into_any_element()
         };
-        v_flex()
-            .key_context("CommandPalette")
-            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
-                cx.stop_propagation();
-                this.step(false, window, cx);
-            }))
-            .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
-                cx.stop_propagation();
-                this.step(true, window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &Enter, window, cx| this.confirm(window, cx)))
-            .child(
-                div()
-                    .p(rems(0.769))
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(Styled::h(form::input(&self.input, window, cx), rems(2.462))),
-            )
-            .child(list)
+        launcher::frame(self, "CommandPalette", window, cx).child(list)
     }
 }
 
@@ -311,27 +278,14 @@ pub fn open_with(
 ) -> Entity<CommandPalette> {
     let on_dismiss = hooks.on_dismiss.clone();
     let view = cx.new(|cx| CommandPalette::new(commands, active, placeholder, hooks, window, cx));
-    let dialog = view.clone();
-    window.open_dialog(cx, move |modal, window, cx| {
-        let rem = window.rem_size();
+    launcher::open(&view, window, cx, move |modal| {
         let on_dismiss = on_dismiss.clone();
-        modal
-            .w(rem * modal::LAUNCHER_REM)
-            .at_top(rem * 5.5, window)
-            .p_0()
-            .bg(cx.theme().sidebar)
-            .rounded(RADIUS_LG)
-            .close_button(false)
-            .on_ok(|_, _, _| false)
-            .on_close(move |_, window, cx| {
-                if let Some(on_dismiss) = &on_dismiss {
-                    on_dismiss(window, cx);
-                }
-            })
-            .child(dialog.clone())
+        modal.on_close(move |_, window, cx| {
+            if let Some(on_dismiss) = &on_dismiss {
+                on_dismiss(window, cx);
+            }
+        })
     });
-    let input = view.read(cx).input.clone();
-    window.defer(cx, move |window, cx| input.update(cx, |state, cx| state.focus(window, cx)));
     view
 }
 
@@ -365,6 +319,14 @@ mod tests {
         assert_eq!(order("zoom"), [2]);
         assert_eq!(order("tsb"), [1], "initials match");
         assert!(order("xyz").is_empty());
+    }
+
+    #[test]
+    fn labels_typed_exactly_match_in_any_script() {
+        let commands = [command("ΟΔΟΣ"), command("İstanbul")];
+        let order = |query: &str| rank(query, &commands).into_iter().map(|(ix, _)| ix).collect::<Vec<_>>();
+        assert_eq!(order("ΟΔΟΣ"), [0], "a final sigma");
+        assert_eq!(order("İstanbul"), [1], "a dotted capital I");
     }
 
     #[gpui_kit::test]

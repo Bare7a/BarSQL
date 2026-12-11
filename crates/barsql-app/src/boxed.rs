@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use barsql_core::{
     ColumnInfo, ConnectionConfig, ConnectionStatus, ConstraintInfo, DatabaseInfo, FunctionList, IndexInfo, ObjectRef,
-    QueryError, ReferencingKey, RoutineInfo, Row, RowDelete, RowUpdate, SchemaBundle, SchemaInfo, TableDataRequest,
-    TableInfo, TableSize, TableStructure, TriggerInfo,
+    QueryError, ReferencingKey, RoutineInfo, Row, RowDelete, RowUpdate, SchemaBundle, TableDataRequest, TableInfo,
+    TableSize, TableStructure, TriggerInfo,
 };
 use barsql_db::{Cancel, ColumnMeta};
 use barsql_sql::QueryPlan;
@@ -16,7 +16,7 @@ use futures_util::future::BoxFuture;
 use crate::events::{ImportHandle, RunHandle};
 use crate::{
     ApplyError, BackupOutcome, BackupRequest, BarApp, BufferedResult, ResultEdits, ResultTable, SqlImportRequest,
-    TableImportRequest,
+    TableEdits, TableEditsApplied, TableImportRequest,
 };
 
 impl BarApp {
@@ -72,10 +72,6 @@ impl BarApp {
 
     pub fn round_trip<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Duration>, QueryError>> {
         Box::pin(self.round_trip_inner(id))
-    }
-
-    pub fn list_schemas<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Vec<SchemaInfo>, QueryError>> {
-        Box::pin(self.list_schemas_inner(id))
     }
 
     pub fn list_tables<'a>(
@@ -228,6 +224,14 @@ impl BarApp {
         Box::pin(self.apply_result_edits_inner(connection_id, tab_id, edits))
     }
 
+    pub fn apply_table_edits<'a>(
+        &'a self,
+        connection_id: &'a str,
+        edits: &'a TableEdits,
+    ) -> BoxFuture<'a, Result<TableEditsApplied, QueryError>> {
+        Box::pin(self.apply_table_edits_inner(connection_id, edits))
+    }
+
     pub fn import_table<'a>(
         &'a self,
         connection_id: &'a str,
@@ -325,7 +329,7 @@ impl BarApp {
         connection_id: &'a str,
         job: &'a str,
         plan: &'a ChangePlan,
-    ) -> BoxFuture<'a, Result<(), QueryError>> {
+    ) -> BoxFuture<'a, Result<(), barsql_db::structure::StepFailure>> {
         Box::pin(self.apply_structure_inner(connection_id, job, plan))
     }
 

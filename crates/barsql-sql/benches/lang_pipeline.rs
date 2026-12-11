@@ -100,9 +100,9 @@ fn fixture() -> Fixture {
         tables.push(TableInfo { schema: "public".into(), name: format!("t_{i:03}"), kind: kind.into() });
     }
     let mut columns: ColumnMap =
-        tables.iter().map(|t| (column_cache_key(&t.schema, &t.name), make_columns(&t.name))).collect();
+        tables.iter().map(|t| (column_cache_key(&t.schema, &t.name), Arc::new(make_columns(&t.name)))).collect();
     let extend = |columns: &mut ColumnMap, table: &str, extra: Vec<ColumnInfo>| {
-        columns.get_mut(&format!("public.{table}")).expect("table").extend(extra);
+        Arc::make_mut(columns.get_mut(&format!("public.{table}")).expect("table")).extend(extra);
     };
     extend(
         &mut columns,

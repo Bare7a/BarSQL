@@ -49,6 +49,51 @@ pub struct Draft {
     pub indexes: Vec<Row<StructIndex>>,
     pub foreign_keys: Vec<Row<ForeignKey>>,
     pub checks: Vec<Row<Check>>,
+    links: Links,
+}
+
+// The column row each index and foreign-key column belongs to, by row identity.
+#[derive(Debug, Clone, Default)]
+struct Links {
+    columns: Vec<u64>,
+    next: u64,
+    indexes: Vec<Vec<Option<u64>>>,
+    foreign_keys: Vec<Vec<Option<u64>>>,
+}
+
+// Bookkeeping only: two drafts with the same rows are the same draft.
+impl PartialEq for Links {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Links {}
+
+// A name keeps its row while that row has it, else takes the first live row of that name, else a dropped one.
+fn relink<'a>(
+    columns: &[ColumnRow],
+    ids: &[u64],
+    lists: impl Iterator<Item = &'a Vec<String>>,
+    links: &mut Vec<Vec<Option<u64>>>,
+) {
+    let named = |id: u64| ids.iter().position(|&own| own == id).map(|row| columns[row].column.name.as_str());
+    let find = |name: &str| {
+        let rows = || columns.iter().zip(ids).filter(|(row, _)| row.column.name == name);
+        rows().find(|(row, _)| !row.dropped).or_else(|| rows().next()).map(|(_, &id)| id)
+    };
+    let lists: Vec<&Vec<String>> = lists.collect();
+    links.truncate(lists.len());
+    links.resize(lists.len(), Vec::new());
+    for (names, links) in lists.into_iter().zip(links.iter_mut()) {
+        links.truncate(names.len());
+        links.resize(names.len(), None);
+        for (name, link) in names.iter().zip(links.iter_mut()) {
+            if link.and_then(named) != Some(name.as_str()) {
+                *link = find(name);
+            }
+        }
+    }
 }
 
 fn kept<T: Clone>(items: &[T]) -> Vec<Row<T>> {
@@ -69,14 +114,17 @@ impl Draft {
                 column: column.clone(),
             })
             .collect();
-        Self {
+        let mut draft = Self {
             schema: original.schema.clone(),
             name: original.name.clone(),
             columns,
             indexes: kept(&original.indexes),
             foreign_keys: kept(&original.foreign_keys),
             checks: kept(&original.checks),
-        }
+            links: Links::default(),
+        };
+        draft.link();
+        draft
     }
 
     pub fn new_table(driver: &DriverType, schema: &str) -> Self {
@@ -96,15 +144,57 @@ impl Draft {
         self.columns.iter().filter(|row| row.primary && !row.dropped).map(|row| row.column.name.clone()).collect()
     }
 
-    // Indexes and foreign keys name columns as the draft does, so they follow a rename.
+    // Indexes and foreign keys name columns as the draft does, so the ones on this row follow a rename.
     pub fn rename_column(&mut self, row: usize, name: String) {
-        let Some(old) = self.columns.get(row).map(|row| row.column.name.clone()) else { return };
-        let follow = |columns: &mut Vec<String>| {
-            columns.iter_mut().filter(|column| **column == old).for_each(|column| *column = name.clone())
+        if row >= self.columns.len() {
+            return;
+        }
+        self.link();
+        let id = Some(self.links.columns[row]);
+        let follow = |columns: &mut [String], links: &[Option<u64>]| {
+            let linked = columns.iter_mut().zip(links).filter(|(_, link)| **link == id);
+            linked.for_each(|(column, _)| *column = name.clone())
         };
-        self.indexes.iter_mut().for_each(|index| follow(&mut index.value.columns));
-        self.foreign_keys.iter_mut().for_each(|key| follow(&mut key.value.columns));
+        let indexes = self.indexes.iter_mut().zip(&self.links.indexes);
+        indexes.for_each(|(index, links)| follow(&mut index.value.columns, links));
+        let keys = self.foreign_keys.iter_mut().zip(&self.links.foreign_keys);
+        keys.for_each(|(key, links)| follow(&mut key.value.columns, links));
         self.columns[row].column.name = name;
+    }
+
+    pub fn remove_row(&mut self, section: Section, row: usize) {
+        self.link();
+        let links = &mut self.links;
+        match section {
+            Section::Columns | Section::Table if row < self.columns.len() => {
+                self.columns.remove(row);
+                links.columns.remove(row);
+            }
+            Section::Indexes if row < self.indexes.len() => {
+                self.indexes.remove(row);
+                links.indexes.remove(row);
+            }
+            Section::ForeignKeys if row < self.foreign_keys.len() => {
+                self.foreign_keys.remove(row);
+                links.foreign_keys.remove(row);
+            }
+            Section::Checks if row < self.checks.len() => {
+                self.checks.remove(row);
+            }
+            _ => {}
+        }
+    }
+
+    fn link(&mut self) {
+        let Draft { columns, indexes, foreign_keys, links, .. } = self;
+        links.columns.truncate(columns.len());
+        while links.columns.len() < columns.len() {
+            links.columns.push(links.next);
+            links.next += 1;
+        }
+        let ids = &links.columns;
+        relink(columns, ids, indexes.iter().map(|row| &row.value.columns), &mut links.indexes);
+        relink(columns, ids, foreign_keys.iter().map(|row| &row.value.columns), &mut links.foreign_keys);
     }
 }
 
@@ -253,17 +343,95 @@ fn row_changes<'a, T: PartialEq>(
 }
 
 fn diff_rows<T: Clone + PartialEq>(
-    original: &[T],
     rows: &[Row<T>],
-    follow: impl Fn(&T) -> T,
+    changed: &[(usize, Option<&T>)],
     dropped: &mut Vec<T>,
     added: &mut Vec<T>,
 ) {
-    for (ix, old) in row_changes(original, rows, follow) {
+    for &(ix, old) in changed {
         dropped.extend(old.cloned());
         if !rows[ix].dropped {
             added.push(rows[ix].value.clone());
         }
+    }
+}
+
+// Each section's rows that differ from the original, with the original row (None for an added one).
+struct Diff<'a> {
+    columns: Vec<(usize, Option<&'a StructColumn>)>,
+    indexes: Vec<(usize, Option<&'a StructIndex>)>,
+    foreign_keys: Vec<(usize, Option<&'a ForeignKey>)>,
+    checks: Vec<(usize, Option<&'a Check>)>,
+}
+
+// Indexes and keys take a renamed column's new name, which alone changes only the column.
+fn diff<'a>(original: &'a TableStructure, draft: &Draft) -> Diff<'a> {
+    let keys = original.primary_key.as_ref().map_or(&[][..], |key| key.columns.as_slice());
+    let columns = draft
+        .columns
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, row)| match row.origin.and_then(|origin| original.columns.get(origin)) {
+            None => (!row.dropped).then_some((ix, None)),
+            Some(old) if row.dropped || *old != row.column || keys.contains(&old.name) != row.primary => {
+                Some((ix, Some(old)))
+            }
+            Some(_) => None,
+        })
+        .collect();
+    let renamed = renames(original, draft);
+    let index = |old: &StructIndex| StructIndex { columns: follow_names(&renamed, &old.columns), ..old.clone() };
+    let key = |old: &ForeignKey| ForeignKey { columns: follow_names(&renamed, &old.columns), ..old.clone() };
+    Diff {
+        columns,
+        indexes: row_changes(&original.indexes, &draft.indexes, index),
+        foreign_keys: row_changes(&original.foreign_keys, &draft.foreign_keys, key),
+        checks: row_changes(&original.checks, &draft.checks, Check::clone),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowChange {
+    Added,
+    Changed,
+    Dropped,
+}
+
+// The rows the draft adds, changes and drops, by section. A column whose key membership changed counts as changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangedRows {
+    pub columns: Vec<(usize, RowChange)>,
+    pub indexes: Vec<(usize, RowChange)>,
+    pub foreign_keys: Vec<(usize, RowChange)>,
+    pub checks: Vec<(usize, RowChange)>,
+}
+
+impl ChangedRows {
+    pub fn section(&self, section: Section) -> &[(usize, RowChange)] {
+        match section {
+            Section::Columns | Section::Table => &self.columns,
+            Section::Indexes => &self.indexes,
+            Section::ForeignKeys => &self.foreign_keys,
+            Section::Checks => &self.checks,
+        }
+    }
+}
+
+pub fn changed_rows(original: &TableStructure, draft: &Draft) -> ChangedRows {
+    fn kinds<T>(changed: &[(usize, Option<&T>)], dropped: impl Fn(usize) -> bool) -> Vec<(usize, RowChange)> {
+        let kind = |ix: usize, old: Option<&T>| match old {
+            None => RowChange::Added,
+            Some(_) if dropped(ix) => RowChange::Dropped,
+            Some(_) => RowChange::Changed,
+        };
+        changed.iter().map(|&(ix, old)| (ix, kind(ix, old))).collect()
+    }
+    let found = diff(original, draft);
+    ChangedRows {
+        columns: kinds(&found.columns, |ix| draft.columns[ix].dropped),
+        indexes: kinds(&found.indexes, |ix| draft.indexes[ix].dropped),
+        foreign_keys: kinds(&found.foreign_keys, |ix| draft.foreign_keys[ix].dropped),
+        checks: kinds(&found.checks, |ix| draft.checks[ix].dropped),
     }
 }
 
@@ -283,10 +451,11 @@ fn follow_names(renamed: &HashMap<String, String>, names: &[String]) -> Vec<Stri
 
 pub fn changes(original: &TableStructure, draft: &Draft) -> Changes {
     let mut out = Changes::default();
-    for row in &draft.columns {
-        match row.origin.and_then(|origin| original.columns.get(origin)) {
-            None if !row.dropped => out.added.push(row.column.clone()),
-            None => {}
+    let found = diff(original, draft);
+    for &(ix, old) in &found.columns {
+        let row = &draft.columns[ix];
+        match old {
+            None => out.added.push(row.column.clone()),
             Some(old) if row.dropped => out.dropped.push(old.clone()),
             Some(old) => {
                 if old.name != row.column.name {
@@ -300,23 +469,19 @@ pub fn changes(original: &TableStructure, draft: &Draft) -> Changes {
     }
     let renamed = renames(original, draft);
     let old_key = original.primary_key.clone().filter(|key| !key.columns.is_empty());
-    let new_columns = draft.primary_columns();
-    if old_key.as_ref().map(|key| follow_names(&renamed, &key.columns)).unwrap_or_default() != new_columns {
+    let keyed = draft.primary_columns();
+    let old_columns = old_key.as_ref().map(|key| follow_names(&renamed, &key.columns)).unwrap_or_default();
+    // The draft lists the key in table order, so columns that stay keep the key's order and new ones go after.
+    let mut new_columns: Vec<String> = old_columns.iter().filter(|c| keyed.contains(c)).cloned().collect();
+    new_columns.extend(keyed.into_iter().filter(|c| !old_columns.contains(c)));
+    if new_columns.len() != old_columns.len() || new_columns.iter().any(|c| !old_columns.contains(c)) {
         let name = old_key.as_ref().map(|key| key.name.clone()).unwrap_or_default();
         let new_key = (!new_columns.is_empty()).then_some(PrimaryKey { name, columns: new_columns });
         out.primary_key = Some((old_key, new_key));
     }
-    let index = |old: &StructIndex| StructIndex { columns: follow_names(&renamed, &old.columns), ..old.clone() };
-    diff_rows(&original.indexes, &draft.indexes, index, &mut out.dropped_indexes, &mut out.added_indexes);
-    let key = |old: &ForeignKey| ForeignKey { columns: follow_names(&renamed, &old.columns), ..old.clone() };
-    diff_rows(
-        &original.foreign_keys,
-        &draft.foreign_keys,
-        key,
-        &mut out.dropped_foreign_keys,
-        &mut out.added_foreign_keys,
-    );
-    diff_rows(&original.checks, &draft.checks, Check::clone, &mut out.dropped_checks, &mut out.added_checks);
+    diff_rows(&draft.indexes, &found.indexes, &mut out.dropped_indexes, &mut out.added_indexes);
+    diff_rows(&draft.foreign_keys, &found.foreign_keys, &mut out.dropped_foreign_keys, &mut out.added_foreign_keys);
+    diff_rows(&draft.checks, &found.checks, &mut out.dropped_checks, &mut out.added_checks);
     out
 }
 
@@ -330,8 +495,49 @@ fn identity_allowed(editing: &StructureEditing, identity: Identity) -> bool {
     )
 }
 
-// Names compared case-blind. Empty names are left to `required`.
+// PostgreSQL and ClickHouse names keep their case; the other engines match names case-blind.
+fn name_key(driver: &DriverType, name: &str) -> String {
+    match driver.dialect() {
+        Some(SqlDialect::Postgres | SqlDialect::ClickHouse) => name.to_string(),
+        _ => name.to_lowercase(),
+    }
+}
+
+// The renames one at a time after the drops: each waits until its new name is free, a cycle goes through a spare name.
+fn ordered_renames(driver: &DriverType, original: &TableStructure, changes: &Changes) -> Vec<(String, String)> {
+    let key = |name: &str| name_key(driver, name);
+    let dropped: HashSet<&str> = changes.dropped.iter().map(|c| c.name.as_str()).collect();
+    let mut names: Vec<String> =
+        original.columns.iter().filter(|c| !dropped.contains(c.name.as_str())).map(|c| key(&c.name)).collect();
+    let mut pending = changes.renamed.clone();
+    let mut out = Vec::new();
+    while !pending.is_empty() {
+        let taken = |(old, new): &(String, String)| key(new) != key(old) && names.contains(&key(new));
+        let (old, new) = match pending.iter().position(|rename| !taken(rename)) {
+            Some(ix) => pending.remove(ix),
+            None => {
+                let old = pending[0].0.clone();
+                let used =
+                    |name: &String| names.contains(&key(name)) || pending.iter().any(|(_, new)| key(new) == key(name));
+                let spare = (0..)
+                    .map(|n| if n == 0 { format!("barsql_tmp_{old}") } else { format!("barsql_tmp{n}_{old}") })
+                    .find(|name| !used(name))
+                    .unwrap_or_default();
+                pending[0].0 = spare.clone();
+                (old, spare)
+            }
+        };
+        if let Some(at) = names.iter().position(|name| *name == key(&old)) {
+            names[at] = key(&new);
+        }
+        out.push((old, new));
+    }
+    out
+}
+
+// Empty names are left to `required`.
 fn name_problems<'a>(
+    driver: &DriverType,
     section: Section,
     names: impl Iterator<Item = (usize, &'a str)>,
     required: bool,
@@ -344,7 +550,7 @@ fn name_problems<'a>(
             if required {
                 out.push(Problem { section, row, kind: ProblemKind::EmptyName });
             }
-        } else if !seen.insert(name.to_lowercase()) {
+        } else if !seen.insert(name_key(driver, name)) {
             out.push(Problem { section, row, kind: ProblemKind::DuplicateName });
         }
     }
@@ -366,6 +572,7 @@ pub fn validate(driver: &DriverType, original: Option<&TableStructure>, draft: &
     }
     let mut column_problems = Vec::new();
     name_problems(
+        driver,
         Section::Columns,
         columns.iter().map(|(ix, row)| (*ix, row.column.name.as_str())),
         true,
@@ -396,7 +603,7 @@ pub fn validate(driver: &DriverType, original: Option<&TableStructure>, draft: &
         let keyed = clickhouse::sorting_columns(&base.sorting_key);
         for (ix, row) in draft.columns.iter().enumerate() {
             let Some(old) = row.origin.and_then(|origin| base.columns.get(origin)) else { continue };
-            let reshaped = StructColumn { name: old.name.clone(), comment: old.comment.clone(), ..row.column.clone() };
+            let reshaped = StructColumn { comment: old.comment.clone(), ..row.column.clone() };
             if keyed.contains(&old.name) && (row.dropped || reshaped != *old) {
                 column_problems.push(problem(Section::Columns, ix, ProblemKind::Unsupported));
             }
@@ -408,13 +615,13 @@ pub fn validate(driver: &DriverType, original: Option<&TableStructure>, draft: &
     let dropped: HashSet<&str> =
         draft.columns.iter().filter(|row| row.dropped).map(|row| row.column.name.as_str()).collect();
     let uses_dropped = |columns: &[String]| columns.iter().find(|column| dropped.contains(column.as_str())).cloned();
-    let renamed = renames(base, draft);
+    let changed = changed_rows(base, draft);
+    let at = |rows: &[(usize, RowChange)]| rows.iter().map(|&(ix, _)| ix).collect::<HashSet<usize>>();
 
-    let index = |old: &StructIndex| StructIndex { columns: follow_names(&renamed, &old.columns), ..old.clone() };
-    let changed_indexes: HashSet<usize> =
-        row_changes(&base.indexes, &draft.indexes, index).into_iter().map(|(ix, _)| ix).collect();
+    let changed_indexes = at(&changed.indexes);
     let live_indexes = draft.indexes.iter().enumerate().filter(|(_, row)| !row.dropped);
     name_problems(
+        driver,
         Section::Indexes,
         live_indexes.clone().map(|(ix, row)| (ix, row.value.name.as_str())),
         true,
@@ -433,11 +640,15 @@ pub fn validate(driver: &DriverType, original: Option<&TableStructure>, draft: &
         out.extend(kind.map(|kind| problem(Section::Indexes, ix, kind)));
     }
 
-    let key = |old: &ForeignKey| ForeignKey { columns: follow_names(&renamed, &old.columns), ..old.clone() };
-    let changed_keys: HashSet<usize> =
-        row_changes(&base.foreign_keys, &draft.foreign_keys, key).into_iter().map(|(ix, _)| ix).collect();
+    let changed_keys = at(&changed.foreign_keys);
     let live_keys = draft.foreign_keys.iter().enumerate().filter(|(_, row)| !row.dropped);
-    name_problems(Section::ForeignKeys, live_keys.map(|(ix, row)| (ix, row.value.name.as_str())), false, &mut out);
+    name_problems(
+        driver,
+        Section::ForeignKeys,
+        live_keys.map(|(ix, row)| (ix, row.value.name.as_str())),
+        false,
+        &mut out,
+    );
     for (ix, row) in draft.foreign_keys.iter().enumerate() {
         let fk = &row.value;
         let kind = if !editing.foreign_keys && changed_keys.contains(&ix) {
@@ -454,10 +665,9 @@ pub fn validate(driver: &DriverType, original: Option<&TableStructure>, draft: &
         out.extend(kind.map(|kind| problem(Section::ForeignKeys, ix, kind)));
     }
 
-    let changed_checks: HashSet<usize> =
-        row_changes(&base.checks, &draft.checks, Check::clone).into_iter().map(|(ix, _)| ix).collect();
+    let changed_checks = at(&changed.checks);
     let live_checks = draft.checks.iter().enumerate().filter(|(_, row)| !row.dropped);
-    name_problems(Section::Checks, live_checks.map(|(ix, row)| (ix, row.value.name.as_str())), false, &mut out);
+    name_problems(driver, Section::Checks, live_checks.map(|(ix, row)| (ix, row.value.name.as_str())), false, &mut out);
     for (ix, row) in draft.checks.iter().enumerate() {
         if !editing.checks && changed_checks.contains(&ix) {
             out.push(problem(Section::Checks, ix, ProblemKind::Unsupported));
@@ -593,6 +803,7 @@ fn ddl_column(column: &StructColumn) -> DdlColumn {
         collation: column.collation.clone(),
         identity,
         generated: column.generated.clone(),
+        generated_virtual: column.generated_virtual,
     }
 }
 
@@ -755,6 +966,126 @@ mod tests {
     }
 
     #[test]
+    fn changed_rows_follow_renames_and_count_the_key_on_the_column() {
+        let original = linked();
+        let mut draft = Draft::from_structure(&original);
+        draft.rename_column(1, "full_name".into());
+        draft.columns[2].primary = true;
+        draft.columns[4].dropped = true;
+        draft.columns.push(added(column("slug", "text")));
+        draft.indexes[2].dropped = true;
+        draft.foreign_keys[1].value.ref_table = "states".into();
+        draft.checks.push(Row::added(check("", "id > 0")));
+        let rows = changed_rows(&original, &draft);
+        let (added, changed, dropped) = (RowChange::Added, RowChange::Changed, RowChange::Dropped);
+        assert_eq!(rows.columns, [(1, changed), (2, changed), (4, dropped), (5, added)]);
+        assert_eq!(rows.indexes, [(2, dropped)]);
+        assert_eq!(rows.foreign_keys, [(1, changed)]);
+        assert_eq!(rows.checks, [(0, added)]);
+        let found = changes(&original, &draft);
+        assert_eq!(found.renamed, [("name".to_string(), "full_name".to_string())]);
+        assert!(found.modified.is_empty() && found.primary_key.is_some());
+    }
+
+    fn linked() -> TableStructure {
+        let mut original = users();
+        original.indexes = vec![
+            index("users_name_idx", &["name"], false),
+            index("users_email_idx", &["email"], true),
+            index("users_status_idx", &["status"], false),
+        ];
+        original.foreign_keys = vec![
+            foreign_key("users_name_fkey", &["name"], "names", &["name"]),
+            foreign_key("users_status_fkey", &["status"], "statuses", &["code"]),
+        ];
+        original
+    }
+
+    fn only_renames(found: &Changes) {
+        assert!(found.dropped_indexes.is_empty() && found.added_indexes.is_empty(), "{found:?}");
+        assert!(found.dropped_foreign_keys.is_empty() && found.added_foreign_keys.is_empty(), "{found:?}");
+        assert!(found.primary_key.is_none() && found.dropped.is_empty() && found.added.is_empty(), "{found:?}");
+    }
+
+    fn indexed(draft: &Draft) -> Vec<Vec<String>> {
+        draft.indexes.iter().map(|row| row.value.columns.clone()).collect()
+    }
+
+    fn keyed(draft: &Draft) -> Vec<Vec<String>> {
+        draft.foreign_keys.iter().map(|row| row.value.columns.clone()).collect()
+    }
+
+    #[test]
+    fn a_rename_through_a_duplicate_name_keeps_the_other_rows_references() {
+        let original = linked();
+        let mut draft = Draft::from_structure(&original);
+        draft.rename_column(3, "name".into());
+        assert_eq!(indexed(&draft), [["name"], ["email"], ["name"]]);
+        draft.rename_column(3, "headline".into());
+        assert_eq!(indexed(&draft), [["name"], ["email"], ["headline"]]);
+        assert_eq!(keyed(&draft), [["name"], ["headline"]]);
+        let found = changes(&original, &draft);
+        assert_eq!(found.renamed, [("status".to_string(), "headline".to_string())]);
+        only_renames(&found);
+    }
+
+    #[test]
+    fn swapped_names_keep_each_columns_references() {
+        let original = linked();
+        let mut draft = Draft::from_structure(&original);
+        draft.rename_column(1, "email".into());
+        draft.rename_column(2, "name".into());
+        assert_eq!(indexed(&draft), [["email"], ["name"], ["status"]]);
+        assert_eq!(keyed(&draft), [["email"], ["status"]]);
+        let found = changes(&original, &draft);
+        assert_eq!(found.renamed.len(), 2);
+        only_renames(&found);
+    }
+
+    #[test]
+    fn a_plain_rename_follows_into_the_key_indexes_and_foreign_keys() {
+        let original = linked();
+        let mut draft = Draft::from_structure(&original);
+        draft.rename_column(0, "user_id".into());
+        draft.rename_column(1, "full_name".into());
+        assert_eq!(draft.primary_columns(), ["user_id"]);
+        assert_eq!(indexed(&draft)[0], ["full_name"]);
+        assert_eq!(keyed(&draft)[0], ["full_name"]);
+        let found = changes(&original, &draft);
+        only_renames(&found);
+        let plan = plan_changes(&PG, &original, &draft).expect("valid");
+        let steps = sql(&plan);
+        assert_eq!(steps.len(), 4, "{steps:?}");
+        assert!(steps[1..3].iter().all(|step| step.contains("RENAME COLUMN")), "{steps:?}");
+    }
+
+    #[test]
+    fn a_removed_row_leaves_the_others_their_references() {
+        let mut draft = Draft::from_structure(&users());
+        for name in ["a", "p", "q"] {
+            draft.columns.push(added(column(name, "text")));
+        }
+        draft.indexes.push(Row::added(index("q_idx", &["q"], false)));
+        draft.rename_column(6, "q".into());
+        draft.remove_row(Section::Columns, 5);
+        draft.rename_column(6, "r".into());
+        assert_eq!(indexed(&draft), [["r"]]);
+    }
+
+    #[test]
+    fn an_index_named_by_hand_takes_the_live_column_listed_first() {
+        let mut draft = Draft::from_structure(&users());
+        draft.rename_column(4, "name".into());
+        draft.columns[1].dropped = true;
+        draft.columns.push(added(column("name", "text")));
+        draft.indexes.push(Row::added(index("name_idx", &["name"], false)));
+        draft.rename_column(5, "nick".into());
+        assert_eq!(indexed(&draft), [["name"]]);
+        draft.rename_column(4, "alias".into());
+        assert_eq!(indexed(&draft), [["alias"]]);
+    }
+
+    #[test]
     fn primary_key_changes_keep_the_old_name() {
         let mut original = users();
         original.columns.push(StructColumn { nullable: false, ..column("num", "integer") });
@@ -764,6 +1095,58 @@ mod tests {
         assert_eq!(
             changes(&original, &draft).primary_key,
             Some((Some(pk("users_pkey", &["id"])), Some(pk("users_pkey", &["id", "num"]))))
+        );
+    }
+
+    fn tenants() -> TableStructure {
+        TableStructure {
+            schema: "public".into(),
+            name: "accounts".into(),
+            columns: vec![
+                StructColumn { nullable: false, ..column("id", "integer") },
+                StructColumn { nullable: false, ..column("tenant_id", "integer") },
+                StructColumn { nullable: false, ..column("code", "text") },
+                StructColumn { nullable: false, ..column("region", "text") },
+            ],
+            primary_key: Some(pk("accounts_pkey", &["tenant_id", "id"])),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_key_in_another_order_than_the_columns_is_unchanged() {
+        let original = tenants();
+        let draft = Draft::from_structure(&original);
+        assert_eq!(changes(&original, &draft).primary_key, None);
+        assert!(plan_changes(&PG, &original, &draft).expect("valid").is_empty());
+
+        let mut draft = Draft::from_structure(&original);
+        draft.rename_column(0, "account_id".into());
+        assert_eq!(changes(&original, &draft).primary_key, None);
+    }
+
+    #[test]
+    fn a_changed_key_keeps_the_order_of_the_columns_that_stay() {
+        let original = tenants();
+        let new_key = |draft: &Draft| changes(&original, draft).primary_key.and_then(|(_, new)| new).map(|k| k.columns);
+        let mut draft = Draft::from_structure(&original);
+        draft.columns[3].primary = true;
+        draft.columns[2].primary = true;
+        assert_eq!(new_key(&draft), Some(vec!["tenant_id".into(), "id".into(), "code".into(), "region".into()]));
+
+        let mut draft = Draft::from_structure(&original);
+        draft.columns[2].primary = true;
+        draft.columns[0].primary = false;
+        assert_eq!(new_key(&draft), Some(vec!["tenant_id".into(), "code".into()]));
+
+        let mut draft = Draft::from_structure(&original);
+        draft.columns[3].primary = true;
+        draft.rename_column(0, "account_id".into());
+        assert_eq!(new_key(&draft), Some(vec!["tenant_id".into(), "account_id".into(), "region".into()]));
+        let plan = plan_changes(&PG, &original, &draft).expect("valid");
+        assert!(
+            plan.steps.iter().any(|s| s.sql.contains(r#"PRIMARY KEY ("tenant_id", "account_id", "region")"#)),
+            "{plan:?}"
         );
     }
 
@@ -786,7 +1169,11 @@ mod tests {
 
         let mut draft = base();
         draft.columns.push(added(column("EMAIL", "text")));
-        assert_eq!(found(&PG, Some(&original), &draft), [problem(Section::Columns, 5, ProblemKind::DuplicateName)]);
+        assert!(found(&PG, Some(&original), &draft).is_empty(), "PostgreSQL names keep their case");
+        let duplicate = [problem(Section::Columns, 5, ProblemKind::DuplicateName)];
+        assert_eq!(found(&DriverType::MySql, Some(&original), &draft), duplicate);
+        draft.columns[5].column.name = "email".into();
+        assert_eq!(found(&PG, Some(&original), &draft), duplicate);
 
         let mut draft = base();
         draft.columns[3].column.data_type = " ".into();

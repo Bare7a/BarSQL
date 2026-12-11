@@ -26,6 +26,12 @@ fn wait(app: &mut Driver) -> Entity<TableTab> {
     tab
 }
 
+// The form lists the table's fields once its columns have loaded.
+fn add_row(app: &mut Driver, field: &'static str) {
+    app.click("table-add-row");
+    app.wait_shown(field);
+}
+
 fn browse(app: &mut Driver, table: &str) -> Entity<TableTab> {
     app.hover(selector(format!("tree:t:main.{table}")));
     app.click(selector(format!("browse-main-{table}")));
@@ -208,7 +214,7 @@ fn the_add_row_dialog_inserts_a_row(cx: &mut TestAppContext) {
         prepared(cx, &format!("CREATE TABLE e2e_addrow {PEOPLE}; INSERT INTO e2e_addrow VALUES (1, 'Alice')"));
     browse(&mut app, "e2e_addrow");
     assert_eq!(rows(&mut app), 1);
-    app.click("table-add-row");
+    add_row(&mut app, "insert-mode-name");
     assert!(app.dialog_open());
     app.menu_pick("insert-mode-name", 2);
     app.click("insert-field-name");
@@ -227,7 +233,7 @@ fn the_add_row_dialog_picks_a_listed_value(cx: &mut TestAppContext) {
         "CREATE TABLE e2e_addpick (id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('like', 'love', 'wow')))",
     );
     browse(&mut app, "e2e_addpick");
-    app.click("table-add-row");
+    add_row(&mut app, "insert-value-kind");
     assert!(!app.shown("insert-field-kind"), "no text field to type in");
     app.menu_pick("insert-value-kind", 1);
     app.click("insert-row-submit");
@@ -244,7 +250,7 @@ fn the_add_row_dialog_asks_for_each_column_of_a_composite_key(cx: &mut TestAppCo
          PRIMARY KEY (left_id, right_id))",
     );
     browse(&mut app, "e2e_pairs");
-    app.click("table-add-row");
+    add_row(&mut app, "insert-field-left_id");
     for (field, value) in [("insert-field-left_id", "1"), ("insert-field-right_id", "2")] {
         app.click(field);
         app.type_text(value);
@@ -259,7 +265,7 @@ fn the_add_row_dialog_asks_for_each_column_of_a_composite_key(cx: &mut TestAppCo
 fn the_add_row_dialog_asks_for_the_key_of_a_without_rowid_table(cx: &mut TestAppContext) {
     let mut app = prepared(cx, "CREATE TABLE e2e_keyed (id INTEGER PRIMARY KEY, note TEXT) WITHOUT ROWID");
     browse(&mut app, "e2e_keyed");
-    app.click("table-add-row");
+    add_row(&mut app, "insert-field-id");
     app.click("insert-field-id");
     app.type_text("7");
     app.menu_pick("insert-mode-note", 2);
@@ -277,7 +283,7 @@ fn enter_in_the_add_row_dialog_inserts_the_row(cx: &mut TestAppContext) {
     let mut app =
         prepared(cx, &format!("CREATE TABLE e2e_enterrow {PEOPLE}; INSERT INTO e2e_enterrow VALUES (1, 'Alice')"));
     browse(&mut app, "e2e_enterrow");
-    app.click("table-add-row");
+    add_row(&mut app, "insert-mode-name");
     app.menu_pick("insert-mode-name", 2);
     assert!(app.dialog_open(), "Enter in the menu only picks");
     app.click("insert-field-name");
@@ -450,6 +456,7 @@ fn a_restart_restores_the_table_views_sort_and_hidden_columns(cx: &mut TestAppCo
     assert_eq!((cell(&mut app, 0, 0).as_deref(), visible(&mut app)), (Some("1"), vec!["id".into()]));
     app.pause();
     app.pause();
+    let _ = app.env.bar.flush_editor_session();
     let saved = app.env.bar.editor_session();
     let table_view =
         saved.tabs.iter().find_map(|tab| tab.table_view.clone()).expect("the table view is in the session");
@@ -626,6 +633,10 @@ fn an_open_table_view_asks_once_its_connection_does(cx: &mut TestAppContext) {
     app.click("conn-confirm-changes");
     app.click("connection-save");
     app.settle_dialog_closed();
+    // The save reaches the open view once it's written.
+    let tab = view(&mut app);
+    app.settle(|cx| cx.update(|_, cx| tab.read(cx).connection.confirm_changes));
+    wait(&mut app);
     edit_cell(&mut app, 0, 1, "Changed");
     app.click("table-apply");
     assert!(app.dialog_open(), "the save asks first");

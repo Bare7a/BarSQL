@@ -6,7 +6,7 @@ mod tests;
 mod values;
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use barsql_core::config::named_instance;
 use barsql_core::{ConnectionConfig, QueryError};
@@ -15,7 +15,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::compat::{Compat, TokioAsyncReadCompatExt};
 
-use crate::postgres::port_or;
+use crate::engine::port_or;
 use crate::ssh::{SshOptions, TunnelSlot};
 
 pub use session::MsSession;
@@ -23,6 +23,9 @@ pub use session::MsSession;
 const MAX_CONNECTIONS: usize = 10;
 const MAX_IDLE: usize = 2;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+// A connection idle this long is checked before reuse, since a server, NAT or sleep may have dropped it unseen.
+const CHECK_IDLE_AFTER: Duration = Duration::from_secs(10);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 // What SSMS and the ODBC driver set on a new session. TEXTSIZE keeps (max) values whole.
 const SESSION_SETUP: &str = "SET TEXTSIZE 2147483647; SET ANSI_NULLS ON; SET ANSI_PADDING ON; SET ANSI_WARNINGS ON; \
                              SET ARITHABORT ON; SET CONCAT_NULL_YIELDS_NULL ON; SET QUOTED_IDENTIFIER ON; \
@@ -129,7 +132,8 @@ impl MsOptions {
 pub struct MsEngine {
     pub(crate) options: MsOptions,
     tunnel: Option<Arc<TunnelSlot>>,
-    idle: Mutex<Vec<MsClient>>,
+    // With when each went idle.
+    idle: Mutex<Vec<(MsClient, Instant)>>,
     permits: Arc<Semaphore>,
 }
 
@@ -144,7 +148,7 @@ impl MsEngine {
             permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         });
         let first = Box::pin(engine.open_client()).await?;
-        engine.lock_idle().push(first);
+        engine.lock_idle().push((first, Instant::now()));
         Ok(engine)
     }
 
@@ -162,13 +166,23 @@ impl MsEngine {
 
     pub(crate) async fn lease(self: &Arc<Self>) -> Result<MsLease, QueryError> {
         let permit = crate::pool::acquire(&self.permits, MAX_CONNECTIONS, crate::pool::LEASE_TIMEOUT).await?;
-        let pooled = self.lock_idle().pop();
+        let pooled = Box::pin(self.pooled()).await;
         // Boxed: a login is a big future, and every catalog call would carry it inline.
         let client = match pooled {
             Some(client) => client,
             None => Box::pin(self.open_client()).await?,
         };
         Ok(MsLease { engine: self.clone(), client: Some(client), _permit: permit, reusable: true, broken: false })
+    }
+
+    // An idle connection that still answers.
+    async fn pooled(&self) -> Option<MsClient> {
+        loop {
+            let (mut client, since) = self.lock_idle().pop()?;
+            if !needs_check(since.elapsed()) || answers(&mut client).await {
+                return Some(client);
+            }
+        }
     }
 
     pub async fn session(self: &Arc<Self>) -> Result<MsSession, QueryError> {
@@ -230,7 +244,7 @@ impl MsEngine {
         Ok(Box::new(tcp))
     }
 
-    fn lock_idle(&self) -> std::sync::MutexGuard<'_, Vec<MsClient>> {
+    fn lock_idle(&self) -> std::sync::MutexGuard<'_, Vec<(MsClient, Instant)>> {
         self.idle.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -249,6 +263,16 @@ impl MsLease {
         self.client.as_mut().expect("leased connection")
     }
 
+    // Closes the socket now, so the server rolls back and frees the locks without waiting for the next run.
+    pub(crate) fn close(&mut self) {
+        self.broken = true;
+        self.client = None;
+    }
+
+    pub(crate) fn closed(&self) -> bool {
+        self.client.is_none()
+    }
+
     pub(crate) fn engine(&self) -> &Arc<MsEngine> {
         &self.engine
     }
@@ -260,10 +284,20 @@ impl Drop for MsLease {
         if self.reusable && !self.broken {
             let mut idle = self.engine.lock_idle();
             if idle.len() < MAX_IDLE {
-                idle.push(client);
+                idle.push((client, Instant::now()));
             }
         }
     }
+}
+
+fn needs_check(idle_for: Duration) -> bool {
+    idle_for >= CHECK_IDLE_AFTER
+}
+
+async fn answers(client: &mut MsClient) -> bool {
+    let mut tokens = Vec::new();
+    let probe = async { client.simple_query("SELECT 1").await?.into_results().await };
+    matches!(tokio::time::timeout(CHECK_TIMEOUT, capture::captured(&mut tokens, probe)).await, Ok(Ok(_)))
 }
 
 // `sql` is the batch, to turn the error's line into a position in it.

@@ -1,6 +1,6 @@
 use barsql_core::{SchemaFilter, Value};
 use gpui_kit::component::scroll::Scrollbar;
-use gpui_kit::{Entity, Modifiers, TestAppContext, point, px};
+use gpui_kit::{App, Entity, Modifiers, TestAppContext, point, px};
 
 use super::driver::{Driver, open, selector};
 use crate::schema_tree::SchemaTree;
@@ -257,10 +257,13 @@ fn columns_rename_and_drop_from_their_menu(cx: &mut TestAppContext) {
     app.context_menu("tree:c:main.e2e_cols.gone", COLUMN_DROP);
     app.click("change-confirm");
     app.settle_dialog_closed();
-    listed_row(&mut app, "c:main.e2e_cols.gone", false);
-    let columns: Vec<String> =
-        ids(&mut app).into_iter().filter_map(|id| id.strip_prefix("c:main.e2e_cols.").map(str::to_string)).collect();
-    assert_eq!(columns, ["id", "new_col"]);
+    // The columns load again after the drop, so none are listed for a moment.
+    let tree = tree(&mut app);
+    let columns = |cx: &App| -> Vec<String> {
+        let ids = tree.read(cx).listed().into_iter().map(|(id, ..)| id);
+        ids.filter_map(|id| id.strip_prefix("c:main.e2e_cols.").map(str::to_string)).collect()
+    };
+    app.settle(|cx| cx.update(|_, cx| columns(cx) == ["id", "new_col"]));
 }
 
 #[gpui_kit::test]
@@ -269,7 +272,7 @@ fn an_index_drops_from_its_menu(cx: &mut TestAppContext) {
         cx,
         "CREATE TABLE e2e_ix (id INTEGER PRIMARY KEY, name TEXT); CREATE INDEX e2e_ix_name ON e2e_ix (name)",
     );
-    open_row(&mut app, "t:main.e2e_ix", "g:main:e2e_ix:indexes");
+    open_row(&mut app, "t:main.e2e_ix", "c:main.e2e_ix.name");
     open_row(&mut app, "g:main:e2e_ix:indexes", "o:main:e2e_ix:indexes:e2e_ix_name");
     app.context_menu("tree:o:main:e2e_ix:indexes:e2e_ix_name", OBJECT_DROP);
     app.click("change-confirm");
@@ -336,9 +339,14 @@ fn a_tables_indexes_constraints_and_triggers_are_listed(cx: &mut TestAppContext)
          CREATE TABLE ddl_child (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, parent_id INTEGER REFERENCES ddl_parent(id));
          CREATE INDEX ddl_child_email_idx ON ddl_child (email)",
     );
-    open_row(&mut app, "t:main.ddl_child", "g:main:ddl_child:triggers");
+    // Each load's rows push the groups below them down, so the next click waits for them.
+    open_row(&mut app, "t:main.ddl_child", "c:main.ddl_child.parent_id");
     open_row(&mut app, "g:main:ddl_child:indexes", "o:main:ddl_child:indexes:ddl_child_email_idx");
     app.click("tree:g:main:ddl_child:constraints");
+    let tree = tree(&mut app);
+    app.settle(|cx| {
+        cx.update(|_, cx| tree.read(cx).listed().iter().any(|(id, ..)| id.starts_with("o:main:ddl_child:constraints:")))
+    });
     app.click("tree:g:main:ddl_child:triggers");
     app.pause();
     let rows = listed(&mut app);
@@ -396,7 +404,7 @@ fn copy_ddl_on_an_index_copies_the_create_index(cx: &mut TestAppContext) {
         cx,
         "CREATE TABLE e2e_ddl_idx (id INTEGER PRIMARY KEY, name VARCHAR(50)); CREATE INDEX e2e_ddl_idx_name_idx ON e2e_ddl_idx (name)",
     );
-    open_row(&mut app, "t:main.e2e_ddl_idx", "g:main:e2e_ddl_idx:indexes");
+    open_row(&mut app, "t:main.e2e_ddl_idx", "c:main.e2e_ddl_idx.name");
     open_row(&mut app, "g:main:e2e_ddl_idx:indexes", "o:main:e2e_ddl_idx:indexes:e2e_ddl_idx_name_idx");
     app.context_menu("tree:o:main:e2e_ddl_idx:indexes:e2e_ddl_idx_name_idx", 0);
     app.settle(|cx| cx.read_from_clipboard().and_then(|item| item.text()).is_some_and(|text| text.contains("CREATE")));
@@ -507,6 +515,8 @@ fn a_schema_compares_with_another_database_and_opens_the_sync_script(cx: &mut Te
         cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.debug_bounds("diff-compare").is_some()
     });
+    // Else the compare polls for the target's tables on a timer the test clock doesn't advance.
+    app.settle(|cx| cx.update(|_, cx| crate::schema::get(cx, &other.id).is_some_and(|e| e.tables("main").is_some())));
     app.click("diff-compare");
     app.settle(|cx| {
         cx.update(|window, cx| window.draw(cx).clear(cx));

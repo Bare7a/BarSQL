@@ -3,7 +3,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use barsql_app::{BackupOutcome, BackupRequest};
-use barsql_core::{ConnectionConfig, DriverType, ObjectKind, ObjectRef, QueryError};
+use barsql_core::{ConnectionConfig, DriverType, ObjectKind, ObjectRef, QueryError, TableStructure};
+use barsql_db::structure::StepFailure;
 use barsql_sql::Dialect;
 use barsql_sql::alter::{self, ConstraintKind};
 use barsql_sql::ddl::terminate_statement;
@@ -191,14 +192,86 @@ impl Change {
     }
 }
 
+// The running, error and stop state of a dialog that runs statements.
+struct Statement {
+    running: bool,
+    error: Option<SharedString>,
+    job: String,
+}
+
+enum Finished {
+    Done,
+    Failed(SharedString),
+    Stopped,
+}
+
+impl Statement {
+    fn new(kind: &str) -> Self {
+        Self { running: false, error: None, job: job_id(kind) }
+    }
+
+    fn start<D: 'static>(&mut self, cx: &mut Context<D>) {
+        self.running = true;
+        self.error = None;
+        cx.notify();
+    }
+
+    // Done closes the dialog, a failure stays on it.
+    fn finish<D: 'static>(&mut self, finished: Finished, window: &mut Window, cx: &mut Context<D>) {
+        self.running = false;
+        match finished {
+            Finished::Done => window.close_dialog(cx),
+            Finished::Failed(error) => self.error = Some(error),
+            Finished::Stopped => {}
+        }
+        cx.notify();
+    }
+
+    fn dismiss(&self, window: &mut Window, cx: &mut App) {
+        if self.running {
+            state::bar(cx).cancel_query(&self.job);
+        }
+        window.close_dialog(cx);
+    }
+
+    fn error(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        self.error.clone().map(|error| form::error(error, cx).debug_selector(|| "change-error".into()))
+    }
+}
+
+trait StatementDialog: Render {
+    fn statement(&self) -> &Statement;
+    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>);
+}
+
+// Enter runs it; while it runs, Escape and the close button are off and Cancel stops it.
+fn open_statement<D: StatementDialog>(
+    dialog: Entity<D>,
+    modal: impl Fn(&App) -> Modal + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.open_dialog(cx, move |modal_dialog, window, cx| {
+        let entry = dialog.clone();
+        let running = dialog.read(cx).statement().running;
+        modal(cx)
+            .closable(!running)
+            .build(modal_dialog, dialog.clone(), window, cx)
+            .keyboard(!running)
+            .overlay_closable(false)
+            .on_ok(move |_, window, cx| {
+                entry.update(cx, |dialog, cx| dialog.run(window, cx));
+                false
+            })
+    });
+}
+
 struct ChangeDialog {
     connection: ConnectionConfig,
     change: Change,
     name: Option<Entity<InputState>>,
     options: Options,
-    running: bool,
-    error: Option<SharedString>,
-    job: String,
+    statement: Statement,
     guard: Option<Guard>,
     on_done: OnDone,
     sql: SqlView,
@@ -235,20 +308,18 @@ impl ChangeDialog {
 
     // The tree catches up even if the dialog was closed while the statement ran.
     fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running {
+        if self.statement.running {
             return;
         }
         let Some(sql) = self.sql(cx) else { return };
         if let Some(why) = self.guard.as_ref().and_then(|guard| guard(cx)) {
-            self.error = Some(why);
+            self.statement.error = Some(why);
             cx.notify();
             return;
         }
-        self.running = true;
-        self.error = None;
-        cx.notify();
+        self.statement.start(cx);
         let bar = state::bar(cx);
-        let (id, job) = (self.connection.id.clone(), self.job.clone());
+        let (id, job) = (self.connection.id.clone(), self.statement.job.clone());
         let closes = self.change.closes(&self.connection);
         let task = state::spawn(cx, async move {
             if let Some(pool) = closes {
@@ -273,25 +344,14 @@ impl ChangeDialog {
                 })
                 .ok();
             }
-            this.update_in(cx, |dialog, window, cx| {
-                dialog.running = false;
-                match result {
-                    Some(Ok(())) => window.close_dialog(cx),
-                    Some(Err(error)) if !error.cancelled => dialog.error = Some(message(&error).into()),
-                    _ => {}
-                }
-                cx.notify();
-            })
-            .ok();
+            let finished = match result {
+                Some(Ok(())) => Finished::Done,
+                Some(Err(error)) if !error.cancelled => Finished::Failed(message(&error).into()),
+                _ => Finished::Stopped,
+            };
+            this.update_in(cx, |dialog, window, cx| dialog.statement.finish(finished, window, cx)).ok();
         })
         .detach();
-    }
-
-    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running {
-            state::bar(cx).cancel_query(&self.job);
-        }
-        window.close_dialog(cx);
     }
 
     fn option(
@@ -305,16 +365,16 @@ impl ChangeDialog {
     ) -> Div {
         v_flex()
             .child(
-                form::checkbox(id, checked, t(cx, label), self.running, cx).debug_selector(move || id.into()).on_click(
-                    cx.listener(move |dialog, _, window, cx| {
-                        if !dialog.running {
+                form::checkbox(id, checked, t(cx, label), self.statement.running, cx)
+                    .debug_selector(move || id.into())
+                    .on_click(cx.listener(move |dialog, _, window, cx| {
+                        if !dialog.statement.running {
                             flip(&mut dialog.options);
-                            dialog.error = None;
+                            dialog.statement.error = None;
                             dialog.refresh_sql(window, cx);
                             cx.notify();
                         }
-                    }),
-                ),
+                    })),
             )
             .child(form::hint(t(cx, hint), cx).pl(rems(2.)))
     }
@@ -323,6 +383,16 @@ impl ChangeDialog {
 // Adds the detail, which often names the object in the way.
 fn message(error: &QueryError) -> String {
     if error.detail.is_empty() { error.message.clone() } else { format!("{}\n{}", error.message, error.detail) }
+}
+
+impl StatementDialog for ChangeDialog {
+    fn statement(&self) -> &Statement {
+        &self.statement
+    }
+
+    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        ChangeDialog::run(self, window, cx);
+    }
 }
 
 impl Render for ChangeDialog {
@@ -360,9 +430,8 @@ impl Render for ChangeDialog {
         if !self.sql.is_empty() {
             body = body.child(form::group(t(cx, "schemaChange.sql"), self.sql.element(1, 0.4, window, cx), cx));
         }
-        let error = self.error.clone().map(|error| form::error(error, cx).debug_selector(|| "change-error".into()));
-        let body = body.children(error);
-        let ready = self.sql(cx).is_some() && !self.running;
+        let body = body.children(self.statement.error(cx));
+        let ready = self.sql(cx).is_some() && !self.statement.running;
         let danger = self.change.destroys();
         v_flex().child(body).child(
             modal::footer(cx)
@@ -370,7 +439,7 @@ impl Render for ChangeDialog {
                     Button::new("change-cancel")
                         .large()
                         .label(t(cx, "common.cancel"))
-                        .on_click(cx.listener(|dialog, _, window, cx| dialog.dismiss(window, cx))),
+                        .on_click(cx.listener(|dialog, _, window, cx| dialog.statement.dismiss(window, cx))),
                 )
                 .child(
                     Button::new("change-confirm")
@@ -403,7 +472,7 @@ pub fn open_change(
             .map(|name| {
                 cx.subscribe_in(name, window, |dialog: &mut ChangeDialog, _, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::Change) {
-                        dialog.error = None;
+                        dialog.statement.error = None;
                         dialog.refresh_sql(window, cx);
                         cx.notify();
                     }
@@ -415,9 +484,7 @@ pub fn open_change(
             change,
             name,
             options: Options::default(),
-            running: false,
-            error: None,
-            job: job_id("schema-change"),
+            statement: Statement::new("schema-change"),
             guard,
             on_done: Rc::new(on_done),
             sql: SqlView::wrapped(window, cx),
@@ -431,21 +498,8 @@ pub fn open_change(
         (dialog.change.title(cx), dialog.change.destroys())
     };
     let input = dialog.read(cx).name.clone();
-    window.open_dialog(cx, move |modal_dialog, window, cx| {
-        let entry = dialog.clone();
-        let running = dialog.read(cx).running;
-        Modal::new("schema-change", title.clone())
-            .size(modal::Size::Sm)
-            .danger(danger)
-            .closable(!running)
-            .build(modal_dialog, dialog.clone(), window, cx)
-            .keyboard(!running)
-            .overlay_closable(false)
-            .on_ok(move |_, window, cx| {
-                entry.update(cx, |dialog, cx| dialog.run(window, cx));
-                false
-            })
-    });
+    let modal = move |_: &App| Modal::new("schema-change", title.clone()).size(modal::Size::Sm).danger(danger);
+    open_statement(dialog, modal, window, cx);
     if let Some(input) = input {
         window.defer(cx, move |window, cx| {
             input.update(cx, |state, cx| {
@@ -632,53 +686,114 @@ impl Render for BackupDialog {
     }
 }
 
+// The structure a plan was made from, which the table must still have when it applies.
+#[derive(Clone)]
+pub struct Snapshot {
+    pub schema: String,
+    pub table: String,
+    pub structure: TableStructure,
+}
+
+enum ApplyFailure {
+    Changed,
+    Query(QueryError),
+    Step(StepFailure),
+}
+
+impl ApplyFailure {
+    // The steps that ran before it and stayed applied.
+    fn kept(&self) -> usize {
+        match self {
+            ApplyFailure::Step(failure) if failure.completed_kept => failure.completed(),
+            _ => 0,
+        }
+    }
+}
+
+// Names the statement that failed and, where the engine kept them, how many ran before it.
+pub(crate) fn step_message(failure: &StepFailure, total: usize, cx: &App) -> String {
+    let mut text = message(&failure.error);
+    if !failure.sql.is_empty() {
+        let (step, total) = ((failure.step + 1).to_string(), total.to_string());
+        let vars = [("step", step.as_str()), ("total", total.as_str()), ("sql", failure.sql.as_str())];
+        text = format!("{}\n{text}", t_with(cx, "structure.stepFailed", &vars));
+    }
+    if failure.completed_kept && failure.completed() > 0 {
+        text = format!("{text}\n{}", t_count(cx, "structure.stepsKept", failure.completed() as i64, &[]));
+    }
+    text
+}
+
 // Runs a Structure tab's plan after showing it. A refusal keeps the dialog open with the server's message.
 struct ApplyDialog {
     connection: ConnectionConfig,
     plan: ChangePlan,
-    running: bool,
-    error: Option<SharedString>,
-    job: String,
+    snapshot: Option<Snapshot>,
+    statement: Statement,
     on_done: Rc<dyn Fn(&mut App)>,
+    on_failed: OnFailed,
     sql: SqlView,
 }
 
-impl ApplyDialog {
+type OnFailed = Rc<dyn Fn(usize, &mut App)>;
+
+impl StatementDialog for ApplyDialog {
+    fn statement(&self) -> &Statement {
+        &self.statement
+    }
+
     fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running {
+        if self.statement.running {
             return;
         }
-        self.running = true;
-        self.error = None;
-        cx.notify();
+        self.statement.start(cx);
         let bar = state::bar(cx);
-        let (id, job, plan) = (self.connection.id.clone(), self.job.clone(), self.plan.clone());
-        let task = state::spawn(cx, async move { bar.apply_structure(&id, &job, &plan).await });
-        let on_done = self.on_done.clone();
+        let (id, job, plan) = (self.connection.id.clone(), self.statement.job.clone(), self.plan.clone());
+        let snapshot = self.snapshot.clone();
+        let task = state::spawn(cx, async move {
+            if let Some(Snapshot { schema, table, structure }) = snapshot {
+                let now = bar.table_structure(&id, &schema, &table).await.map_err(ApplyFailure::Query)?;
+                if now != structure {
+                    return Err(ApplyFailure::Changed);
+                }
+            }
+            bar.apply_structure(&id, &job, &plan).await.map_err(ApplyFailure::Step)
+        });
+        let (on_done, on_failed) = (self.on_done.clone(), self.on_failed.clone());
+        let total = self.plan.steps.len();
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            if let Some(Ok(())) = &result {
-                cx.update(|_, cx| on_done(cx)).ok();
+            match &result {
+                Some(Ok(())) => cx.update(|_, cx| on_done(cx)).ok(),
+                Some(Err(failure)) => cx.update(|_, cx| on_failed(failure.kept(), cx)).ok(),
+                None => None,
+            };
+            // Stopped partway, after the dialog closed.
+            if let Some(Err(ApplyFailure::Step(failure))) = &result
+                && failure.error.cancelled
+                && failure.completed_kept
+                && failure.completed() > 0
+            {
+                cx.update(|_, cx| toast::info(t_count(cx, "structure.stepsKept", failure.completed() as i64, &[]), cx))
+                    .ok();
             }
             this.update_in(cx, |dialog, window, cx| {
-                dialog.running = false;
-                match result {
-                    Some(Ok(())) => window.close_dialog(cx),
-                    Some(Err(error)) if !error.cancelled => dialog.error = Some(message(&error).into()),
-                    _ => {}
-                }
-                cx.notify();
+                let finished = match result {
+                    Some(Ok(())) => Finished::Done,
+                    Some(Err(ApplyFailure::Changed)) => Finished::Failed(t(cx, "structure.changedSince")),
+                    Some(Err(ApplyFailure::Query(error))) if !error.cancelled => {
+                        Finished::Failed(message(&error).into())
+                    }
+                    Some(Err(ApplyFailure::Step(failure))) if !failure.error.cancelled => {
+                        Finished::Failed(step_message(&failure, total, cx).into())
+                    }
+                    _ => Finished::Stopped,
+                };
+                dialog.statement.finish(finished, window, cx);
             })
             .ok();
         })
         .detach();
-    }
-
-    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running {
-            state::bar(cx).cancel_query(&self.job);
-        }
-        window.close_dialog(cx);
     }
 }
 
@@ -690,7 +805,7 @@ impl Render for ApplyDialog {
             .children(warning(Warning::Rebuild, "structure.rebuildWarning"))
             .children(warning(Warning::NotAtomic, "structure.notAtomicWarning"))
             .child(form::group(t(cx, "schemaChange.sql"), self.sql.element(6, 0.6, window, cx), cx))
-            .children(self.error.clone().map(|error| form::error(error, cx).debug_selector(|| "change-error".into())));
+            .children(self.statement.error(cx));
         v_flex().child(body.debug_selector(|| "structure-apply-sql".into())).child(
             modal::footer(cx)
                 .child(
@@ -698,7 +813,7 @@ impl Render for ApplyDialog {
                         .large()
                         .debug_selector(|| "change-cancel".into())
                         .label(t(cx, "common.cancel"))
-                        .on_click(cx.listener(|dialog, _, window, cx| dialog.dismiss(window, cx))),
+                        .on_click(cx.listener(|dialog, _, window, cx| dialog.statement.dismiss(window, cx))),
                 )
                 .child(
                     Button::new("change-confirm")
@@ -706,20 +821,22 @@ impl Render for ApplyDialog {
                         .debug_selector(|| "change-confirm".into())
                         .primary()
                         .label(t(cx, "structure.applyConfirm"))
-                        .disabled(self.running)
+                        .disabled(self.statement.running)
                         .on_click(cx.listener(|dialog, _, window, cx| dialog.run(window, cx))),
                 ),
         )
     }
 }
 
-// `on_done` runs once the plan has applied.
+// `on_done` runs once the plan has applied, `on_failed` when it was refused, failed or stopped, with the steps kept.
 pub fn open_structure_apply(
     connection: ConnectionConfig,
     plan: ChangePlan,
+    snapshot: Option<Snapshot>,
     window: &mut Window,
     cx: &mut App,
     on_done: impl Fn(&mut App) + 'static,
+    on_failed: impl Fn(usize, &mut App) + 'static,
 ) {
     let dialog = cx.new(|cx| {
         let mut sql = SqlView::wrapped(window, cx);
@@ -727,27 +844,15 @@ pub fn open_structure_apply(
         ApplyDialog {
             connection,
             plan,
-            running: false,
-            error: None,
-            job: job_id("structure"),
+            snapshot,
+            statement: Statement::new("structure"),
             on_done: Rc::new(on_done),
+            on_failed: Rc::new(on_failed),
             sql,
         }
     });
-    window.open_dialog(cx, move |modal_dialog, window, cx| {
-        let entry = dialog.clone();
-        let running = dialog.read(cx).running;
-        Modal::new("structure-apply", t(cx, "structure.applyTitle"))
-            .size(modal::Size::Xl)
-            .closable(!running)
-            .build(modal_dialog, dialog.clone(), window, cx)
-            .keyboard(!running)
-            .overlay_closable(false)
-            .on_ok(move |_, window, cx| {
-                entry.update(cx, |dialog, cx| dialog.run(window, cx));
-                false
-            })
-    });
+    let modal = |cx: &App| Modal::new("structure-apply", t(cx, "structure.applyTitle")).size(modal::Size::Xl);
+    open_statement(dialog, modal, window, cx);
 }
 
 pub fn open_backup(connection: ConnectionConfig, schema: String, table: String, window: &mut Window, cx: &mut App) {

@@ -14,7 +14,7 @@ pub struct Param {
 }
 
 // Placeholders outside strings, quoted identifiers, dollar quotes and comments. A `::` cast doesn't count, nor does
-// a colon right after a word, a quote or a closing bracket: labels, ClickHouse's `{id:UInt32}`, `a[lo:hi]`.
+// a colon right after a word, a quote, a bracket or a dot: labels, ClickHouse's `{id:UInt32}`, `a[lo:hi]`, `a[:n]`.
 pub fn find_params(driver: Option<&DriverType>, sql: &str) -> Vec<Param> {
     let rules = LexRules::for_driver(driver);
     let b = sql.as_bytes();
@@ -49,7 +49,9 @@ pub fn find_params(driver: Option<&DriverType>, sql: &str) -> Vec<Param> {
 
 fn opens_param(b: &[u8], colon: usize) -> bool {
     let after_word = colon.checked_sub(1).is_some_and(|p| {
-        b[p].is_ascii_alphanumeric() || matches!(b[p], b'_' | b']' | b')' | b'"' | b'`' | b'\'') || b[p] >= 0x80
+        b[p].is_ascii_alphanumeric()
+            || matches!(b[p], b'_' | b']' | b')' | b'"' | b'`' | b'\'' | b'[' | b'.')
+            || b[p] >= 0x80
     });
     !after_word && b.get(colon + 1).is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_')
 }
@@ -101,6 +103,8 @@ mod tests {
             ("a hash comment", DriverType::MySql, "SELECT 1 # :no\n, :yes", &["yes"]),
             ("ClickHouse's typed parameters", DriverType::ClickHouse, "SELECT {id:UInt32}, :yes", &["yes"]),
             ("a slice", DriverType::Postgres, "SELECT a[lo:hi], a[1:2] FROM t", &[]),
+            ("a slice from the start", DriverType::Postgres, "SELECT arr[:n] FROM t", &[]),
+            ("a JSON subcolumn type", DriverType::ClickHouse, "SELECT json.a.:Int64, :yes FROM t", &["yes"]),
             ("a digit after the colon", DriverType::Postgres, "SELECT :1", &[]),
             ("a bracket identifier", DriverType::SqlServer, "SELECT [a:b], :yes", &["yes"]),
             ("a word with a dollar", DriverType::Postgres, "SELECT a$b$, :yes FROM t", &["yes"]),

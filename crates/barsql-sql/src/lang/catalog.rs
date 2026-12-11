@@ -9,7 +9,7 @@ use super::query::ParsedQuery;
 use crate::dialect::Dialect;
 
 // Completion, hover and diagnostics reparse on every keystroke, and most statements haven't changed.
-const PARSE_CACHE: usize = 256;
+const PARSE_CACHE: usize = 4096;
 
 // Build once per schema load. Parsed statements are cached on it, so a new snapshot starts fresh.
 #[derive(Debug)]
@@ -38,7 +38,7 @@ impl Default for Catalog {
 }
 
 // Keyed by `schema.table`, see `column_cache_key`.
-pub type ColumnMap = HashMap<String, Vec<ColumnInfo>>;
+pub type ColumnMap = HashMap<String, Arc<Vec<ColumnInfo>>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TableBinding {
@@ -169,5 +169,25 @@ impl<V> OrderedMap<V> {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_of_a_thousand_statements_parses_each_once() {
+        let catalog = Catalog::default();
+        let mut parses = 0;
+        for _ in 0..2 {
+            for i in 0..1000 {
+                catalog.cached_parse(&format!("SELECT {i} FROM t"), || {
+                    parses += 1;
+                    ParsedQuery::default()
+                });
+            }
+        }
+        assert_eq!(parses, 1000);
     }
 }

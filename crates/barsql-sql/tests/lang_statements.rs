@@ -39,6 +39,19 @@ fn quotes_and_comments_hide_semicolons() {
 }
 
 #[test]
+fn mysql_executable_comments_are_statements() {
+    let sql = "/*!40101 SET SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */\n;\n/*M!100100 SET a=1 */";
+    let out = parse_statements(sql, MY);
+    let found: Vec<(&str, usize)> = out.iter().map(|s| (s.text, s.run_line)).collect();
+    assert_eq!(found, [("/*!40101 SET SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */\n;", 1), ("/*M!100100 SET a=1 */", 3)]);
+    let lines = |driver| -> Vec<usize> {
+        parse_statements("/*! SET a=1 */\nSELECT 1", driver).iter().map(|s| s.run_line).collect()
+    };
+    assert_eq!(lines(MY), vec![1]);
+    assert_eq!(lines(PG), vec![2]);
+}
+
+#[test]
 fn respects_dollar_quotes() {
     let out = parse_statements("DO $$ BEGIN PERFORM 1; END $$;\nSELECT 1", None);
     assert_eq!(out.len(), 2);
@@ -95,6 +108,17 @@ fn mysql_delimiter_keeps_bodies_whole() {
     assert!(out[0].ends_with("END"));
     assert_eq!(count("SELECT delimiter FROM t; SELECT 2", MY), 2);
     assert!(count(PROC, PG) > 2, "DELIMITER is a mysql client command only");
+}
+
+#[test]
+fn a_custom_delimiter_closes_its_statement() {
+    let sql = "DELIMITER //\nSELECT * FROM users//\nSELECT * FROM ";
+    let statements = parse_statements(sql, MY);
+    assert!(statements[0].terminated);
+    let range = current_statement_range(&statements, sql.len(), sql.len());
+    assert!(!sql[range.clone()].contains("users"), "{:?}", &sql[range]);
+    let closed = "DELIMITER //\nSELECT 1//";
+    assert_eq!(current_statement_start(&parse_statements(closed, MY), closed.len()), closed.len());
 }
 
 #[test]

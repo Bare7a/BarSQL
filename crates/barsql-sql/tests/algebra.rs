@@ -38,6 +38,30 @@ fn subquery_alias_and_distinct() {
 }
 
 #[test]
+fn distinct_on_keeps_the_first_row_of_the_sort() {
+    assert_eq!(tree("SELECT DISTINCT ON (a) a, b FROM t ORDER BY a, b DESC"), "δ ON (a)(τ a, b DESC(π a, b(t)))");
+    assert_eq!(tree("SELECT DISTINCT a FROM t ORDER BY a"), "τ a(δ(π a(t)))");
+}
+
+#[test]
+fn aggregates_without_group_by_make_one_group() {
+    assert_eq!(tree("SELECT count(*) + 1 FROM t"), "π count(*) + 1(γ(t))");
+    assert_eq!(tree("SELECT 1 FROM t HAVING sum(x) > 0"), "π 1(σ sum(x) > 0(γ(t)))");
+    assert_eq!(
+        tree("SELECT round(avg(x)), sum(count(*)) OVER () FROM t"),
+        "π round(avg(x)), sum(count(*)) OVER ()(γ(t))"
+    );
+    for sql in [
+        "SELECT x, count(*) OVER () FROM t",
+        "SELECT sum(x) FILTER (WHERE x > 0) OVER w FROM t",
+        "SELECT (SELECT max(y) FROM u) FROM t",
+        "SELECT x FROM t",
+    ] {
+        assert!(!tree(sql).contains('γ'), "{sql}");
+    }
+}
+
+#[test]
 fn rejects_what_is_not_a_query() {
     assert_eq!(algebra("DELETE FROM t", SqlDialect::Sqlite), Err(AlgebraError::NotQuery));
     assert_eq!(algebra("SELECT 1; SELECT 2", SqlDialect::Sqlite), Err(AlgebraError::NotQuery));

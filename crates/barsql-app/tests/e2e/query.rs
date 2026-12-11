@@ -48,7 +48,7 @@ each_engine!(async fn value_normalization(e) {
     let res = e.query("SELECT 'hi' AS t, 9007199254740993 AS big, NULL AS n").await;
     assert_eq!(res.rows[0], [Value::from("hi"), Value::from("9007199254740993"), Value::Null]);
 
-    // SQLite only reads text as a time in a column declared as one.
+    // SQLite has no time type, so its column holds text.
     let lite = unique_table("values");
     let sql = match e.kind {
         Kind::Postgres => {
@@ -65,7 +65,11 @@ each_engine!(async fn value_normalization(e) {
         }
     };
     let row = e.query(&sql).await.rows.remove(0);
-    assert!(text(&row[0]).starts_with("2021-06-07T08:09:10"), "timestamps are RFC 3339: {row:?}");
+    if matches!(e.kind, Kind::Turso) {
+        assert_eq!(text(&row[0]), "2021-06-07 08:09:10", "SQLite text shows as stored: {row:?}");
+    } else {
+        assert!(text(&row[0]).starts_with("2021-06-07T08:09:10"), "timestamps are RFC 3339: {row:?}");
+    }
     assert_eq!(row[1], Value::from(r"\xdeadbeef"), "binary is hex-encoded");
     if e.is_postgres() {
         assert!(text(&row[2]).contains("\"k\""), "jsonb comes back as JSON text: {row:?}");

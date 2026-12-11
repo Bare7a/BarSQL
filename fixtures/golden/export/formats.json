@@ -315,7 +315,7 @@
     "outputs": {
       "text": "1\t2",
       "csv": "a,a\n1,2",
-      "json": "[\n  {\n    \"a\": 2\n  }\n]",
+      "json": "[\n  {\n    \"a\": 1,\n    \"a_2\": 2\n  }\n]",
       "markdown": "| a | a |\n| --- | --- |\n| 1 | 2 |",
       "sql": "INSERT INTO \"results\" (\"a\", \"a\") VALUES (1, 2);"
     }

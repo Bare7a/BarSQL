@@ -36,12 +36,12 @@ fn string(row: &Row, i: usize) -> String {
 
 impl MyEngine {
     async fn rows(self: &Arc<Self>, sql: &str, params: impl Into<Params>) -> Result<Vec<Row>, QueryError> {
-        let mut lease = self.lease().await?;
+        let mut lease = self.catalog_lease().await?;
         lease.conn.exec(sql, params.into()).await.map_err(my_error)
     }
 
     async fn text_rows(self: &Arc<Self>, sql: &str) -> Result<(Vec<String>, Vec<Row>), QueryError> {
-        let mut lease = self.lease().await?;
+        let mut lease = self.catalog_lease().await?;
         let mut result = lease.conn.query_iter(sql).await.map_err(my_error)?;
         let columns =
             result.columns().map(|cols| cols.iter().map(|c| c.name_str().into_owned()).collect()).unwrap_or_default();
@@ -66,7 +66,7 @@ impl MyEngine {
 
     // Timed from after get_conn, which may open a connection while the pool resets the one just returned.
     pub async fn round_trip(self: &Arc<Self>) -> Result<Duration, QueryError> {
-        let mut lease = self.lease().await?;
+        let mut lease = self.catalog_lease().await?;
         let started = Instant::now();
         lease.conn.ping().await.map_err(my_error)?;
         Ok(started.elapsed())
@@ -215,13 +215,15 @@ impl MyEngine {
                 c.ORDINAL_POSITION = 1 AND EXISTS (
                     SELECT 1 FROM information_schema.TABLE_CONSTRAINTS tc
                     WHERE tc.TABLE_SCHEMA = :schema AND tc.TABLE_NAME = :table AND tc.CONSTRAINT_TYPE = 'CHECK'
-                )
+                ),
+                {}
             FROM information_schema.COLUMNS c
             WHERE c.TABLE_SCHEMA = :schema AND c.TABLE_NAME = :table
             ORDER BY c.ORDINAL_POSITION",
             first_key("REFERENCED_TABLE_NAME"),
             first_key("REFERENCED_COLUMN_NAME"),
             first_key("CONSTRAINT_NAME"),
+            first_key("REFERENCED_TABLE_SCHEMA"),
         );
         let rows = self.rows(&sql, params! { "schema" => &schema, "table" => table }).await?;
         // Checks come from the DDL, since MySQL's CHECK_CONSTRAINTS doesn't say which table each is on. Read only for a
@@ -253,6 +255,7 @@ impl MyEngine {
                     default_val: string(r, 3),
                     is_primary: string(r, 4) == "PRI",
                     is_foreign: !foreign_table.is_empty(),
+                    foreign_schema: ColumnInfo::other_schema(&schema, string(r, 11)),
                     foreign_table,
                     foreign_column: string(r, 6),
                     foreign_key: string(r, 7),
@@ -311,33 +314,16 @@ impl MyEngine {
                     ON kcu.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA
                     AND kcu.CONSTRAINT_NAME = tc.CONSTRAINT_NAME
                     AND kcu.TABLE_NAME = tc.TABLE_NAME
+                    AND tc.CONSTRAINT_TYPE IN ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY')
+                    AND (kcu.REFERENCED_TABLE_NAME IS NULL) = (tc.CONSTRAINT_TYPE <> 'FOREIGN KEY')
                 WHERE tc.TABLE_SCHEMA = ? AND tc.TABLE_NAME = ?
                 ORDER BY tc.CONSTRAINT_TYPE, tc.CONSTRAINT_NAME, kcu.ORDINAL_POSITION",
                 vec![schema.as_str(), table],
             )
             .await?;
-        let mut out: Vec<ConstraintInfo> = Vec::new();
-        for r in &rows {
-            let name = string(r, 0);
-            if !out.iter().any(|c| c.name == name) {
-                out.push(ConstraintInfo {
-                    name: name.clone(),
-                    schema: schema.clone(),
-                    table: table.to_string(),
-                    kind: string(r, 1).to_uppercase(),
-                    ref_table: string(r, 3),
-                    ..Default::default()
-                });
-            }
-            let c = out.iter_mut().find(|c| c.name == name).expect("constraint just added");
-            if let Some(column) = text(r, 2) {
-                c.columns.push(column);
-            }
-            if let Some(column) = text(r, 4) {
-                c.ref_columns.push(column);
-            }
-        }
-        let clauses = self.check_clauses(&schema).await;
+        let rows = rows.iter().map(|r| (string(r, 0), string(r, 1), text(r, 2), string(r, 3), text(r, 4)));
+        let mut out = group_constraints(rows, &schema, table);
+        let clauses = self.check_clauses(&schema, table).await;
         for c in out.iter_mut().filter(|c| c.kind == "CHECK") {
             if let Some(clause) = clauses.get(&c.name) {
                 c.definition = format!("CHECK {clause}");
@@ -346,17 +332,19 @@ impl MyEngine {
         Ok(out)
     }
 
-    // CHECK_CONSTRAINTS only exists on MySQL 8.0.16+ and MariaDB 10.2.22+, so a failure means no clauses.
-    async fn check_clauses(self: &Arc<Self>, schema: &str) -> HashMap<String, String> {
-        let rows = self
-            .rows(
-                "SELECT CONSTRAINT_NAME, CHECK_CLAUSE
-                FROM information_schema.CHECK_CONSTRAINTS
-                WHERE CONSTRAINT_SCHEMA = ?",
-                vec![schema],
-            )
+    // CHECK_CONSTRAINTS only exists on MySQL 8.0.16+ and MariaDB 10.2.22+, so a failure means no clauses. MariaDB
+    // names them per table, and only it has the TABLE_NAME column.
+    async fn check_clauses(self: &Arc<Self>, schema: &str, table: &str) -> HashMap<String, String> {
+        let select = "SELECT CONSTRAINT_NAME, CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS";
+        let rows = match self
+            .rows(&format!("{select} WHERE CONSTRAINT_SCHEMA = ? AND TABLE_NAME = ?"), vec![schema, table])
             .await
-            .unwrap_or_default();
+        {
+            Ok(rows) => rows,
+            Err(_) => {
+                self.rows(&format!("{select} WHERE CONSTRAINT_SCHEMA = ?"), vec![schema]).await.unwrap_or_default()
+            }
+        };
         rows.iter().map(|r| (string(r, 0), string(r, 1))).collect()
     }
 
@@ -518,8 +506,7 @@ impl MyEngine {
 
     pub async fn table_structure(self: &Arc<Self>, schema: &str, table: &str) -> Result<TableStructure, QueryError> {
         let schema = self.schema_or(schema).to_string();
-        let (_, version) = self.text_rows("SELECT VERSION()").await?;
-        let mariadb = version.first().is_some_and(|r| string(r, 0).contains("MariaDB"));
+        let mariadb = self.is_mariadb().await?;
         let params = || vec![MyValue::from(schema.clone()), MyValue::from(table)];
         let rows = self
             .rows(
@@ -553,7 +540,7 @@ impl MyEngine {
                     name: string(r, 0),
                     data_type: string(r, 1),
                     nullable: string(r, 2).eq_ignore_ascii_case("YES"),
-                    default: column_default(text(r, 3), &lower, mariadb),
+                    default: column_default(text(r, 3), &lower, &string(r, 1), mariadb),
                     identity: if lower.contains("auto_increment") { Identity::AutoIncrement } else { Identity::None },
                     comment: string(r, 5),
                     collation: string(r, 6),
@@ -605,7 +592,7 @@ impl MyEngine {
             .await?;
         let statistics = self
             .rows(
-                "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME
+                "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, INDEX_TYPE, SUB_PART, COLLATION
                 FROM information_schema.STATISTICS
                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND INDEX_NAME <> 'PRIMARY'
                 ORDER BY INDEX_NAME, SEQ_IN_INDEX",
@@ -622,11 +609,12 @@ impl MyEngine {
                 indexes.push(StructIndex { name: name.clone(), unique: string(r, 1) == "0", ..Default::default() });
             }
             let index = indexes.last_mut().expect("pushed");
-            match text(r, 2) {
-                Some(column) => index.columns.push(column),
-                // A functional key part has no column, so the index is shown as SHOW CREATE TABLE writes it.
-                None => index.definition = index_line(&ddl, &name),
+            let column = text(r, 2);
+            // A functional key part has no column, so the index is shown as SHOW CREATE TABLE writes it.
+            if column.is_none() || !plain_key_part(&string(r, 3), text(r, 4), text(r, 5)) {
+                index.definition = index_line(&ddl, &name);
             }
+            index.columns.extend(column);
         }
         let checks = enum_values::ddl_checks(&ddl, &MY)
             .into_iter()
@@ -642,6 +630,14 @@ impl MyEngine {
             checks,
             ..Default::default()
         })
+    }
+
+    async fn is_mariadb(self: &Arc<Self>) -> Result<bool, QueryError> {
+        if let Some(&mariadb) = self.mariadb.get() {
+            return Ok(mariadb);
+        }
+        let (_, version) = self.text_rows("SELECT VERSION()").await?;
+        Ok(*self.mariadb.get_or_init(|| version.first().is_some_and(|r| string(r, 0).contains("MariaDB"))))
     }
 
     async fn show_create(self: &Arc<Self>, stmt: &str, def_column: &str) -> Result<String, QueryError> {
@@ -664,19 +660,31 @@ fn column_index(columns: &[String], def_column: &str) -> Option<usize> {
 }
 
 // MariaDB gives a default as SQL (NULL for none); MySQL gives a bare literal, or a DEFAULT_GENERATED expression.
-fn column_default(value: Option<String>, extra: &str, mariadb: bool) -> String {
+fn column_default(value: Option<String>, extra: &str, data_type: &str, mariadb: bool) -> String {
     let Some(value) = value else { return String::new() };
     if mariadb {
         return if value.eq_ignore_ascii_case("NULL") { String::new() } else { value };
     }
+    let data_type = data_type.to_ascii_lowercase();
+    let timestamp = value.to_ascii_uppercase();
+    let current_timestamp = match timestamp.strip_prefix("CURRENT_TIMESTAMP") {
+        Some(rest) => rest.is_empty() || (rest.starts_with('(') && rest.ends_with(')')),
+        None => false,
+    };
+    // MySQL 5.7 has no DEFAULT_GENERATED, and BIT defaults come as b'...' literals.
+    let temporal = data_type.starts_with("timestamp") || data_type.starts_with("datetime");
+    let bits = data_type.starts_with("bit")
+        && value
+            .strip_prefix("b'")
+            .and_then(|v| v.strip_suffix('\''))
+            .is_some_and(|v| v.bytes().all(|b| b == b'0' || b == b'1'));
+    if (current_timestamp && (temporal || extra.contains("default_generated"))) || bits {
+        return value;
+    }
     if !extra.contains("default_generated") {
         return quote_literal(&value);
     }
-    let timestamp = value.to_ascii_uppercase();
-    match timestamp.strip_prefix("CURRENT_TIMESTAMP") {
-        Some(rest) if rest.is_empty() || (rest.starts_with('(') && rest.ends_with(')')) => value,
-        _ => format!("({value})"),
-    }
+    format!("({value})")
 }
 
 // SHOW CREATE TABLE names a check just before it, as CONSTRAINT `name` CHECK (...).
@@ -686,6 +694,40 @@ fn check_name(ddl: &str, expression: &str) -> String {
     let Some(head) = head.strip_suffix("CHECK").map(str::trim_end) else { return String::new() };
     let Some(head) = head.strip_suffix('`') else { return String::new() };
     head.rfind('`').map(|open| head[open + 1..].replace("``", "`")).unwrap_or_default()
+}
+
+// One the editor can rebuild from its column: not FULLTEXT or SPATIAL, no prefix length, not DESC.
+fn plain_key_part(index_type: &str, sub_part: Option<String>, collation: Option<String>) -> bool {
+    matches!(index_type.to_ascii_uppercase().as_str(), "BTREE" | "HASH" | "")
+        && sub_part.is_none()
+        && collation.as_deref() != Some("D")
+}
+
+type ConstraintRow = (String, String, Option<String>, String, Option<String>);
+
+// Name, type, column, referenced table and column. MariaDB names a CHECK per table, so a key may share its name.
+fn group_constraints(rows: impl Iterator<Item = ConstraintRow>, schema: &str, table: &str) -> Vec<ConstraintInfo> {
+    let mut out: Vec<ConstraintInfo> = Vec::new();
+    for (name, kind, column, ref_table, ref_column) in rows {
+        let kind = kind.to_uppercase();
+        let at = match out.iter().position(|c| c.name == name && c.kind == kind) {
+            Some(at) => at,
+            None => {
+                out.push(ConstraintInfo {
+                    name,
+                    schema: schema.to_string(),
+                    table: table.to_string(),
+                    kind,
+                    ref_table,
+                    ..Default::default()
+                });
+                out.len() - 1
+            }
+        };
+        out[at].columns.extend(column);
+        out[at].ref_columns.extend(ref_column);
+    }
+    out
 }
 
 fn index_line(ddl: &str, name: &str) -> String {
@@ -699,6 +741,43 @@ fn index_line(ddl: &str, name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_check_and_a_key_sharing_a_name_stay_apart() {
+        let row = |name: &str, kind: &str, column: Option<&str>| {
+            (name.to_string(), kind.to_string(), column.map(str::to_string), String::new(), None)
+        };
+        let rows =
+            [row("price", "CHECK", None), row("price", "UNIQUE", Some("price")), row("price", "UNIQUE", Some("id"))];
+        let grouped = group_constraints(rows.into_iter(), "shop", "items");
+        let kinds: Vec<(&str, &[String])> = grouped.iter().map(|c| (c.kind.as_str(), &c.columns[..])).collect();
+        assert_eq!(kinds, [("CHECK", &[][..]), ("UNIQUE", &["price".to_string(), "id".to_string()][..])]);
+    }
+
+    #[test]
+    fn bit_and_mysql_57_timestamp_defaults_stay_sql() {
+        let default =
+            |value: &str, extra: &str, data_type: &str| column_default(Some(value.into()), extra, data_type, false);
+        assert_eq!(default("b'1'", "", "bit(1)"), "b'1'");
+        assert_eq!(default("CURRENT_TIMESTAMP", "on update current_timestamp", "timestamp"), "CURRENT_TIMESTAMP");
+        assert_eq!(default("CURRENT_TIMESTAMP(3)", "", "datetime(3)"), "CURRENT_TIMESTAMP(3)");
+        assert_eq!(default("CURRENT_TIMESTAMP", "default_generated", "timestamp"), "CURRENT_TIMESTAMP");
+        assert_eq!(default("(now() + 1)", "default_generated", "datetime"), "((now() + 1))");
+        assert_eq!(default("b'1'", "", "varchar(10)"), "'b''1'''");
+        assert_eq!(default("CURRENT_TIMESTAMP", "", "varchar(20)"), "'CURRENT_TIMESTAMP'");
+        assert_eq!(default("2020-01-01 00:00:00", "", "timestamp"), "'2020-01-01 00:00:00'");
+        assert_eq!(column_default(None, "", "bit(1)", false), "");
+    }
+
+    #[test]
+    fn only_plain_key_parts_are_editable() {
+        assert!(plain_key_part("BTREE", None, Some("A".into())));
+        assert!(plain_key_part("HASH", None, None));
+        assert!(!plain_key_part("FULLTEXT", None, None));
+        assert!(!plain_key_part("SPATIAL", None, Some("A".into())));
+        assert!(!plain_key_part("BTREE", Some("10".into()), Some("A".into())));
+        assert!(!plain_key_part("BTREE", None, Some("D".into())));
+    }
 
     #[test]
     fn finds_the_definition_column() {
