@@ -25,8 +25,12 @@ fn socket_id(data_dir: &Path) -> String {
 }
 
 // A per-user folder other accounts can't enter, so they can neither squat the socket nor connect to it.
+// Only a folder that data folders share needs the id: macOS takes a socket path of 104 bytes at most.
 fn socket_file(data_dir: &Path, runtime_dir: Option<PathBuf>) -> PathBuf {
-    runtime_dir.filter(|dir| dir.is_absolute()).unwrap_or_else(|| data_dir.to_path_buf()).join(socket_id(data_dir))
+    match runtime_dir.filter(|dir| dir.is_absolute()) {
+        Some(dir) => dir.join(socket_id(data_dir)),
+        None => data_dir.join("barsql.sock"),
+    }
 }
 
 fn name(data_dir: &Path) -> std::io::Result<Name<'static>> {
@@ -95,23 +99,23 @@ mod tests {
 
     #[test]
     fn arguments_an_instance_never_answers_open_a_window_of_their_own() {
-        let dir = std::env::temp_dir().join(format!("barsql-single-closing-{}", std::process::id()));
-        let Instance::First(Some(listener)) = claim(&dir, &[]) else { panic!("the first launch listens") };
+        let dir = tempfile::tempdir().unwrap();
+        let Instance::First(Some(listener)) = claim(dir.path(), &[]) else { panic!("the first launch listens") };
         // An instance on its way out reads the arguments and closes the stream unanswered.
         std::thread::spawn(move || {
             if let Some(Ok(stream)) = listener.incoming().next() {
                 let _ = BufReader::new(stream).read_line(&mut String::new());
             }
         });
-        assert!(matches!(claim(&dir, &["notes.db".into()]), Instance::First(_)));
+        assert!(matches!(claim(dir.path(), &["notes.db".into()]), Instance::First(_)));
     }
 
     #[test]
     fn arguments_an_instance_cannot_take_open_a_window_of_their_own() {
-        let dir = std::env::temp_dir().join(format!("barsql-single-refused-{}", std::process::id()));
-        let Instance::First(Some(listener)) = claim(&dir, &[]) else { panic!("the first launch listens") };
+        let dir = tempfile::tempdir().unwrap();
+        let Instance::First(Some(listener)) = claim(dir.path(), &[]) else { panic!("the first launch listens") };
         serve(listener, |_| false);
-        assert!(matches!(claim(&dir, &["notes.db".into()]), Instance::First(_)));
+        assert!(matches!(claim(dir.path(), &["notes.db".into()]), Instance::First(_)));
     }
 
     #[test]
@@ -127,15 +131,22 @@ mod tests {
     }
 
     #[test]
+    fn the_socket_path_fits_under_a_long_home_folder() {
+        let home = PathBuf::from("/Users").join("n".repeat(32));
+        let socket = socket_file(&home.join("Library/Application Support/BarSQL-data"), None);
+        assert!(socket.as_os_str().len() <= 104, "{} bytes", socket.as_os_str().len());
+    }
+
+    #[test]
     fn a_later_launch_hands_over_its_arguments() {
-        let dir = std::env::temp_dir().join(format!("barsql-single-{}", std::process::id()));
-        let Instance::First(Some(listener)) = claim(&dir, &[]) else { panic!("the first launch listens") };
+        let dir = tempfile::tempdir().unwrap();
+        let Instance::First(Some(listener)) = claim(dir.path(), &[]) else { panic!("the first launch listens") };
         let (tx, rx) = std::sync::mpsc::channel();
         serve(listener, move |args| tx.send(args).is_ok());
-        assert!(matches!(claim(&dir, &["notes.db".into()]), Instance::Later));
+        assert!(matches!(claim(dir.path(), &["notes.db".into()]), Instance::Later));
         let args = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(args[0].ends_with("notes.db") && std::path::Path::new(&args[0]).is_absolute(), "{args:?}");
-        let other = std::env::temp_dir().join(format!("barsql-single-other-{}", std::process::id()));
-        assert!(matches!(claim(&other, &[]), Instance::First(Some(_))), "another data folder runs on its own");
+        let other = tempfile::tempdir().unwrap();
+        assert!(matches!(claim(other.path(), &[]), Instance::First(Some(_))), "another data folder runs on its own");
     }
 }

@@ -234,6 +234,18 @@ fn queries_dont_reveal_the_sqlite_files_path() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn queries_dont_reveal_the_folder_behind_a_link() {
+    let s = setup();
+    let link = s.dir.path().join("link");
+    std::os::unix::fs::symlink(s.dir.path(), &link).unwrap();
+    let linked = ConnectionConfig { file_path: link.join("shop.db").display().to_string(), ..s.shared.clone() };
+    s.runtime.block_on(s.app.save_connection(linked)).unwrap();
+    let answer = s.rows("PRAGMA database_list");
+    assert_eq!(answer["rows"][0][2], "shop.db", "{answer}");
+}
+
 #[test]
 fn only_shared_connections_are_listed_and_without_secrets() {
     let s = setup();
