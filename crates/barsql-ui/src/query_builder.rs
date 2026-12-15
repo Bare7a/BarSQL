@@ -16,6 +16,7 @@ use barsql_sql::design::{
 use barsql_sql::display_type;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Redo, Undo};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollbarAxis;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, StyledExt, h_flex, v_flex};
@@ -126,7 +127,6 @@ const CONTEXT: &str = "QueryBuilder";
 
 // Undo and Redo on the canvas step through the tab's history; its fields keep their own.
 pub fn init(cx: &mut App) {
-    use gpui_kit::component::input::{Redo, Undo};
     let context = Some(CONTEXT);
     cx.bind_keys([
         crate::actions::os_binding("secondary-z", Undo, context, cx),
@@ -1478,6 +1478,8 @@ impl Render for QueryBuilder {
             .debug_selector(|| "query-builder".into())
             .key_context("QueryEditor QueryBuilder")
             .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &Undo, window, cx| this.pass_history(window, cx)))
+            .on_action(cx.listener(|this, _: &Redo, window, cx| this.pass_history(window, cx)))
             .size_full()
             .bg(theme.background)
             .children(self.problem_bar(cx))

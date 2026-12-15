@@ -204,7 +204,8 @@ async fn https_negotiates_http1_and_verifies_unless_told_not_to() {
 
     let cert = CertificateDer::from_pem_slice(include_bytes!("testdata/cert.pem")).unwrap();
     let key = PrivateKeyDer::from_pem_slice(include_bytes!("testdata/key.pem")).unwrap();
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
@@ -222,7 +223,8 @@ async fn https_negotiates_http1_and_verifies_unless_told_not_to() {
                 let mut buf = [0u8; 4096];
                 let _ = tls.read(&mut buf).await;
                 let alpn = tls.get_ref().1.alpn_protocol().map(|p| String::from_utf8_lossy(p).into_owned());
-                let body = format!("alpn={}", alpn.unwrap_or_default());
+                let kx = tls.get_ref().1.negotiated_key_exchange_group().map(|group| group.name());
+                let body = format!("alpn={} kx={kx:?}", alpn.unwrap_or_default());
                 let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
                 let _ = tls.write_all(reply.as_bytes()).await;
                 let _ = tls.shutdown().await;
@@ -232,7 +234,7 @@ async fn https_negotiates_http1_and_verifies_unless_told_not_to() {
     let origin = Origin { tls: true, host: "127.0.0.1".into(), port };
     let relaxed = HttpClient::new(origin.clone(), http_client_config(TlsMode::Require), None);
     let body = relaxed.send(&Request::get("/")).await.unwrap().read_to_end(1024).await.unwrap();
-    assert_eq!(body, b"alpn=http/1.1", "the server mustn't pick h2");
+    assert_eq!(body, b"alpn=http/1.1 kx=Some(X25519MLKEM768)", "no h2, and a post-quantum key exchange");
     let strict = HttpClient::new(origin, http_client_config(TlsMode::VerifyFull), None);
     let err = strict.send(&Request::get("/")).await.err().unwrap();
     assert!(err.message.contains("certificate"), "{err:?}");

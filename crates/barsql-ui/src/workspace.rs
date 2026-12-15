@@ -345,16 +345,23 @@ pub fn open(options: LaunchOptions, cx: &mut App) {
     };
     cx.spawn(async move |cx| {
         let panel = options.snapshot_panel.clone();
-        let mut after: Option<crate::snapshot::AfterRun> = None;
-        let window = cx.open_window(window_options, |window, cx| {
-            window.set_rem_size(px(theme::zoom(cx)));
-            window.set_background_appearance(theme::window_background(cx));
-            let view = cx.new(|cx| Workspace::new(window, cx));
-            if track {
-                view.update(cx, |workspace, cx| workspace.track_window(saved.clone(), window, cx));
-            }
-            after = snapshot::after_open(panel.as_deref(), &view, window, cx);
-            cx.new(|cx| Root::new(view, window, cx))
+        let window = cx
+            .open_window(window_options, move |window, cx| {
+                window.set_rem_size(px(theme::zoom(cx)));
+                window.set_background_appearance(theme::window_background(cx));
+                let view = cx.new(|cx| Workspace::new(window, cx));
+                if track {
+                    view.update(cx, |workspace, cx| workspace.track_window(saved, window, cx));
+                }
+                cx.new(|cx| Root::new(view, window, cx))
+            })
+            .await;
+        let after = window.as_ref().ok().and_then(|window| {
+            let after = window.update(cx, |root, window, cx| {
+                let view = root.view().clone().downcast::<Workspace>().ok()?;
+                snapshot::after_open(panel.as_deref(), &view, window, cx)
+            });
+            after.ok().flatten()
         });
         // On Windows GPUI maximises the window inside open_window, before it listens for resizes, so its layout would
         // stay at the restore size.

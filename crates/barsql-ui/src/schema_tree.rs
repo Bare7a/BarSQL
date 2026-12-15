@@ -1128,7 +1128,8 @@ impl SchemaTree {
             let structure =
                 SchemaTreeEvent::OpenStructure { schema: schema_name.clone(), table: Some(table.name.clone()) };
             let structure_label = if writable { "sidebar.editStructure" } else { "sidebar.viewStructure" };
-            menu.item(PopupMenuItem::new(t(cx, "sidebar.browseData")).on_click(emit(browse)))
+            crate::context_menu::fit_to_window(menu, window)
+                .item(PopupMenuItem::new(t(cx, "sidebar.browseData")).on_click(emit(browse)))
                 .when(is_table, |menu| menu.item(PopupMenuItem::new(t(cx, structure_label)).on_click(emit(structure))))
                 .item(PopupMenuItem::new(t(cx, "sidebar.selectInNewTab")).on_click(emit(select)))
                 .item(PopupMenuItem::new(t(cx, "queryBuilder.openInBuilder")).on_click(emit(build)))

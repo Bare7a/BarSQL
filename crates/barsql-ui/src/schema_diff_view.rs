@@ -228,7 +228,8 @@ impl SchemaDiffView {
             .debug_selector(|| "diff-target-connection".into())
             .dropdown_menu({
                 let this = this.clone();
-                move |mut menu: PopupMenu, _, _| {
+                move |menu: PopupMenu, window, _| {
+                    let mut menu = crate::context_menu::fit_to_window(menu, window);
                     for (ix, name) in &connections {
                         let (this, ix) = (this.clone(), *ix);
                         menu = menu.item(PopupMenuItem::new(name.clone()).checked(current == ix).on_click(
@@ -247,7 +248,8 @@ impl SchemaDiffView {
             None => form::select_placeholder("diff-target-schema", t(cx, "schemaDiff.pickSchema"), cx),
         };
         let schema = schema.debug_selector(|| "diff-target-schema".into()).disabled(schemas.is_empty()).dropdown_menu(
-            move |mut menu: PopupMenu, _, _| {
+            move |menu: PopupMenu, window, _| {
+                let mut menu = crate::context_menu::fit_to_window(menu, window);
                 for name in &schemas {
                     let (this, name) = (this.clone(), name.clone());
                     let checked = picked.as_deref() == Some(name.as_str());
@@ -530,6 +532,36 @@ mod tests {
             cx.update(|_, cx| tables.iter().all(|t| !schema::get(cx, &id).unwrap().columns_loading("main", t)))
         });
         cx.run_until_parked();
+    }
+
+    // Past 20 entries GPUI Kit caps a menu at half the window and squeezes its rows; the target picker keeps them.
+    #[gpui_kit::test]
+    fn a_long_target_picker_keeps_its_row_height(cx: &mut TestAppContext) {
+        use barsql_core::{ConnectionConfig, DriverType};
+        use gpui_kit::test::TestQueryExt as _;
+        use gpui_kit::{Modifiers, Role, px};
+
+        let env = Env::new(cx);
+        for n in 0..25 {
+            let file_path = format!("/tmp/barsql-diff-{n}.db");
+            let config = ConnectionConfig {
+                name: format!("Conn {n:02}"),
+                driver: DriverType::Sqlite,
+                file_path,
+                ..Default::default()
+            };
+            env.runtime.block_on(env.bar.save_connection(config)).unwrap();
+        }
+        let source = env.connection.clone();
+        let (_view, cx) = in_root(cx, |_, cx| SchemaDiffView::new(source, "main".into(), Rc::new(|_, _, _, _| {}), cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let picker = cx.debug_bounds("diff-target-connection").expect("the picker is drawn").center();
+        cx.simulate_click(picker, Modifiers::none());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let (tall, items) = cx.update(|window, _| (window.rem_size() * 1.625, window.find_all_by_role(Role::MenuItem)));
+        assert_eq!(items.len(), 26, "the source and the 25 saved connections");
+        let heights: Vec<_> = items.iter().map(|item| item.bounds().size.height).collect();
+        assert!(heights.iter().all(|height| *height >= tall - px(1.)), "rows of {tall:?}: {heights:?}");
     }
 
     #[gpui_kit::test]

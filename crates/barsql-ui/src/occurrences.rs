@@ -77,9 +77,8 @@ pub fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
     a.start < b.end && b.start < a.end
 }
 
-// Select Next Occurrence's state between presses. GPUI Kit can add a selection but not list them, so the session
-// keeps the ones it made, in order: the first is the editor's main selection, and the next search starts after the
-// last.
+// Select Next Occurrence's state between presses: the selections in the order they were made, which the editor
+// doesn't keep. The first is the main selection, and the next search starts after the last.
 #[derive(Clone)]
 pub struct Session {
     pub editor: EntityId,
@@ -109,11 +108,6 @@ pub fn end_session(cx: &mut App) {
 // The session for this editor and main selection. Check `holds` before trusting its ranges.
 pub fn session(editor: EntityId, main: &Range<usize>, cx: &App) -> Option<Session> {
     current(editor, main, cx).cloned()
-}
-
-// How many selections that session holds, without copying it.
-pub fn selection_count(editor: EntityId, main: &Range<usize>, cx: &App) -> Option<usize> {
-    current(editor, main, cx).map(|session| session.ranges.len())
 }
 
 fn current<'a>(editor: EntityId, main: &Range<usize>, cx: &'a App) -> Option<&'a Session> {
@@ -272,15 +266,14 @@ mod tests {
     use super::{MAX_MARKS, Query, Target, find_all, find_next, marked, word_at};
 
     #[gpui_kit::test]
-    fn the_selection_count_reads_the_session_in_place(cx: &mut gpui_kit::TestAppContext) {
+    fn the_session_is_found_by_its_editor_and_main_selection(cx: &mut gpui_kit::TestAppContext) {
         let editor = cx.update(|cx| gpui_kit::AppContext::new(cx, |_| ()).entity_id());
         let ranges = vec![0..2, 4..6, 8..10];
         let session = super::Session { editor, query: Query::word("id"), ranges };
         cx.update(|cx| super::set_session(session, cx));
         cx.update(|cx| {
-            assert_eq!(super::selection_count(editor, &(0..2), cx), Some(3));
-            assert_eq!(super::selection_count(editor, &(4..6), cx), None, "another main selection");
             assert_eq!(super::session(editor, &(0..2), cx).map(|s| s.ranges.len()), Some(3));
+            assert!(super::session(editor, &(4..6), cx).is_none(), "another main selection");
         });
     }
 

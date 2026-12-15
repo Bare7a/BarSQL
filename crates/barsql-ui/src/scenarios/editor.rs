@@ -278,6 +278,59 @@ fn occurrences_can_be_skipped_taken_back_and_dropped(cx: &mut TestAppContext) {
     assert_eq!(app.sql(), "X X a");
 }
 
+// Ctrl+Backspace and Ctrl+Delete act at every caret by the same rules as at one, and undo in one step.
+#[gpui_kit::test]
+fn word_deletes_act_at_every_caret(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::{DeleteToNextWordEnd, DeleteToPreviousWordStart};
+
+    let mut app = open(cx);
+    app.connect();
+    app.set_sql("one two\nthree four");
+    let tab = app.tab();
+    let add_caret = |app: &mut super::driver::Driver, at: usize| {
+        app.cx.update(|_, cx| tab.read(cx).editor().update(cx, |state, cx| state.add_selection(at..at, cx)));
+    };
+    let carets = |app: &mut super::driver::Driver| app.cx.update(|_, cx| tab.read(cx).editor().read(cx).selections());
+    select(&mut app, 7..7);
+    add_caret(&mut app, 18);
+    app.dispatch(DeleteToPreviousWordStart);
+    assert_eq!(app.sql(), "one \nthree ");
+    assert_eq!(carets(&mut app), [(4..4, false), (11..11, false)]);
+    app.type_text("X");
+    app.keys("mod-z");
+    assert_eq!(app.sql(), "one \nthree ");
+    app.keys("mod-z");
+    assert_eq!(app.sql(), "one two\nthree four", "one undo step for both deletions");
+    assert_eq!(carets(&mut app), [(7..7, false), (18..18, false)], "undo puts the carets back");
+    // The caret at the end has nothing to delete, and stays.
+    select(&mut app, 18..18);
+    add_caret(&mut app, 0);
+    app.dispatch(DeleteToNextWordEnd);
+    assert_eq!(app.sql(), " two\nthree four");
+    assert_eq!(carets(&mut app), [(15..15, false), (0..0, false)]);
+    app.keys("mod-z");
+    assert_eq!(carets(&mut app), [(18..18, false), (0..0, false)]);
+}
+
+// A cursor added by hand, as Alt+click adds one, stays when an occurrence is skipped, and the status bar counts it.
+#[gpui_kit::test]
+fn occurrence_commands_keep_a_cursor_added_by_hand(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    app.connect();
+    app.set_sql("a b a b a b a");
+    select(&mut app, 0..1);
+    let tab = app.tab();
+    app.cx.update(|_, cx| {
+        let editor = tab.read(cx).editor();
+        editor.update(cx, |state, cx| state.add_selection(2..3, cx));
+    });
+    // Add the next a, then swap it for the one after.
+    app.keys("mod-d mod-k mod-d");
+    assert_eq!(app.cx.update(|_, cx| tab.read(cx).caret(cx)).selections, 3);
+    app.type_text("X");
+    assert_eq!(app.sql(), "X X a b X b a");
+}
+
 #[gpui_kit::test]
 fn the_status_bar_follows_the_caret_and_the_selections(cx: &mut TestAppContext) {
     let mut app = open(cx);

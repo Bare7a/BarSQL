@@ -88,7 +88,7 @@ fn catalog(cx: &App) -> Vec<(String, Box<dyn Action>)> {
 pub fn commands(focus: &FocusHandle, window: &Window, cx: &App) -> Vec<Command> {
     catalog(cx)
         .into_iter()
-        .filter(|(_, action)| window.is_action_available_in(action.as_ref(), focus))
+        .filter(|(_, action)| window.is_action_available_in(action.as_ref(), focus, cx))
         .map(|(label, action)| {
             let shortcut = window
                 .highest_precedence_binding_for_action_in(action.as_ref(), focus)

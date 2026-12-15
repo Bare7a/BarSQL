@@ -304,6 +304,13 @@ pub(super) fn keep_breaks(old: &str, typed: &str) -> String {
 }
 
 impl QueryBuilder {
+    // A field passes on an Undo or Redo it has nothing for, which isn't the canvas's to take.
+    pub(super) fn pass_history(&self, window: &Window, cx: &mut Context<Self>) {
+        if !self.panel.inputs.values().any(|(input, _)| input.focus_handle(cx).is_focused(window)) {
+            cx.propagate();
+        }
+    }
+
     fn choices(&self, cx: &App) -> Choices {
         let tables = self.design.tables.iter().enumerate();
         let choices = tables.map(|(ix, table)| {

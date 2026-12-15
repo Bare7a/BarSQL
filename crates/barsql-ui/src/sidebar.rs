@@ -7,7 +7,7 @@ use barsql_core::{ConnectionConfig, DriverType, SavedQuery, scope};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::{ElementExt as _, resize_handle};
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, Icon, IconName, StyledExt, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, StyledExt, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -274,44 +274,46 @@ impl Sidebar {
 
     // A click outside closes it, but not one on a popup the panel opened. A row's context menu acts on
     // mouse-up, after this handler. The panel shrinks to the height cap, and its list scrolls.
-    fn switcher_menu(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn switcher_menu(&self, under_dialog: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let bounds = self.switcher_bounds.clone();
-        deferred(
-            v_flex()
-                .id("connection-switcher-menu")
-                .debug_selector(|| "connection-switcher-menu".into())
-                .track_focus(&self.menu_focus)
-                .absolute()
-                .top(rems(2.692 + 0.308))
-                .left_0()
-                .right_0()
-                .max_h(window.viewport_size().height * 0.6)
-                .overflow_hidden()
-                .occlude()
-                .p(rems(0.615))
-                .bg(theme.secondary)
-                .border_1()
-                .border_color(theme.border)
-                .rounded(RADIUS)
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "escape" {
-                        cx.stop_propagation();
-                        this.set_switcher_open(false, cx);
-                    }
-                }))
-                .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    let list = this.connections_panel.read(cx).list_focus().clone();
-                    let popup = this.menu_focus.contains_focused(window, cx)
-                        && !this.menu_focus.is_focused(window)
-                        && !list.is_focused(window);
-                    if !popup && !bounds.get().contains(&event.position) {
-                        this.set_switcher_open(false, cx);
-                    }
-                }))
-                .child(self.connections_panel.clone()),
-        )
-        .with_priority(1)
+        let menu = v_flex()
+            .id("connection-switcher-menu")
+            .debug_selector(|| "connection-switcher-menu".into())
+            .track_focus(&self.menu_focus)
+            .absolute()
+            .top(rems(2.692 + 0.308))
+            .left_0()
+            .right_0()
+            .max_h(window.viewport_size().height * 0.6)
+            .overflow_hidden()
+            .occlude()
+            .p(rems(0.615))
+            .bg(theme.secondary)
+            .border_1()
+            .border_color(theme.border)
+            .rounded(RADIUS)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.set_switcher_open(false, cx);
+                }
+            }))
+            .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                let list = this.connections_panel.read(cx).list_focus().clone();
+                let popup = this.menu_focus.contains_focused(window, cx)
+                    && !this.menu_focus.is_focused(window)
+                    && !list.is_focused(window);
+                if !popup && !bounds.get().contains(&event.position) {
+                    this.set_switcher_open(false, cx);
+                }
+            }))
+            .child(self.connections_panel.clone());
+        // GPUI Kit paints a dialog's backdrop before deferred elements, so under a dialog the menu draws in place.
+        match under_dialog {
+            true => menu.into_any_element(),
+            false => deferred(menu).with_priority(1).into_any_element(),
+        }
     }
 
     fn connections_event(&mut self, event: &ConnectionsEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -690,6 +692,7 @@ impl Render for Sidebar {
             }
         };
         let bounds = self.switcher_bounds.clone();
+        let under_dialog = self.switcher_open && window.has_active_dialog(cx);
         v_flex()
             .relative()
             .size_full()
@@ -708,7 +711,9 @@ impl Render for Sidebar {
             )
             .when(!self.connections.is_empty(), |el| el.child(self.tabs(cx)))
             .child(div().flex_1().min_h_0().child(body))
-            .when(self.switcher_open && !self.connections.is_empty(), |el| el.child(self.switcher_menu(window, cx)))
+            .when(self.switcher_open && !self.connections.is_empty(), |el| {
+                el.child(self.switcher_menu(under_dialog, window, cx))
+            })
     }
 }
 

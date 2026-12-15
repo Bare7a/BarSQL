@@ -1269,6 +1269,9 @@ impl Grid {
                 .on_action(|_: &ShowContextMenu, _, _| {})
                 // The input passes on a Copy with nothing selected, and the grid's would copy the cell's old value.
                 .on_action(|_: &Copy, _, _| {})
+                // Likewise an Undo or Redo with nothing to replay, which the grid's would apply to other cells.
+                .on_action(|_: &Undo, _, _| {})
+                .on_action(|_: &Redo, _, _| {})
                 .on_action(cx.listener(|this, _: &NextCell, window, cx| this.step_edit(true, window, cx)))
                 .on_action(cx.listener(|this, _: &PrevCell, window, cx| this.step_edit(false, window, cx)))
                 .when(picker.is_some(), |editor| {
@@ -1576,7 +1579,7 @@ impl Shaper {
     }
 
     fn fits(&mut self, text: &str, width: Pixels) -> bool {
-        self.wrapper.should_truncate_line(text, width, "…", TruncateFrom::End).is_none()
+        self.wrapper.truncation_range(text, width, "…", TruncateFrom::End).is_none()
     }
 
     // Cut with an ellipsis to fit `width`.
@@ -1596,8 +1599,8 @@ impl Shaper {
         strikethrough: Option<StrikethroughStyle>,
         window: &Window,
     ) -> ShapedLine {
-        let text: SharedString = match self.wrapper.should_truncate_line(text, width, "…", TruncateFrom::End) {
-            Some(ix) => format!("{}…", &text[..ix]).into(),
+        let text: SharedString = match self.wrapper.truncation_range(text, width, "…", TruncateFrom::End) {
+            Some(cut) => format!("{}…", &text[..cut.start]).into(),
             None => text.to_string().into(),
         };
         let run = TextRun {

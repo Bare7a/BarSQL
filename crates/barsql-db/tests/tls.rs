@@ -4,8 +4,8 @@ mod common;
 
 use barsql_db::{Cancel, Engine};
 
-// tiberius links aws-lc-rs beside ring. With two rustls providers and none installed, mysql_async's TLS setup can't
-// pick one and panics, so connecting has to install ring first.
+// The app links ring beside aws-lc-rs. With two rustls providers and none installed, mysql_async's TLS setup can't
+// pick one and panics, so connecting has to install aws-lc-rs first.
 #[tokio::test]
 async fn mysql_connects_over_tls_with_both_rustls_providers_linked() {
     let mut cfg = common::mysql_config("MYSQL", "33306");

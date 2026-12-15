@@ -42,4 +42,6 @@ libc.workspace = true
 
 [dev-dependencies]
 enumflags2.workspace = true
+# The app links ring beside aws-lc-rs through GPUI Kit, so the tests do too.
+rustls = { workspace = true, features = ["ring"] }
 tempfile.workspace = true

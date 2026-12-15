@@ -159,6 +159,23 @@ fn picks_on_the_canvas_rewrite_the_query_and_undo_reads_it_back(cx: &mut TestApp
     assert_eq!(text(&tab, cx), "SELECT name\nFROM things");
 }
 
+// A panel field with nothing to take back leaves the canvas's history alone.
+#[gpui_kit::test]
+fn undo_in_an_untouched_panel_field_stays_in_the_field(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (tab, builder, cx) = open(&env, cx, "");
+    cx.update(|_, cx| builder.update(cx, |builder, cx| builder.add_table("main", "things", None, cx)));
+    columns_of(&builder, 1, cx);
+    let name = cx.debug_bounds("qb-column-0-1").expect("the name column is drawn");
+    cx.simulate_click(name.center(), Modifiers::default());
+    draw(cx);
+    let alias = cx.debug_bounds("qb-alias-0").expect("the alias field is drawn");
+    cx.simulate_click(alias.center(), Modifiers::default());
+    cx.simulate_keystrokes(&chord("mod-z"));
+    draw(cx);
+    assert_eq!(text(&tab, cx), "SELECT name\nFROM things");
+}
+
 #[gpui_kit::test]
 fn run_takes_the_whole_query(cx: &mut TestAppContext) {
     let env = Env::new(cx);

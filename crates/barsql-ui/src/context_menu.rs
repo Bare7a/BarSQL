@@ -21,6 +21,11 @@ pub fn danger_icon(icon: Lucide, cx: &App) -> Icon {
     Icon::new(icon).text_color(cx.theme().danger)
 }
 
+// Over 20 entries GPUI Kit caps a menu at half the window and squeezes its rows; this caps it at the window instead.
+pub fn fit_to_window(menu: PopupMenu, window: &Window) -> PopupMenu {
+    menu.max_h(window.viewport_size().height - px(16.))
+}
+
 pub enum Entry {
     Item { label: SharedString, action: Box<dyn Action>, disabled: bool },
     Separator,

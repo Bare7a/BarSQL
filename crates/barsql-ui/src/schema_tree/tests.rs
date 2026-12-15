@@ -762,3 +762,26 @@ fn a_click_that_slips_a_little_still_opens_the_table(cx: &mut TestAppContext) {
     cx.simulate_mouse_up(slipped, MouseButton::Left, Modifiers::default());
     settle(cx, has(&tree, "c:main.things.name"));
 }
+
+// Past 20 entries GPUI Kit caps a menu at half the window and squeezes its rows. Postgres's table menu has 21.
+#[gpui_kit::test]
+fn the_table_menu_shows_whole_past_twenty_entries(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+    use gpui_kit::{Role, px};
+
+    let env = Env::new(cx);
+    let (tree, cx) = open(&env, cx);
+    connect(&tree, cx);
+    let postgres = ConnectionConfig { driver: DriverType::Postgres, ..env.connection.clone() };
+    tree.update(cx, |tree, cx| tree.set_connection(Some(postgres), cx));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let row = cx.debug_bounds("tree:t:main.things").expect("the table's row is drawn").center();
+    let (button, modifiers) = (MouseButton::Right, Modifiers::none());
+    cx.simulate_event(MouseDownEvent { button, position: row, modifiers, click_count: 1, first_mouse: false });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let (tall, items) = cx.update(|window, _| (window.rem_size() * 1.625, window.find_all_by_role(Role::MenuItem)));
+    assert!(items.len() > 15, "{} items", items.len());
+    let heights: Vec<_> = items.iter().map(|item| item.bounds().size.height).collect();
+    assert!(heights.iter().all(|height| *height >= tall - px(1.)), "rows of {tall:?}: {heights:?}");
+}

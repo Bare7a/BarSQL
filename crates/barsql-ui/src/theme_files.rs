@@ -701,9 +701,7 @@ mod tests {
             let (colors, highlight) = (&entry.json["colors"], &entry.json["highlight"]);
             let c = |key: &str| rgba(&colors[key]);
             let editor = rgba(&highlight["editor.background"]);
-            // GPUI Kit shows a selection at 30% opacity at most.
-            let mut selection = c("selection.background");
-            selection[3] = selection[3].min(0.3);
+            let selection = c("selection.background");
             let mut pairs = vec![
                 ("foreground on background".to_string(), c("foreground"), c("background"), 7.),
                 ("sidebar text".into(), c("sidebar.foreground"), c("sidebar.background"), 6.),

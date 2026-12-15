@@ -4,6 +4,7 @@ use gpui_kit::base::input::{AddCursorAbove, AddCursorBelow};
 use gpui_kit::component::RopeExt as _;
 use gpui_kit::component::input::{
     Backspace, Copy, Cut, DeleteToNextWordEnd, DeleteToPreviousWordStart, EditorState, Escape, GoToDefinition, Paste,
+    Undo,
 };
 use gpui_kit::*;
 use lsp_types::Position;
@@ -14,8 +15,8 @@ use crate::i18n::t;
 use crate::occurrences::{self, Query, Session, find_all, find_next, overlaps, word_at};
 use crate::sql_language::WORD_SEPARATORS;
 
-// Line and multi-cursor commands from VS Code and Zed that GPUI Kit's editor lacks. GPUI Kit doesn't list the extra
-// cursors, so the line commands act on the main selection.
+// Line and multi-cursor commands from VS Code and Zed that GPUI Kit's editor lacks. The line commands act on the main
+// selection.
 actions!(
     editor_commands,
     [
@@ -117,6 +118,10 @@ pub fn handlers<E: InteractiveElement>(el: E, editor: &Entity<EditorState>, comm
     .capture_action({
         let editor = on();
         move |_: &DeleteToNextWordEnd, window, cx| delete_word(&editor, false, window, cx)
+    })
+    .capture_action({
+        let editor = on();
+        move |_: &Undo, _, cx| restore_carets(&editor, cx)
     })
     .on_action({
         let editor = on();
@@ -397,27 +402,39 @@ fn query_at(text: &str, main: Range<usize>) -> Option<(Query, Range<usize>)> {
     (!word.is_empty()).then(|| (Query::word(&text[word.clone()]), word))
 }
 
-// The session the last occurrence command left for this main selection, while its ranges still hold.
+// The session the last occurrence command left for this main selection, while its ranges still hold and are still
+// the editor's selections, so a cursor added or removed by hand ends it.
 fn current(editor: &Entity<EditorState>, text: &str, main: &Range<usize>, cx: &App) -> Option<Session> {
-    occurrences::session(editor.entity_id(), main, cx).filter(|session| session.holds(text))
-}
-
-fn current_or_new(editor: &Entity<EditorState>, text: &str, main: Range<usize>, cx: &App) -> Option<Session> {
-    current(editor, text, &main, cx).or_else(|| {
-        let (query, main) = query_at(text, main)?;
-        Some(Session { editor: editor.entity_id(), query, ranges: vec![main] })
+    let mut selected = other_selections(editor, cx);
+    selected.push(main.clone());
+    selected.sort_by_key(|range| (range.start, range.end));
+    occurrences::session(editor.entity_id(), main, cx).filter(|session| {
+        let mut ranges = session.ranges.clone();
+        ranges.sort_by_key(|range| (range.start, range.end));
+        ranges == selected && session.holds(text)
     })
 }
 
-// Makes `ranges` the editor's selections, the first one the main. GPUI Kit scrolls to each selection it adds, so
-// `keep_scroll` puts the view back afterwards.
+// A new session keeps the editor's other cursors after the main selection, in text order.
+fn current_or_new(editor: &Entity<EditorState>, text: &str, main: Range<usize>, cx: &App) -> Option<Session> {
+    current(editor, text, &main, cx).or_else(|| {
+        let (query, main) = query_at(text, main)?;
+        let mut ranges = vec![main.clone()];
+        ranges.extend(other_selections(editor, cx).into_iter().filter(|range| !overlaps(range, &main)));
+        Some(Session { editor: editor.entity_id(), query, ranges })
+    })
+}
+
+fn other_selections(editor: &Entity<EditorState>, cx: &App) -> Vec<Range<usize>> {
+    editor.read(cx).selections().into_iter().skip(1).map(|(range, _)| range).collect()
+}
+
+// Makes `ranges` the editor's selections, the first one the main. Setting the main one can scroll, so `keep_scroll`
+// puts the view back afterwards.
 fn show(editor: &Entity<EditorState>, ranges: &[Range<usize>], keep_scroll: bool, cx: &mut App) {
     editor.update(cx, |state, cx| {
         let scroll = state.scroll_offset();
-        state.set_selected_range(ranges[0].clone(), cx);
-        for range in &ranges[1..] {
-            state.add_selection(range.clone(), cx);
-        }
+        state.set_selections(ranges.iter().map(|range| (range.clone(), false)).collect(), cx);
         if keep_scroll {
             state.set_scroll_offset(scroll, cx);
         }
@@ -431,8 +448,7 @@ fn select_next_occurrence(editor: &Entity<EditorState>, cx: &mut App) {
     let caret = main.is_empty();
     let Some(mut session) = current_or_new(editor, &text, main, cx) else { return };
     if caret {
-        let word = session.ranges[0].clone();
-        editor.update(cx, |state, cx| state.set_selected_range(word, cx));
+        show(editor, &session.ranges, false, cx);
         occurrences::set_session(session, cx);
         return;
     }
@@ -455,7 +471,7 @@ fn select_all_occurrences(editor: &Entity<EditorState>, cx: &mut App) {
     occurrences::set_session(session, cx);
 }
 
-// VS Code's cap, since GPUI Kit adds selections one at a time, each costing as many as are already there.
+// VS Code's cap.
 const MAX_SELECTIONS: usize = 10_000;
 
 // `main` first, then the other matches in order.
@@ -506,31 +522,114 @@ fn select_line(text: &str, sel: Range<usize>) -> Option<Range<usize>> {
     Some(whole)
 }
 
-// VS Code's Ctrl+Backspace and Ctrl+Delete, as GPUI Kit's skip blank lines to the word past them. Like the line
-// commands it acts on the main caret alone. A selection, or the find box, is left to GPUI Kit.
+// VS Code's Ctrl+Backspace and Ctrl+Delete at every caret, as GPUI Kit's skip blank lines to the word past them. A
+// selection, or the find box, is left to GPUI Kit.
 fn delete_word(editor: &Entity<EditorState>, left: bool, window: &mut Window, cx: &mut App) {
     let state = editor.read(cx);
-    let caret = state.selected_range();
-    if !caret.is_empty() || !state.is_editable() || !state.focus_handle(cx).is_focused(window) {
+    let selections = state.selections();
+    let selected = selections.iter().any(|(range, _)| !range.is_empty());
+    if selected || !state.is_editable() || !state.focus_handle(cx).is_focused(window) {
         return;
     }
-    let (text, at) = (state.text(), caret.start);
-    let row = text.offset_to_point(at).row;
-    let (range, in_pair) = if left {
-        let from = text.line_start_offset(row.saturating_sub(1));
-        let head = text.slice(from..at).to_string();
-        let pair = head.chars().next_back().zip(text.char_at(at));
-        (from + word_left(&head)..at, pair.is_some_and(|(open, close)| PAIRS.contains(&[open, close])))
-    } else {
-        let to = text.line_end_offset(row + 1);
-        (at..at + word_right(&text.slice(at..to).to_string()), false)
+    let text = state.text();
+    // What a press deletes at `at`, and whether that's an empty pair, which Backspace takes whole.
+    let delete_at = |at: usize| {
+        let row = text.offset_to_point(at).row;
+        if left {
+            let from = text.line_start_offset(row.saturating_sub(1));
+            let head = text.slice(from..at).to_string();
+            match head.chars().next_back().zip(text.char_at(at)) {
+                Some((open, close)) if PAIRS.contains(&[open, close]) => {
+                    (at - open.len_utf8()..at + close.len_utf8(), true)
+                }
+                _ => (from + word_left(&head)..at, false),
+            }
+        } else {
+            let to = text.line_end_offset(row + 1);
+            (at..at + word_right(&text.slice(at..to).to_string()), false)
+        }
     };
-    cx.stop_propagation();
-    if in_pair {
-        window.dispatch_action(Box::new(Backspace), cx);
-    } else if !range.is_empty() {
-        editor.update(cx, |state, cx| replace_range(state, range, String::new(), window, cx));
+    if let [(caret, _)] = selections.as_slice() {
+        let (range, in_pair) = delete_at(caret.start);
+        cx.stop_propagation();
+        if in_pair {
+            window.dispatch_action(Box::new(Backspace), cx);
+        } else if !range.is_empty() {
+            editor.update(cx, |state, cx| replace_range(state, range, String::new(), window, cx));
+        }
+        return;
     }
+    let ranges: Vec<Range<usize>> = selections.iter().map(|(caret, _)| delete_at(caret.start).0).collect();
+    let carets: Vec<(Range<usize>, bool)> = selections.into_iter().map(|(caret, _)| (caret, false)).collect();
+    delete_ranges(editor, ranges, carets, window, cx);
+    cx.stop_propagation();
+}
+
+// Deletes one range per caret in one undo step, by selecting them all for GPUI Kit's Backspace.
+fn delete_ranges(
+    editor: &Entity<EditorState>,
+    ranges: Vec<Range<usize>>,
+    carets: Vec<(Range<usize>, bool)>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    let mut sorted: Vec<&Range<usize>> = ranges.iter().filter(|range| !range.is_empty()).collect();
+    sorted.sort_by_key(|range| range.start);
+    for range in sorted {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range.clone()),
+        }
+    }
+    if merged.is_empty() {
+        return;
+    }
+    let main = &ranges[0];
+    let lead = merged.iter().position(|range| range.start <= main.start && main.end <= range.end).unwrap_or(0);
+    let lead = merged.remove(lead);
+    let selected = std::iter::once(lead).chain(merged.iter().cloned()).map(|range| (range, false));
+    editor.update(cx, |state, cx| state.set_selections(selected.collect(), cx));
+    let (selected, focus) = editor.read_with(cx, |state, cx| (state.selections(), state.focus_handle(cx)));
+    focus.dispatch_action(&Backspace, window, cx);
+    let after = |at: usize| {
+        let gone: usize = selected.iter().map(|(range, _)| range.end.min(at).saturating_sub(range.start)).sum();
+        at - gone
+    };
+    let left = ranges.iter().map(|range| {
+        let at = after(range.start);
+        (at..at, false)
+    });
+    editor.update(cx, |state, cx| state.set_selections(left.collect(), cx));
+    cx.set_global(LastWordDelete { editor: editor.entity_id(), selected, carets });
+}
+
+// The last multi-caret word delete, which GPUI Kit's Undo brings back as selections rather than carets.
+struct LastWordDelete {
+    editor: EntityId,
+    selected: Vec<(Range<usize>, bool)>,
+    carets: Vec<(Range<usize>, bool)>,
+}
+
+impl Global for LastWordDelete {}
+
+// Runs before GPUI Kit's Undo, so checks once it's done.
+fn restore_carets(editor: &Entity<EditorState>, cx: &mut App) {
+    let Some(last) = cx.try_global::<LastWordDelete>().filter(|last| last.editor == editor.entity_id()) else {
+        return;
+    };
+    let mut selected: Vec<Range<usize>> = last.selected.iter().map(|(range, _)| range.clone()).collect();
+    selected.sort_by_key(|range| range.start);
+    let (carets, editor) = (last.carets.clone(), editor.clone());
+    cx.defer(move |cx| {
+        editor.update(cx, |state, cx| {
+            let mut now: Vec<Range<usize>> = state.selections().into_iter().map(|(range, _)| range).collect();
+            now.sort_by_key(|range| range.start);
+            if now == selected {
+                state.set_selections(carets, cx);
+            }
+        });
+    });
 }
 
 // GPUI Kit's default pairs, which SQL uses. Its Backspace deletes an empty one whole, as VS Code's word delete does.
