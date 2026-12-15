@@ -483,6 +483,29 @@ fn a_result_that_takes_no_edits_lets_undo_through(cx: &mut TestAppContext) {
     assert_eq!(*undos.borrow(), 1, "an editable one keeps its undo");
 }
 
+// An open editor with nothing to take back keeps Undo and Redo from the staged edits.
+#[gpui_kit::test]
+fn the_cell_editor_keeps_undo_and_redo_from_the_grid(cx: &mut TestAppContext) {
+    let _env = Env::new(cx);
+    let (grid, cx) = blanks(cx);
+    let steps = Rc::new(RefCell::new(0));
+    let sink = steps.clone();
+    cx.update(|_, cx| {
+        cx.subscribe(&grid, move |_, event: &GridEvent, _| {
+            if matches!(event, GridEvent::Undo | GridEvent::Redo) {
+                *sink.borrow_mut() += 1;
+            }
+        })
+        .detach()
+    });
+    let m = modifier();
+    cx.simulate_keystrokes(&format!("enter {m}-z {m}-shift-z"));
+    assert!(read(&grid, cx, |g| g.is_editing()));
+    assert_eq!(*steps.borrow(), 0);
+    cx.simulate_keystrokes(&format!("escape {m}-z"));
+    assert_eq!(*steps.borrow(), 1, "the grid takes them once the editor closes");
+}
+
 // A click or Space flips a boolean in an editable table view, and does nothing in query results.
 #[gpui_kit::test]
 fn a_checkbox_flips_a_boolean_only_where_the_grid_can_be_edited(cx: &mut TestAppContext) {

@@ -50,7 +50,7 @@ const LINT_FEATURES: &str = "barsql-db/e2e,barsql-app/e2e,barsql-ui/e2e,barsql/s
 const SNAPSHOT_SIZE: &str = "1920x1080";
 // Optimized in snapshot runs only, whose GPU readback and PNG encoding go pixel by pixel: 50 ms a frame, not 450.
 const SNAPSHOT_OPTIMIZED: [&str; 7] =
-    ["gpui-pre-apple", "gpui-pre-windows", "image", "png", "fdeflate", "crc32fast", "simd-adler32"];
+    ["gpui_platform_apple", "gpui_renderer_d3d11", "image", "png", "fdeflate", "crc32fast", "simd-adler32"];
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();

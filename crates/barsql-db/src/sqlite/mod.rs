@@ -8,8 +8,8 @@ use std::time::Instant;
 
 use barsql_core::{ConnectionConfig, DriverType, QueryError, Value};
 use barsql_sql::{ExplainStrategy, PlanRows};
-use rusqlite::types::{ToSqlOutput, ValueRef};
-use rusqlite::{Connection, InterruptHandle, OpenFlags, ToSql, params_from_iter};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, InterruptHandle, OpenFlags, params_from_iter};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::cancel::mark_cancelled;
@@ -428,17 +428,13 @@ fn owned(value: ValueRef<'_>) -> LiteValue {
     }
 }
 
-struct Param<'a>(&'a LiteValue);
-
-impl ToSql for Param<'_> {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::Borrowed(match self.0 {
-            LiteValue::Null => ValueRef::Null,
-            LiteValue::Integer(i) => ValueRef::Integer(*i),
-            LiteValue::Real(f) => ValueRef::Real(*f),
-            LiteValue::Text(s) => ValueRef::Text(s.as_bytes()),
-            LiteValue::Blob(b) => ValueRef::Blob(b),
-        }))
+fn param(value: &LiteValue) -> ValueRef<'_> {
+    match value {
+        LiteValue::Null => ValueRef::Null,
+        LiteValue::Integer(i) => ValueRef::Integer(*i),
+        LiteValue::Real(f) => ValueRef::Real(*f),
+        LiteValue::Text(s) => ValueRef::Text(s.as_bytes()),
+        LiteValue::Blob(b) => ValueRef::Blob(b),
     }
 }
 
@@ -450,7 +446,7 @@ impl LiteSource for Rusqlite<'_> {
         let mut stmt = self.0.prepare(sql).map_err(|e| lite_error(&e))?;
         let columns: Vec<String> = stmt.column_names().map(String::from).collect();
         let width = columns.len();
-        let mut rows = stmt.query(params_from_iter(params.iter().map(Param))).map_err(|e| lite_error(&e))?;
+        let mut rows = stmt.query(params_from_iter(params.iter().map(param))).map_err(|e| lite_error(&e))?;
         let mut out = LiteRows { columns, rows: Vec::new() };
         while let Some(row) = rows.next().map_err(|e| lite_error(&e))? {
             out.rows.push((0..width).map(|i| row.get_ref(i).map_or(LiteValue::Null, owned)).collect());
@@ -466,7 +462,7 @@ pub(crate) fn lite_error(err: &rusqlite::Error) -> QueryError {
         rusqlite::Error::SqlInputError { error, msg, .. } => (error, msg.clone()),
         other => return QueryError::message(other.to_string()),
     };
-    let extended = code.extended_code;
+    let extended = code.extended_code.get();
     QueryError {
         message: format!("{}: {text} ({extended})", error_string(extended & 0xff)),
         code: extended.to_string(),

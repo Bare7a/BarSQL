@@ -145,10 +145,9 @@ pub fn sidebar_menu(
     })
 }
 
-// A footer button with only an icon, as tall as the large ones beside it.
+// A footer button with only an icon, as tall as the large ones beside it. GPUI Kit names it after its tooltip.
 pub fn icon_button(id: impl Into<ElementId>, icon: impl Into<Icon>, label: impl Into<SharedString>) -> Button {
-    let label = label.into();
-    named(Button::new(id).large().size(rems(FOOTER_REM)).p_0(), &label).tooltip(label).child(icon.into().size(ICON_SM))
+    Button::new(id).large().size(rems(FOOTER_REM)).p_0().tooltip(label.into()).child(icon.into().size(ICON_SM))
 }
 
 // A text button beside a field, as tall as it.

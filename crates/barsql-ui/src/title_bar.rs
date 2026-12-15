@@ -13,7 +13,7 @@ use crate::tokens::{ICON_XS, TEXT_SM};
 // On Linux, and in fullscreen, the close button calls `on_close` instead of removing the window.
 // Elsewhere closing goes through on_window_should_close.
 // With the menu bar, 9px instead of GPUI Kit's 12px centres the mark over the connection switcher's icon below it. In
-// fullscreen GPUI Kit pads the bar's content by another 0.75rem, which the menu bar's row takes back.
+// fullscreen on Linux GPUI Kit pads the bar's content by another 0.75rem, which the menu bar's row takes back.
 pub fn render(
     menu_bar: Option<&Entity<AppMenuBar>>,
     title: SharedString,
@@ -28,7 +28,7 @@ pub fn render(
             .debug_selector(|| "title-bar-menus".into())
             .size_full()
             .gap(rems(0.231))
-            .when(window.is_fullscreen(), |bar| bar.ml(rems(-0.75)))
+            .when(cfg!(target_os = "linux") && window.is_fullscreen(), |bar| bar.ml(rems(-0.75)))
             .child(vector_img(if theme.is_dark() { MARK_DARK } else { MARK_LIGHT }, px(16.)).flex_none())
             .child(menu_bar.clone())
             .child(div().flex_1())

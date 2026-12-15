@@ -133,7 +133,8 @@ fn with_fill(element: &str, color: &str) -> Result<String, String> {
 }
 
 fn parse(svg: &str, name: &str) -> Result<usvg::Tree, String> {
-    usvg::Tree::from_str(svg, &usvg::Options::default()).map_err(|e| format!("{name}: {e}"))
+    usvg::Tree::from_str(svg, &usvg::Options::default(), &usvg::Resolvers::default())
+        .map_err(|e| format!("{name}: {e}"))
 }
 
 // A square PNG of the whole view box, `size` pixels a side.

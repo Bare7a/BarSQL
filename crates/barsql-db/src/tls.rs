@@ -60,18 +60,18 @@ pub(crate) fn http_client_config(mode: TlsMode) -> Option<Arc<ClientConfig>> {
     Some(Arc::new(config))
 }
 
-// Makes ring the process-wide rustls provider. Some dependencies build their TLS config from the process default,
-// and that panics once a second provider (aws-lc-rs, which tiberius pulls in) is compiled in. Safe to call often.
+// Makes aws-lc-rs the process-wide rustls provider. Some dependencies build their TLS config from the process default,
+// and that panics once ring (GPUI Kit's HTTP client) is compiled in too. Safe to call often.
 pub fn install_default_provider() {
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 
 fn provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
-    PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())).clone()
+    PROVIDER.get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider())).clone()
 }
 
 fn webpki_verifier() -> Option<Arc<WebPkiServerVerifier>> {

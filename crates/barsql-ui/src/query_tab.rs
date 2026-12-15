@@ -458,13 +458,13 @@ impl QueryTab {
         }
     }
 
-    // For the status bar. Selections counts what Select Next Occurrence holds; other extra cursors aren't listed.
+    // For the status bar.
     pub fn caret(&self, cx: &App) -> Caret {
         let state = self.editor.read(cx);
         let (position, range, text) = (state.cursor_position(), state.selected_range(), state.text());
         let chars = |offset: usize| text.byte_to_char_idx(offset.min(text.len()));
         let selected = if range.is_empty() { 0 } else { chars(range.end) - chars(range.start) };
-        let selections = occurrences::selection_count(self.editor.entity_id(), &range, cx).unwrap_or(1);
+        let selections = state.selections().len();
         Caret { line: position.line as usize + 1, column: position.character as usize + 1, selected, selections }
     }
 
@@ -553,7 +553,8 @@ impl QueryTab {
             .tool(Icon::new(Lucide::Database), ICON_XS, current.clone())
             .tooltip(t(cx, if movable { "editor.moveToDatabase" } else { "editor.databaseBusy" }))
             .disabled(!movable)
-            .dropdown_menu(move |mut menu, _, cx| {
+            .dropdown_menu(move |menu, window, cx| {
+                let mut menu = context_menu::fit_to_window(menu, window);
                 // Read as the menu builds, so a frame copies nothing.
                 let listed: Option<Vec<DatabaseInfo>> = database_pane::listed(cx, &base).map(<[_]>::to_vec);
                 let Some(listed) = listed.as_ref().filter(|listed| !listed.is_empty()) else {

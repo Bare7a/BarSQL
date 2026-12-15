@@ -55,7 +55,7 @@ pub fn listed<'a>(cx: &'a App, base: &str) -> Option<&'a [DatabaseInfo]> {
     cx.try_global::<Lists>()?.listed.get(base).map(Vec::as_slice)
 }
 
-fn keep_list(base: &str, listed: &[DatabaseInfo], cx: &mut App) {
+pub(crate) fn keep_list(base: &str, listed: &[DatabaseInfo], cx: &mut App) {
     let lists = cx.default_global::<Lists>();
     lists.loading.remove(base);
     lists.listed.insert(base.to_string(), listed.to_vec());

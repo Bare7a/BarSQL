@@ -1063,3 +1063,28 @@ fn the_tab_hint_shows_until_enter_would_take_the_row(cx: &mut TestAppContext) {
     cx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(cx.debug_bounds("completion-tab-hint").is_none());
 }
+
+// Past 20 entries GPUI Kit caps a menu at half the window and squeezes its rows; the database picker keeps them.
+#[gpui_kit::test]
+fn a_long_database_picker_keeps_its_row_height(cx: &mut TestAppContext) {
+    use barsql_core::{ConnectionConfig, DatabaseInfo, DriverType};
+    use gpui_kit::Role;
+    use gpui_kit::test::TestQueryExt as _;
+
+    let env = Env::new(cx);
+    let connection =
+        ConnectionConfig { driver: DriverType::Postgres, show_all_databases: true, ..env.connection.clone() };
+    let databases: Vec<_> =
+        (1..=25).map(|n| DatabaseInfo { name: format!("db_{n:02}"), can_connect: true, system: false }).collect();
+    cx.update(|cx| crate::database_pane::keep_list(&connection.id, &databases, cx));
+    let tab = EditorTab { id: new_tab_id(), connection_id: connection.id.clone(), ..Default::default() };
+    let (_tab, cx) = crate::test_support::in_root(cx, |window, cx| QueryTab::new(tab, connection, window, cx));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let picker = cx.debug_bounds("tab-database").expect("the picker is drawn").center();
+    cx.simulate_click(picker, Modifiers::none());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let (tall, items) = cx.update(|window, _| (window.rem_size() * 1.625, window.find_all_by_role(Role::MenuItem)));
+    assert_eq!(items.len(), 25);
+    let heights: Vec<_> = items.iter().map(|item| item.bounds().size.height).collect();
+    assert!(heights.iter().all(|height| *height >= tall - px(1.)), "rows of {tall:?}: {heights:?}");
+}
