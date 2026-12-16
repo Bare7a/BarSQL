@@ -19,9 +19,13 @@ pub(crate) struct SchemaFilterForm {
     enabled: bool,
     include: Entity<InputState>,
     exclude: Entity<InputState>,
+    tables_include: Entity<InputState>,
+    tables_exclude: Entity<InputState>,
     // Kept as each pattern changes, since a large regex takes milliseconds to compile.
     include_error: Option<String>,
     exclude_error: Option<String>,
+    tables_include_error: Option<String>,
+    tables_exclude_error: Option<String>,
     error: Option<SharedString>,
     saving: bool,
     on_saved: OnSaved,
@@ -34,13 +38,18 @@ impl SchemaFilterForm {
             enabled: self.enabled,
             include: self.include.read(cx).value().to_string(),
             exclude: self.exclude.read(cx).value().to_string(),
+            tables_include: self.tables_include.read(cx).value().to_string(),
+            tables_exclude: self.tables_exclude.read(cx).value().to_string(),
             ..self.connection.schema_filter.clone()
         }
     }
 
     // A filter that's off doesn't use its patterns, so they don't stop it saving.
     fn valid(&self) -> bool {
-        !self.enabled || (self.include_error.is_none() && self.exclude_error.is_none())
+        !self.enabled
+            || [&self.include_error, &self.exclude_error, &self.tables_include_error, &self.tables_exclude_error]
+                .iter()
+                .all(|error| error.is_none())
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -117,6 +126,22 @@ impl Render for SchemaFilterForm {
             .child(toggle)
             .child(self.field("schema-filter-include", "schemaFilter.include", &self.include, include, window, cx))
             .child(self.field("schema-filter-exclude", "schemaFilter.exclude", &self.exclude, exclude, window, cx))
+            .child(self.field(
+                "schema-filter-tables-include",
+                "schemaFilter.tablesInclude",
+                &self.tables_include,
+                self.tables_include_error.as_ref(),
+                window,
+                cx,
+            ))
+            .child(self.field(
+                "schema-filter-tables-exclude",
+                "schemaFilter.tablesExclude",
+                &self.tables_exclude,
+                self.tables_exclude_error.as_ref(),
+                window,
+                cx,
+            ))
             .child(form::hint(t(cx, "schemaFilter.hint"), cx))
             .children(self.error.clone().map(|error| form::error(error, cx)));
         modal::scroll_content().child(modal::scroll_body(body)).child(
@@ -157,6 +182,8 @@ pub fn open(
         };
         let include = input(&filter.include, r"^test.*|-\d$", cx);
         let exclude = input(&filter.exclude, r"^pg_|_old$", cx);
+        let tables_include = input(&filter.tables_include, r"^app_|^users$", cx);
+        let tables_exclude = input(&filter.tables_exclude, r"^sqlite_|_backup$", cx);
         let watch = |cx: &mut Context<SchemaFilterForm>,
                      input: &Entity<InputState>,
                      set: fn(&mut SchemaFilterForm, Option<String>)| {
@@ -170,14 +197,20 @@ pub fn open(
         let _subscriptions = vec![
             watch(cx, &include, |form, error| form.include_error = error),
             watch(cx, &exclude, |form, error| form.exclude_error = error),
+            watch(cx, &tables_include, |form, error| form.tables_include_error = error),
+            watch(cx, &tables_exclude, |form, error| form.tables_exclude_error = error),
         ];
         SchemaFilterForm {
             enabled: filter.enabled,
             include_error: SchemaFilter::pattern_error(&filter.include),
             exclude_error: SchemaFilter::pattern_error(&filter.exclude),
+            tables_include_error: SchemaFilter::pattern_error(&filter.tables_include),
+            tables_exclude_error: SchemaFilter::pattern_error(&filter.tables_exclude),
             connection,
             include,
             exclude,
+            tables_include,
+            tables_exclude,
             error: None,
             saving: false,
             on_saved: Rc::new(on_saved),

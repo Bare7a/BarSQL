@@ -268,8 +268,9 @@
     "openFolder": "Open folder",
     "removeFromConnection": "Remove from this connection",
     "moveQueryTo": "Move to",
-    "filterSchemas": "Filter schemas…",
-    "schemasFiltered": "The filter hides every schema"
+    "filterSchemas": "Filter schemas and tables…",
+    "schemasFiltered": "The filter hides every schema",
+    "tablesFiltered": "The filter hides every table in this schema"
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",
@@ -927,10 +928,12 @@
     "deleteSharedDescription": "Delete {{file}} from disk? Editor tabs linked to it stay open but are no longer synced."
   },
   "schemaFilter": {
-    "title": "Filter schemas",
+    "title": "Filter schemas and tables",
     "enabled": "Use the filter",
-    "include": "Include (regex)",
-    "exclude": "Exclude (regex)",
+    "include": "Include schemas (regex)",
+    "exclude": "Exclude schemas (regex)",
+    "tablesInclude": "Include tables (regex)",
+    "tablesExclude": "Exclude tables (regex)",
     "hint": "Ignores case and matches anywhere in the name. Exclude wins.",
     "invalid": "Not a valid regex: {{error}}",
     "spaces": "Leading or trailing spaces count"

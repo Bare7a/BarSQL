@@ -493,7 +493,7 @@ impl SchemaTree {
             if open && !data.sizes_requested(&sch.name) {
                 sizes_to_load.push(sch.name.clone());
             }
-            for table in tables {
+            for table in tables.iter().filter(|t| self.schema_matcher.keeps_table(&t.name)) {
                 let schema_name = if table.schema.is_empty() { &sch.name } else { &table.schema };
                 if data.columns(schema_name, &table.name).is_some() {
                     continue;
@@ -646,11 +646,13 @@ impl SchemaTree {
         let tree = self.trees.get(&conn.id);
         for sch in schemas.iter().filter(|s| self.keeps(&s.name)) {
             let key = format!("{}:{}", conn.id, sch.name);
-            let all = data.tables(&sch.name).unwrap_or_default();
+            let listed = data.tables(&sch.name).unwrap_or_default();
+            let all: Vec<&TableInfo> = listed.iter().filter(|t| self.schema_matcher.keeps_table(&t.name)).collect();
             // A reload keeps the old list until the new one arrives.
             let loading = data.tables_loading(&sch.name) && data.tables(&sch.name).is_none();
             let visible: Vec<&TableInfo> = all
                 .iter()
+                .copied()
                 .filter(|t| {
                     let schema_name = if t.schema.is_empty() { &sch.name } else { &t.schema };
                     let columns = data.columns(schema_name, &t.name).map(|c| c.as_slice());
@@ -675,6 +677,8 @@ impl SchemaTree {
             }
             if loading {
                 rows.push(note(&key, 1, t(cx, "sidebar.loadingTables"), true));
+            } else if all.is_empty() && !listed.is_empty() {
+                rows.push(note(&key, 1, t(cx, "sidebar.tablesFiltered"), false));
             } else if all.is_empty() {
                 rows.push(note(&key, 1, t(cx, "sidebar.noTablesRefresh"), false));
             } else {
