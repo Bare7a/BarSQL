@@ -1010,7 +1010,9 @@ impl ConnectionForm {
             .flex_1()
             .gap(rems(0.615))
             .child(
-                form::icon_button("conn-paste-url", Icon::new(Lucide::ClipboardPaste), t(cx, "connection.pasteUrl"))
+                Button::new("conn-paste-url")
+                    .large_with_icon(Lucide::ClipboardPaste, t(cx, "connection.pasteUrlLabel"))
+                    .tooltip(t(cx, "connection.pasteUrl"))
                     .debug_selector(|| "conn-paste-url".into())
                     .on_click(cx.listener(|form, _, window, cx| form.paste_url(window, cx))),
             )

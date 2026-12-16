@@ -20,7 +20,7 @@ pub struct UrlParts {
 pub fn parse_connection_url(text: &str) -> Option<UrlParts> {
     let text = text.trim();
     let text = text.strip_prefix("jdbc:").unwrap_or(text);
-    let (scheme, rest) = text.split_once("://")?;
+    let Some((scheme, rest)) = text.split_once("://") else { return ado(text) };
     let scheme = scheme.to_ascii_lowercase();
     let driver = match scheme.as_str() {
         "postgres" | "postgresql" => DriverType::Postgres,
@@ -97,6 +97,47 @@ pub fn parse_connection_url(text: &str) -> Option<UrlParts> {
         parts.instance = None;
     }
     Some(parts)
+}
+
+// ADO.NET's `Key=value;` strings, as SQL Server's, Npgsql's and MySQL Connector/NET's tools write them.
+fn ado(text: &str) -> Option<UrlParts> {
+    let params: Vec<_> = jdbc_params(text)
+        .into_iter()
+        .map(|(key, value)| (key.to_ascii_lowercase().replace(' ', ""), value.trim_matches(['"', '\'']).to_string()))
+        .collect();
+    let get =
+        |keys: &[&str]| params.iter().find(|(key, _)| keys.contains(&key.as_str())).map(|(_, value)| value.clone());
+    let server = get(&["server", "host", "datasource", "address", "addr", "networkaddress"])?;
+    let has = |keys: &[&str]| params.iter().any(|(key, _)| keys.contains(&key.as_str()));
+    let driver = if has(&["host", "username"]) {
+        DriverType::Postgres
+    } else if has(&["port", "uid", "pwd"]) {
+        DriverType::MySql
+    } else {
+        DriverType::SqlServer
+    };
+    let sql_server = driver == DriverType::SqlServer;
+    let server = server.strip_prefix("tcp:").unwrap_or(&server);
+    let (server, port) = match server.rsplit_once(',') {
+        Some((host, port)) if sql_server => (host, Some(port.to_string())),
+        _ => (server, get(&["port"])),
+    };
+    let (host, instance) = match server.split_once('\\') {
+        Some((host, instance)) if sql_server => (host, Some(instance.to_string()).filter(|i| !i.is_empty())),
+        _ => (server, None),
+    };
+    let port = port.and_then(|port| port.trim().parse().ok());
+    Some(UrlParts {
+        driver,
+        host: Some(host.trim().to_string()).filter(|host| !host.is_empty()),
+        instance: instance.filter(|_| port.is_none()).or(get(&["instancename"])),
+        port,
+        database: get(&["database", "initialcatalog"]),
+        username: get(&["userid", "uid", "username", "user"]),
+        password: get(&["password", "pwd"]),
+        ssl_mode: tls(&params, sql_server, false).map(Into::into),
+        ..Default::default()
+    })
 }
 
 // A named mode wins. An on/off switch means a checked certificate, as its drivers default, unless the URL says
@@ -420,7 +461,39 @@ mod tests {
             Some("C:/data/app.db")
         );
         assert_eq!(parse_connection_url("https://example.com"), None);
+        assert_eq!(parse_connection_url("Name=a;b"), None);
         assert_eq!(parse_connection_url("not a url"), None);
+    }
+
+    #[test]
+    fn ado_net_strings() {
+        let ms = parse_connection_url(
+            "Server=127.0.0.1,1433;Database=MY_DB;User Id=sa;Password=Faaahh;Encrypt=True;TrustServerCertificate=True;",
+        )
+        .unwrap();
+        assert_eq!(ms.driver, DriverType::SqlServer);
+        assert_eq!(
+            (ms.host.as_deref(), ms.port, ms.database.as_deref()),
+            (Some("127.0.0.1"), Some(1433), Some("MY_DB"))
+        );
+        assert_eq!((ms.username.as_deref(), ms.password.as_deref()), (Some("sa"), Some("Faaahh")));
+        assert_eq!(ms.ssl_mode.as_deref(), Some("require"));
+        let inst =
+            parse_connection_url(r"Data Source=tcp:db01\SQLEXPRESS;Initial Catalog=shop;Integrated Security=True")
+                .unwrap();
+        assert_eq!(
+            (inst.host.as_deref(), inst.instance.as_deref(), inst.database.as_deref()),
+            (Some("db01"), Some("SQLEXPRESS"), Some("shop"))
+        );
+        let pg =
+            parse_connection_url("Host=localhost;Port=5432;Database=d;Username=postgres;Password=x;SSL Mode=Require")
+                .unwrap();
+        assert_eq!(
+            (pg.driver, pg.port, pg.username.as_deref(), pg.ssl_mode.as_deref()),
+            (DriverType::Postgres, Some(5432), Some("postgres"), Some("require"))
+        );
+        let my = parse_connection_url("Server=db;Port=3306;Database=d;Uid=root;Pwd=x;").unwrap();
+        assert_eq!((my.driver, my.port, my.password.as_deref()), (DriverType::MySql, Some(3306), Some("x")));
     }
 
     #[test]

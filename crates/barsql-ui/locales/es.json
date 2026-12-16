@@ -114,6 +114,7 @@
     "showAllDatabasesHint": "Muestra las bases de datos del servidor en la barra lateral.",
     "defaultDatabase": "Base de datos predeterminada",
     "pasteUrl": "Rellenar los campos con una URL de conexión del portapapeles",
+    "pasteUrlLabel": "Del portapapeles",
     "copyUrl": "Copiar como URL, sin la contraseña",
     "clipboardNotUrl": "El portapapeles no contiene una URL de conexión que BarSQL pueda leer",
     "turso": "Turso / libSQL",

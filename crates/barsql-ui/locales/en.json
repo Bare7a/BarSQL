@@ -129,6 +129,7 @@
     "showAllDatabasesHint": "Lists the server's databases in the sidebar.",
     "defaultDatabase": "Default database",
     "pasteUrl": "Fill in the fields from a connection URL on the clipboard",
+    "pasteUrlLabel": "From clipboard",
     "copyUrl": "Copy as a URL, without the password",
     "clipboardNotUrl": "The clipboard doesn't hold a connection URL BarSQL can read",
     "turso": "Turso / libSQL",

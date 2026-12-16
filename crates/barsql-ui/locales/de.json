@@ -114,6 +114,7 @@
     "showAllDatabasesHint": "Zeigt die Datenbanken des Servers in der Seitenleiste.",
     "defaultDatabase": "Standarddatenbank",
     "pasteUrl": "Felder aus einer Verbindungs-URL in der Zwischenablage ausfüllen",
+    "pasteUrlLabel": "Aus Zwischenablage",
     "copyUrl": "Als URL kopieren, ohne Passwort",
     "clipboardNotUrl": "Die Zwischenablage enthält keine Verbindungs-URL, die BarSQL lesen kann",
     "turso": "Turso / libSQL",
