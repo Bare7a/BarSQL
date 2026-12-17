@@ -432,8 +432,9 @@ async fn save(cx: &mut AsyncApp, config: ConnectionConfig, seed: Option<&'static
 }
 
 // The landing page's sections in its order, but with the plan, algebra and builder on one query, and the chart before
-// editing rows to keep the query tab together. Chapters are the landing page's chips.
+// editing rows to keep the query tab together. Chapters are the ones under the landing page's video.
 async fn tour(cam: &Camera<'_>, cx: &mut AsyncApp) -> Res<()> {
+    cam.chapter("editor");
     sql(cam, cx).await?;
     cam.chapter("plans");
     plan(cam, cx).await?;
@@ -1169,7 +1170,7 @@ impl<'a> Camera<'a> {
         cx.update(|cx| f(cx.default_global::<Stage>()));
     }
 
-    // Where the landing page's chip with this id starts the video.
+    // Where the landing page's chapter with this id starts the video.
     fn chapter(&self, id: &'static str) {
         self.recorder.borrow_mut().chapter(id);
     }

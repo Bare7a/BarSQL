@@ -14,6 +14,18 @@ use crate::report;
 const WIDTHS: [u32; 3] = [640, 800, 1280];
 // Link preview, cropped from the top of the first screenshot.
 const PREVIEW: (u32, u32) = (1200, 630);
+// The part of a screenshot each of the landing page's tour cards is about: card, screenshot, x, y, width and height.
+const TOUR: [(&str, &str, [u32; 4]); 9] = [
+    ("editor", "1", [366, 36, 780, 910]),
+    ("builder", "15", [567, 236, 775, 760]),
+    ("plans", "10", [366, 487, 700, 568]),
+    ("algebra", "16", [752, 446, 778, 610]),
+    ("data", "3", [366, 72, 780, 820]),
+    ("results", "14", [366, 482, 740, 574]),
+    ("schema", "13", [482, 148, 880, 908]),
+    ("structure", "12", [366, 72, 800, 780]),
+    ("import", "11", [580, 226, 760, 750]),
+];
 
 // The app's PNGs in `shots` replace the kept screenshots, losslessly.
 pub fn keep(shots: &Path, root: &Path) -> Result<(), String> {
@@ -50,6 +62,11 @@ pub fn run(root: &Path) -> Result<(), String> {
             let scaled = dir.join(format!("{name}-{width}.webp"));
             write_webp(&scaled, &scale(&shot, width))?;
             report(&scaled);
+        }
+        for (card, _, [x, y, width, height]) in TOUR.into_iter().filter(|(_, from, _)| *from == name) {
+            let part = dir.join(format!("tour-{card}.webp"));
+            write_webp(&part, &shot.crop_imm(x, y, width, height).into_rgb8())?;
+            report(&part);
         }
         if name == "1" {
             let preview = scale(&shot, PREVIEW.0);

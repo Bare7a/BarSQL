@@ -80,22 +80,26 @@
 
   <section class="hero">
     <div class="container">
-      <h1>Fast, <span class="nowrap">local-first</span> <span class="h1-muted">SQL workbench</span></h1>
-      <p class="hero-sub">A native, GPU-rendered app with no accounts and no telemetry.</p>
-      <div class="hero-actions">
-        <a href="#download" class="btn btn-primary btn-lg" id="hero-download">
-          <svg class="icon" aria-hidden="true"><use href="icons.svg#i-download"/></svg>
-          <span id="hero-download-label">Download BarSQL</span>
-        </a>
-        <a href="https://github.com/Bare7a/BarSQL" target="_blank" rel="noopener" class="btn btn-secondary btn-lg">
-          <svg class="logo" aria-hidden="true"><use href="logos.svg#l-github"/></svg>
-          Star on GitHub
-        </a>
+      <div class="hero-top">
+        <h1>Fast, <span class="nowrap">local-first</span> <span class="h1-muted">SQL workbench</span></h1>
+        <div class="hero-side">
+          <p class="hero-sub">A native, GPU-rendered app with no accounts and no telemetry.</p>
+          <div class="hero-actions">
+            <a href="#download" class="btn btn-primary btn-lg" id="hero-download">
+              <svg class="icon" aria-hidden="true"><use href="icons.svg#i-download"/></svg>
+              <span id="hero-download-label">Download BarSQL</span>
+            </a>
+            <a href="https://github.com/Bare7a/BarSQL" target="_blank" rel="noopener" class="btn btn-secondary btn-lg">
+              <svg class="logo" aria-hidden="true"><use href="logos.svg#l-github"/></svg>
+              Star on GitHub
+            </a>
+          </div>
+          <p class="hero-meta">
+            <span id="hero-download-meta">Free and open source · Windows, macOS and Linux</span>
+            <a href="#download">Other platforms<svg class="icon" aria-hidden="true"><use href="icons.svg#i-chevron-right"/></svg></a>
+          </p>
+        </div>
       </div>
-      <p class="hero-meta">
-        <span id="hero-download-meta">Free and open source · Windows, macOS and Linux</span>
-        <a href="#download">Other platforms<svg class="icon" aria-hidden="true"><use href="icons.svg#i-chevron-right"/></svg></a>
-      </p>
       <div class="works">
         <span class="works-label">Works with</span>
         <ul class="engines" aria-label="Supported databases">
@@ -118,17 +122,17 @@
               alt="BarSQL's editor with schema-aware suggestions, a saved query's results in the grid and the focused row as JSON" />
             <span class="demo-play"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-play"/></svg>Watch the demo</span>
           </button>
+          <ol class="chapters" aria-label="Demo chapters">
+            <li><button type="button" class="chapter" data-chapter="editor"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-text-cursor-input"/></svg><span>SQL editor</span><span class="chapter-time"></span></button></li>
+            <li><button type="button" class="chapter" data-chapter="plans"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-route"/></svg><span>Query plans</span><span class="chapter-time"></span></button></li>
+            <li><button type="button" class="chapter" data-chapter="algebra"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-sigma"/></svg><span>Relational algebra</span><span class="chapter-time"></span></button></li>
+            <li><button type="button" class="chapter" data-chapter="builder"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-blocks"/></svg><span>Query builder</span><span class="chapter-time"></span></button></li>
+            <li><button type="button" class="chapter" data-chapter="data"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-square-pen"/></svg><span>Table data</span><span class="chapter-time"></span></button></li>
+            <li><button type="button" class="chapter" data-chapter="schema"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-network"/></svg><span>Schema</span><span class="chapter-time"></span></button></li>
+            <li><button type="button" class="chapter" data-chapter="import"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-file-up"/></svg><span>Import and export</span><span class="chapter-time"></span></button></li>
+            <li><button type="button" class="chapter" data-chapter="engines"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-plug"/></svg><span>Engines</span><span class="chapter-time"></span></button></li>
+          </ol>
         </div>
-        <nav class="chapters" aria-label="Demo chapters">
-          <span class="chapters-label"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-play"/></svg>Jump to</span>
-          <button type="button" class="chapter" data-chapter="plans">Query plans</button>
-          <button type="button" class="chapter" data-chapter="algebra">Relational algebra</button>
-          <button type="button" class="chapter" data-chapter="builder">Query builder</button>
-          <button type="button" class="chapter" data-chapter="data">Table data</button>
-          <button type="button" class="chapter" data-chapter="schema">Schema</button>
-          <button type="button" class="chapter" data-chapter="import">Import and export</button>
-          <button type="button" class="chapter" data-chapter="engines">Engines</button>
-        </nav>
       </div>
     </div>
   </section>
@@ -174,10 +178,9 @@
         <article class="tour-card" id="tour-editor">
           <div class="tour-media">
             <span class="eyebrow">SQL editor</span>
-            <button type="button" class="shot" data-shot="2" data-caption="Transactions &amp; multiple results" aria-label="View the transactions screenshot full size">
-              <img src="screenshots/2-640.webp" srcset="screenshots/2-640.webp 640w, screenshots/2-800.webp 800w, screenshots/2-1280.webp 1280w, screenshots/2.webp 1920w"
-                sizes="(min-width: 1001px) 540px, calc(100vw - 72px)" width="1920" height="1080" loading="lazy" decoding="async"
-                alt="A transaction with two INSERT … RETURNING statements, each with its own result tab" />
+            <button type="button" class="shot" data-shot="1" data-caption="Editor" aria-label="View the editor screenshot full size">
+              <img src="screenshots/tour-editor.webp" width="780" height="910" loading="lazy" decoding="async"
+                alt="Suggestions for a table's columns while an ORDER BY is typed, above a saved query's results" />
             </button>
           </div>
           <div class="tour-text">
@@ -198,9 +201,8 @@
           <div class="tour-media">
             <span class="eyebrow">Query builder</span>
             <button type="button" class="shot" data-shot="15" data-caption="Query builder" aria-label="View the query builder screenshot full size">
-              <img src="screenshots/15-640.webp" srcset="screenshots/15-640.webp 640w, screenshots/15-800.webp 800w, screenshots/15-1280.webp 1280w, screenshots/15.webp 1920w"
-                sizes="(min-width: 1001px) 540px, calc(100vw - 72px)" width="1920" height="1080" loading="lazy" decoding="async"
-                alt="A query on a builder canvas: three tables joined on their keys, its columns, grouping and sort in a panel, and its rows below" />
+              <img src="screenshots/tour-builder.webp" width="775" height="760" loading="lazy" decoding="async"
+                alt="A query on a builder canvas: three tables joined on their keys, two columns picked and summed up, and its rows below" />
             </button>
           </div>
           <div class="tour-text">
@@ -219,9 +221,8 @@
           <div class="tour-media">
             <span class="eyebrow">Plan viewer</span>
             <button type="button" class="shot" data-shot="10" data-caption="Plan viewer" aria-label="View the plan viewer screenshot full size">
-              <img src="screenshots/10-640.webp" srcset="screenshots/10-640.webp 640w, screenshots/10-800.webp 800w, screenshots/10-1280.webp 1280w, screenshots/10.webp 1920w"
-                sizes="(min-width: 1001px) 540px, calc(100vw - 72px)" width="1920" height="1080" loading="lazy" decoding="async"
-                alt="A measured query plan with heat bars, flagged row estimates and the hottest node's details" />
+              <img src="screenshots/tour-plans.webp" width="700" height="568" loading="lazy" decoding="async"
+                alt="A measured query plan as a tree, with heat bars and flagged row estimates" />
             </button>
           </div>
           <div class="tour-text">
@@ -240,9 +241,8 @@
           <div class="tour-media">
             <span class="eyebrow">Relational algebra</span>
             <button type="button" class="shot" data-shot="16" data-caption="Relational algebra" aria-label="View the relational algebra screenshot full size">
-              <img src="screenshots/16-640.webp" srcset="screenshots/16-640.webp 640w, screenshots/16-800.webp 800w, screenshots/16-1280.webp 1280w, screenshots/16.webp 1920w"
-                sizes="(min-width: 1001px) 540px, calc(100vw - 72px)" width="1920" height="1080" loading="lazy" decoding="async"
-                alt="The same query drawn as a tree of relational algebra operators, with a join's text marked in the editor above" />
+              <img src="screenshots/tour-algebra.webp" width="778" height="610" loading="lazy" decoding="async"
+                alt="A query drawn as a tree of relational algebra operators, with one join and its inputs lit" />
             </button>
           </div>
           <div class="tour-text">
@@ -261,8 +261,7 @@
           <div class="tour-media">
             <span class="eyebrow">Table data</span>
             <button type="button" class="shot" data-shot="3" data-caption="Table data" aria-label="View the table data screenshot full size">
-              <img src="screenshots/3-640.webp" srcset="screenshots/3-640.webp 640w, screenshots/3-800.webp 800w, screenshots/3-1280.webp 1280w, screenshots/3.webp 1920w"
-                sizes="(min-width: 1001px) 540px, calc(100vw - 72px)" width="1920" height="1080" loading="lazy" decoding="async"
+              <img src="screenshots/tour-data.webp" width="780" height="820" loading="lazy" decoding="async"
                 alt="A table with a staged edit, two rows marked for delete and suggestions in the filter" />
             </button>
           </div>
@@ -283,9 +282,8 @@
           <div class="tour-media">
             <span class="eyebrow">Results</span>
             <button type="button" class="shot" data-shot="14" data-caption="Quick charts" aria-label="View the chart screenshot full size">
-              <img src="screenshots/14-640.webp" srcset="screenshots/14-640.webp 640w, screenshots/14-800.webp 800w, screenshots/14-1280.webp 1280w, screenshots/14.webp 1920w"
-                sizes="(min-width: 1001px) 540px, calc(100vw - 72px)" width="1920" height="1080" loading="lazy" decoding="async"
-                alt="Posts a month as grouped bars, beside the popular and top-rated ones, with the chart's picks in a panel" />
+              <img src="screenshots/tour-results.webp" width="740" height="574" loading="lazy" decoding="async"
+                alt="Posts a month as grouped bars, beside the popular and top-rated ones" />
             </button>
           </div>
           <div class="tour-text">
@@ -304,8 +302,7 @@
           <div class="tour-media">
             <span class="eyebrow">Schema</span>
             <button type="button" class="shot" data-shot="13" data-caption="ER diagram" aria-label="View the ER diagram screenshot full size">
-              <img src="screenshots/13-640.webp" srcset="screenshots/13-640.webp 640w, screenshots/13-800.webp 800w, screenshots/13-1280.webp 1280w, screenshots/13.webp 1920w"
-                sizes="(min-width: 1001px) 540px, calc(100vw - 72px)" width="1920" height="1080" loading="lazy" decoding="async"
+              <img src="screenshots/tour-schema.webp" width="880" height="908" loading="lazy" decoding="async"
                 alt="The forum schema's ER diagram, with the posts table's keys lit" />
             </button>
           </div>
@@ -327,8 +324,7 @@
           <div class="tour-media">
             <span class="eyebrow">Structure editor</span>
             <button type="button" class="shot" data-shot="12" data-caption="Structure editor" aria-label="View the structure editor screenshot full size">
-              <img src="screenshots/12-640.webp" srcset="screenshots/12-640.webp 640w, screenshots/12-800.webp 800w, screenshots/12-1280.webp 1280w, screenshots/12.webp 1920w"
-                sizes="(min-width: 1001px) 540px, calc(100vw - 72px)" width="1920" height="1080" loading="lazy" decoding="async"
+              <img src="screenshots/tour-structure.webp" width="800" height="780" loading="lazy" decoding="async"
                 alt="The posts table's Structure tab with a column added, one changed and one dropped, above the SQL it will run" />
             </button>
           </div>
@@ -348,8 +344,7 @@
           <div class="tour-media">
             <span class="eyebrow">Import and export</span>
             <button type="button" class="shot" data-shot="11" data-caption="CSV, JSON &amp; SQL import" aria-label="View the import screenshot full size">
-              <img src="screenshots/11-640.webp" srcset="screenshots/11-640.webp 640w, screenshots/11-800.webp 800w, screenshots/11-1280.webp 1280w, screenshots/11.webp 1920w"
-                sizes="(min-width: 1001px) 540px, calc(100vw - 72px)" width="1920" height="1080" loading="lazy" decoding="async"
+              <img src="screenshots/tour-import.webp" width="760" height="750" loading="lazy" decoding="async"
                 alt="The import dialog with a CSV's columns mapped onto an existing table" />
             </button>
           </div>
@@ -367,15 +362,17 @@
           </div>
         </article>
         <article class="tour-card" id="tour-ai">
-          <div class="tour-media tour-media-code">
+          <div class="tour-media">
             <span class="eyebrow">AI assistants</span>
-            <pre class="code-block" aria-label="The tools BarSQL gives AI assistants"><code>list_connections  shared connections
-list_tables       schemas and tables
-describe_table    columns and keys
-show_ddl          CREATE statements
-run_query         read-only SQL
-explain_query     query plans
-run_change        changes you allow</code></pre>
+            <dl class="tools" aria-label="The tools BarSQL gives AI assistants">
+              <div><dt>list_connections</dt><dd>shared connections</dd></div>
+              <div><dt>list_tables</dt><dd>schemas and tables</dd></div>
+              <div><dt>describe_table</dt><dd>columns and keys</dd></div>
+              <div><dt>show_ddl</dt><dd>CREATE statements</dd></div>
+              <div><dt>run_query</dt><dd>read-only SQL</dd></div>
+              <div><dt>explain_query</dt><dd>query plans</dd></div>
+              <div><dt>run_change</dt><dd>changes you allow</dd></div>
+            </dl>
           </div>
           <div class="tour-text">
             <h3>Your databases, in your AI assistant</h3>
@@ -513,36 +510,42 @@ run_change        changes you allow</code></pre>
         <h2>Everything you need. Nothing you don't.</h2>
       </header>
       <div class="features">
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-sparkles"/></svg></span><h3>Smart autocomplete</h3><p>Fuzzy and context-aware: <code>schema.table.column</code> dot completion, quoted identifiers, aliases, CTEs and <code>JOIN</code> snippets.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-square-function"/></svg></span><h3>Function help</h3><p>Every built-in function of your engine, plus the server's own, completes with its arguments. Hover one for its signatures and what it does.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-text-cursor-input"/></svg></span><h3>Multiple cursors</h3><p>Add a cursor at the next occurrence or at every one, and edit them all at once. Line commands, go to definition and go to line work as in VS Code.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-message-square-text"/></svg></span><h3>Messages tab</h3><p>PostgreSQL notices, MySQL warnings and SQL Server <code>PRINT</code> output, grouped under the statement that raised them, with levels and codes.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-scroll-text"/></svg></span><h3>Multi-statement scripts</h3><p>Statements run in order on one connection, so temp tables, <code>SET</code> and scripted transactions hold. SQL Server scripts run by <code>GO</code> batch.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-pin"/></svg></span><h3>Pinned transactions</h3><p><code>BEGIN</code>, <code>COMMIT</code> and <code>ROLLBACK</code> as SQL or from the toolbar. Queries run inside the tab's open transaction until it ends.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-activity"/></svg></span><h3>Streaming results</h3><p>Rows render as the driver yields them, in a virtualized grid that scrolls smoothly through thousands of rows.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-chart-column"/></svg></span><h3>Quick charts</h3><p>Plot a result as bars or lines: pick the labels and up to five value columns, summed, counted or averaged.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-route"/></svg></span><h3>Query plan viewer</h3><p>Estimated or measured plans as one tree on every engine, with heat bars and flagged estimates. Type <code>EXPLAIN</code> yourself and it opens there too.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-blocks"/></svg></span><h3>Visual query builder</h3><p>Tables as cards joined on their keys, columns picked with a click, aggregates and filters in a panel, and the SQL in your engine's dialect, editable either way.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-sigma"/></svg></span><h3>Relational algebra</h3><p>Any <code>SELECT</code> as a tree of σ, π, ⋈ and γ boxes, read without running it. Click a box to find its text in the query.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-gauge"/></svg></span><h3>System views</h3><p>Activity, blocking, sessions and running queries, or a table's statistics, index usage, parts and merges, each in a tab you can tweak.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-folder-tree"/></svg></span><h3>Schema explorer</h3><p>Tables, views, columns, indexes, constraints, triggers and functions, with type and key icons, instant search, schema filters and a row count that needs no tab.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-network"/></svg></span><h3>ER diagrams and compare</h3><p>Every table and key of a schema in a diagram you can pan, zoom and search, and a compare with another schema that writes the sync script.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-table-properties"/></svg></span><h3>Structure editor</h3><p>Edit columns, indexes, foreign keys and checks, or design a new table. The exact SQL shows as you go, in a script your engine can apply safely.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-wrench"/></svg></span><h3>Schema changes</h3><p>Rename, truncate and drop from the tree. Each dialog shows the exact SQL for your engine, with Cascade on PostgreSQL.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-hard-drive-download"/></svg></span><h3>Table backups</h3><p>Structure and rows to a <code>.sql</code> file. The server writes every value as a literal, so dates, JSON and binary survive the round trip.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-square-pen"/></svg></span><h3>Edit data in the grid</h3><p>In a table, or a query's results from one: staged edits, deletes and new rows with undo, paste and foreign-key jumps, checkboxes for booleans and pickers for enums.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-braces"/></svg></span><h3>Cell and JSON viewers</h3><p>A cell editor for large values (JSON, XML, HTML or text), and a JSON view of the row. PostgreSQL arrays and ClickHouse maps and tuples read as JSON too.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-file-up"/></svg></span><h3>CSV, JSON and SQL import</h3><p>Delimited files and JSON, arrays or JSON Lines, with a preview, column mapping and inferred types, or a <code>.sql</code> script run statement by statement.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-file-down"/></svg></span><h3>One-click export</h3><p>Text, CSV, JSON, Markdown or SQL <code>INSERT</code> written for your engine, for all or the selected rows, to the clipboard or a file.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-bookmark"/></svg></span><h3>Saved queries and history</h3><p>Save and reuse queries with unsaved-change tracking, plus per-connection history with status and duration, filterable to failed runs.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-folder-git-2"/></svg></span><h3>Shared query folders</h3><p>Link a folder of <code>.sql</code> files, such as a Git repo's, and its queries list beside your own. BarSQL writes the files; Git shares them.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-shield-check"/></svg></span><h3>Safety nets</h3><p>Ask before changes on production connections, a check before an <code>UPDATE</code> or <code>DELETE</code> without <code>WHERE</code>, and read-only mode the server enforces too, where it can.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-key-round"/></svg></span><h3>SSH tunnel</h3><p>Reach a database only its bastion can see, with a key, a password or ssh-agent, and host keys checked against <code>known_hosts</code>.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-plug"/></svg></span><h3>Connection manager</h3><p>Folders, tab colors, read-only mode, and a database list fetched from the server or every database under one connection, plus SQL Server named instances and Turso tokens.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-puzzle"/></svg></span><h3>SQLite extensions</h3><p>Load extensions such as cr-sqlite into a connection each time it opens. Their functions complete and show on hover, and Test says why a file didn't load.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-keyboard"/></svg></span><h3>Keyboard-first</h3><p>Quick Search jumps to tabs, tables, saved queries and connections, and the command palette runs any command, with its shortcut. Shortcuts are remappable.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-languages"/></svg></span><h3>Instant and polished</h3><p>21 themes, from VS Code and Catppuccin to Dracula and Nord, or your own, following the system if you like. English, Deutsch, Български and Español, no animations in the way, and your window restored where you left it.</p></article>
-        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-refresh-cw"/></svg></span><h3>Updates itself</h3><p>A new release shows up with its notes. One click downloads it, checks its SHA-256 and restarts into it.</p></article>
+        <h3 class="eyebrow feature-group">Write</h3>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-sparkles"/></svg></span><h4>Smart autocomplete</h4><p>Fuzzy and context-aware: <code>schema.table.column</code> dot completion, quoted identifiers, aliases, CTEs and <code>JOIN</code> snippets.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-square-function"/></svg></span><h4>Function help</h4><p>Every built-in function of your engine, plus the server's own, completes with its arguments. Hover one for its signatures and what it does.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-text-cursor-input"/></svg></span><h4>Multiple cursors</h4><p>Add a cursor at the next occurrence or at every one, and edit them all at once. Line commands, go to definition and go to line work as in VS Code.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-scroll-text"/></svg></span><h4>Multi-statement scripts</h4><p>Statements run in order on one connection, so temp tables, <code>SET</code> and scripted transactions hold. SQL Server scripts run by <code>GO</code> batch.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-pin"/></svg></span><h4>Pinned transactions</h4><p><code>BEGIN</code>, <code>COMMIT</code> and <code>ROLLBACK</code> as SQL or from the toolbar. Queries run inside the tab's open transaction until it ends.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-message-square-text"/></svg></span><h4>Messages tab</h4><p>PostgreSQL notices, MySQL warnings and SQL Server <code>PRINT</code> output, grouped under the statement that raised them, with levels and codes.</p></article>
+        <h3 class="eyebrow feature-group">Understand</h3>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-route"/></svg></span><h4>Query plan viewer</h4><p>Estimated or measured plans as one tree on every engine, with heat bars and flagged estimates. Type <code>EXPLAIN</code> yourself and it opens there too.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-blocks"/></svg></span><h4>Visual query builder</h4><p>Tables as cards joined on their keys, columns picked with a click, aggregates and filters in a panel, and the SQL in your engine's dialect, editable either way.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-sigma"/></svg></span><h4>Relational algebra</h4><p>Any <code>SELECT</code> as a tree of σ, π, ⋈ and γ boxes, read without running it. Click a box to find its text in the query.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-activity"/></svg></span><h4>Streaming results</h4><p>Rows render as the driver yields them, in a virtualized grid that scrolls smoothly through thousands of rows.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-chart-column"/></svg></span><h4>Quick charts</h4><p>Plot a result as bars or lines: pick the labels and up to five value columns, summed, counted or averaged.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-braces"/></svg></span><h4>Cell and JSON viewers</h4><p>A cell editor for large values (JSON, XML, HTML or text), and a JSON view of the row. PostgreSQL arrays and ClickHouse maps and tuples read as JSON too.</p></article>
+        <h3 class="eyebrow feature-group">Schema</h3>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-folder-tree"/></svg></span><h4>Schema explorer</h4><p>Tables, views, columns, indexes, constraints, triggers and functions, with type and key icons, instant search, schema filters and a row count that needs no tab.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-network"/></svg></span><h4>ER diagrams and compare</h4><p>Every table and key of a schema in a diagram you can pan, zoom and search, and a compare with another schema that writes the sync script.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-table-properties"/></svg></span><h4>Structure editor</h4><p>Edit columns, indexes, foreign keys and checks, or design a new table. The exact SQL shows as you go, in a script your engine can apply safely.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-wrench"/></svg></span><h4>Schema changes</h4><p>Rename, truncate and drop from the tree. Each dialog shows the exact SQL for your engine, with Cascade on PostgreSQL.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-gauge"/></svg></span><h4>System views</h4><p>Activity, blocking, sessions and running queries, or a table's statistics, index usage, parts and merges, each in a tab you can tweak.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-hard-drive-download"/></svg></span><h4>Table backups</h4><p>Structure and rows to a <code>.sql</code> file. The server writes every value as a literal, so dates, JSON and binary survive the round trip.</p></article>
+        <h3 class="eyebrow feature-group">Data</h3>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-square-pen"/></svg></span><h4>Edit data in the grid</h4><p>In a table, or a query's results from one: staged edits, deletes and new rows with undo, paste and foreign-key jumps, checkboxes for booleans and pickers for enums.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-file-up"/></svg></span><h4>CSV, JSON and SQL import</h4><p>Delimited files and JSON, arrays or JSON Lines, with a preview, column mapping and inferred types, or a <code>.sql</code> script run statement by statement.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-file-down"/></svg></span><h4>One-click export</h4><p>Text, CSV, JSON, Markdown or SQL <code>INSERT</code> written for your engine, for all or the selected rows, to the clipboard or a file.</p></article>
+        <h3 class="eyebrow feature-group">Connect</h3>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-plug"/></svg></span><h4>Connection manager</h4><p>Folders, tab colors, read-only mode, and a database list fetched from the server or every database under one connection, plus SQL Server named instances and Turso tokens.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-key-round"/></svg></span><h4>SSH tunnel</h4><p>Reach a database only its bastion can see, with a key, a password or ssh-agent, and host keys checked against <code>known_hosts</code>.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-puzzle"/></svg></span><h4>SQLite extensions</h4><p>Load extensions such as cr-sqlite into a connection each time it opens. Their functions complete and show on hover, and Test says why a file didn't load.</p></article>
+        <h3 class="eyebrow feature-group">Every day</h3>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-bookmark"/></svg></span><h4>Saved queries and history</h4><p>Save and reuse queries with unsaved-change tracking, plus per-connection history with status and duration, filterable to failed runs.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-folder-git-2"/></svg></span><h4>Shared query folders</h4><p>Link a folder of <code>.sql</code> files, such as a Git repo's, and its queries list beside your own. BarSQL writes the files; Git shares them.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-shield-check"/></svg></span><h4>Safety nets</h4><p>Ask before changes on production connections, a check before an <code>UPDATE</code> or <code>DELETE</code> without <code>WHERE</code>, and read-only mode the server enforces too, where it can.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-keyboard"/></svg></span><h4>Keyboard-first</h4><p>Quick Search jumps to tabs, tables, saved queries and connections, and the command palette runs any command, with its shortcut. Shortcuts are remappable.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-languages"/></svg></span><h4>Instant and polished</h4><p>21 themes, from VS Code and Catppuccin to Dracula and Nord, or your own, following the system if you like. English, Deutsch, Български and Español, no animations in the way, and your window restored where you left it.</p></article>
+        <article class="feature"><span class="chip"><svg class="icon" aria-hidden="true"><use href="icons.svg#i-refresh-cw"/></svg></span><h4>Updates itself</h4><p>A new release shows up with its notes. One click downloads it, checks its SHA-256 and restarts into it.</p></article>
       </div>
     </div>
   </section>
