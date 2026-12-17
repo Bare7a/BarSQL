@@ -256,7 +256,7 @@
     "moveQueryTo": "Verschieben nach",
     "filterSchemas": "Schemas und Tabellen filtern…",
     "schemasFiltered": "Der Filter blendet alle Schemas aus",
-    "tablesFiltered": "Der Filter blendet alle Tabellen dieses Schemas aus"
+    "tablesFiltered": "Der Filter blendet alle Tabellen aus"
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",

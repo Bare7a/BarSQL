@@ -183,7 +183,7 @@ pub fn open(
         let include = input(&filter.include, r"^test.*|-\d$", cx);
         let exclude = input(&filter.exclude, r"^pg_|_old$", cx);
         let tables_include = input(&filter.tables_include, r"^app_|^users$", cx);
-        let tables_exclude = input(&filter.tables_exclude, r"^sqlite_|_backup$", cx);
+        let tables_exclude = input(&filter.tables_exclude, r"^tmp_|_backup$", cx);
         let watch = |cx: &mut Context<SchemaFilterForm>,
                      input: &Entity<InputState>,
                      set: fn(&mut SchemaFilterForm, Option<String>)| {

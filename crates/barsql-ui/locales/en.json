@@ -271,7 +271,7 @@
     "moveQueryTo": "Move to",
     "filterSchemas": "Filter schemas and tables…",
     "schemasFiltered": "The filter hides every schema",
-    "tablesFiltered": "The filter hides every table in this schema"
+    "tablesFiltered": "The filter hides every table"
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",

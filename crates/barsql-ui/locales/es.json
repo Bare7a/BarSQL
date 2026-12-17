@@ -256,7 +256,7 @@
     "moveQueryTo": "Mover a",
     "filterSchemas": "Filtrar esquemas y tablas…",
     "schemasFiltered": "El filtro oculta todos los esquemas",
-    "tablesFiltered": "El filtro oculta todas las tablas de este esquema"
+    "tablesFiltered": "El filtro oculta todas las tablas"
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",

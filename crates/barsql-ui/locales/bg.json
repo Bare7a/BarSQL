@@ -256,7 +256,7 @@
     "moveQueryTo": "Премести в",
     "filterSchemas": "Филтриране на схеми и таблици…",
     "schemasFiltered": "Филтърът скрива всички схеми",
-    "tablesFiltered": "Филтърът скрива всички таблици в тази схема"
+    "tablesFiltered": "Филтърът скрива всички таблици"
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",
@@ -912,10 +912,10 @@
   "schemaFilter": {
     "title": "Филтриране на схеми и таблици",
     "enabled": "Използвай филтъра",
-    "include": "Включи схеми (regex)",
-    "exclude": "Изключи схеми (regex)",
-    "tablesInclude": "Включи таблици (regex)",
-    "tablesExclude": "Изключи таблици (regex)",
+    "include": "Включване на схеми (regex)",
+    "exclude": "Изключване на схеми (regex)",
+    "tablesInclude": "Включване на таблици (regex)",
+    "tablesExclude": "Изключване на таблици (regex)",
     "hint": "Без значение от регистъра, съвпадение навсякъде в името. „Изключване“ има предимство.",
     "invalid": "Невалиден регулярен израз: {{error}}",
     "spaces": "Интервалите в началото или края се броят"
