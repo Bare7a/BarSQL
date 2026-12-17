@@ -20,7 +20,7 @@ pub struct UrlParts {
 pub fn parse_connection_url(text: &str) -> Option<UrlParts> {
     let text = text.trim();
     let text = text.strip_prefix("jdbc:").unwrap_or(text);
-    let (scheme, rest) = text.split_once("://")?;
+    let Some((scheme, rest)) = text.split_once("://") else { return ado(text) };
     let scheme = scheme.to_ascii_lowercase();
     let driver = match scheme.as_str() {
         "postgres" | "postgresql" => DriverType::Postgres,
@@ -75,7 +75,7 @@ pub fn parse_connection_url(text: &str) -> Option<UrlParts> {
     parts.port = port.and_then(|port| port.parse().ok());
     let path = decode(path.trim_end_matches('/'));
     parts.database = (!path.is_empty()).then(|| path.clone());
-    let params: Vec<_> = params(query).into_iter().chain(jdbc_params(jdbc)).collect();
+    let params: Vec<_> = params(query).into_iter().chain(key_values(jdbc, &[('{', '}')])).collect();
     parts.ssl_mode = tls(&params, sql_server, scheme == "mariadb").map(Into::into);
     for (key, value) in params {
         match key.to_ascii_lowercase().as_str() {
@@ -97,6 +97,54 @@ pub fn parse_connection_url(text: &str) -> Option<UrlParts> {
         parts.instance = None;
     }
     Some(parts)
+}
+
+// ADO.NET's `Key=value;` strings, as SQL Server's, Npgsql's and MySQL Connector/NET's tools write them.
+fn ado(text: &str) -> Option<UrlParts> {
+    let params: Vec<_> = key_values(text, &[('"', '"'), ('\'', '\''), ('{', '}')])
+        .into_iter()
+        .map(|(key, value)| (key.to_ascii_lowercase().replace(' ', ""), value))
+        .collect();
+    let get =
+        |keys: &[&str]| params.iter().find(|(key, _)| keys.contains(&key.as_str())).map(|(_, value)| value.clone());
+    // libpq's `host=a port=b` would be one long host, password included.
+    let server = get(&["server", "host", "datasource", "address", "addr", "networkaddress"])
+        .filter(|server| !server.contains('='))?;
+    let has = |keys: &[&str]| params.iter().any(|(key, _)| keys.contains(&key.as_str()));
+    let port = get(&["port"]).and_then(|port| port.trim().parse().ok());
+    // A usual port or SQL Server's own syntax says more than the login keys, which the engines share.
+    let sql_server_syntax = server.starts_with("tcp:")
+        || server.contains([',', '\\'])
+        || has(&["encrypt", "trustservercertificate", "initialcatalog", "multipleactiveresultsets"]);
+    let driver = match port {
+        Some(5432) => DriverType::Postgres,
+        Some(3306) => DriverType::MySql,
+        _ if has(&["host", "username"]) => DriverType::Postgres,
+        _ if has(&["port", "sslmode"]) => DriverType::MySql,
+        _ if has(&["uid", "pwd"]) && !sql_server_syntax => DriverType::MySql,
+        _ => DriverType::SqlServer,
+    };
+    let sql_server = driver == DriverType::SqlServer;
+    let server = server.strip_prefix("tcp:").unwrap_or(&server);
+    let (server, port) = match server.rsplit_once(',') {
+        Some((host, port)) if sql_server => (host, port.trim().parse().ok()),
+        _ => (server, port),
+    };
+    let (host, instance) = match server.split_once('\\') {
+        Some((host, instance)) if sql_server => (host, Some(instance.to_string()).filter(|i| !i.is_empty())),
+        _ => (server, None),
+    };
+    Some(UrlParts {
+        driver,
+        host: Some(host.trim().to_string()).filter(|host| !host.is_empty()),
+        instance: instance.filter(|_| port.is_none()).or(get(&["instancename"])),
+        port,
+        database: get(&["database", "initialcatalog"]),
+        username: get(&["userid", "uid", "username", "user"]),
+        password: get(&["password", "pwd"]),
+        ssl_mode: tls(&params, sql_server, false).map(Into::into),
+        ..Default::default()
+    })
 }
 
 // A named mode wins. An on/off switch means a checked certificate, as its drivers default, unless the URL says
@@ -290,7 +338,7 @@ fn tls_mode(mode: &str) -> Option<&'static str> {
     match mode {
         "disable" | "disabled" | "allow" | "prefer" | "preferred" => Some("disable"),
         "require" | "required" | "no-verify" | "trust" => Some("require"),
-        "verify-ca" | "verify-full" | "verify-identity" => Some("verify-full"),
+        "verify-ca" | "verify-full" | "verify-identity" | "verifyca" | "verifyfull" => Some("verify-full"),
         "strict" => Some("strict"),
         _ => None,
     }
@@ -308,33 +356,36 @@ fn params(query: &str) -> Vec<(String, String)> {
     query.split('&').filter_map(|pair| pair.split_once('=')).map(|(key, value)| (decode(key), decode(value))).collect()
 }
 
-// `key={a;b}` quotes a value holding semicolons, with `}}` for a brace.
-fn jdbc_params(tail: &str) -> Vec<(String, String)> {
+// JDBC's `{a;b}` and ADO.NET's `"a;b"` quote a value holding semicolons, with `}}` or `""` for the mark itself.
+fn key_values(text: &str, quotes: &[(char, char)]) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
-    let mut rest = tail;
+    let mut rest = text;
     while let Some((key, after)) = rest.split_once('=') {
         let key = key.rsplit(';').next().unwrap_or(key).trim().to_string();
         let after = after.trim_start();
-        let Some(quoted) = after.strip_prefix('{') else {
+        let quoted = quotes.iter().find_map(|&(open, close)| quoted(after.strip_prefix(open)?, close));
+        let (value, next) = quoted.unwrap_or_else(|| {
             let (value, next) = after.split_once(';').unwrap_or((after, ""));
-            pairs.push((key, value.trim().to_string()));
-            rest = next;
-            continue;
-        };
-        let mut value = String::new();
-        let mut chars = quoted.char_indices().peekable();
-        let mut end = quoted.len();
-        while let Some((at, c)) = chars.next() {
-            if c == '}' && chars.next_if(|&(_, next)| next == '}').is_none() {
-                end = at + 1;
-                break;
-            }
-            value.push(c);
-        }
+            (value.trim().to_string(), next)
+        });
         pairs.push((key, value));
-        rest = quoted[end..].split_once(';').map_or("", |(_, next)| next);
+        rest = next;
     }
     pairs
+}
+
+// None unless the quote closes right before a semicolon or the end.
+fn quoted(text: &str, close: char) -> Option<(String, &str)> {
+    let mut value = String::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        if c == close && chars.next_if(|&(_, next)| next == close).is_none() {
+            let after = text[at + c.len_utf8()..].trim_start();
+            return after.strip_prefix(';').or(after.is_empty().then_some("")).map(|next| (value, next));
+        }
+        value.push(c);
+    }
+    None
 }
 
 fn decode(text: &str) -> String {
@@ -420,7 +471,80 @@ mod tests {
             Some("C:/data/app.db")
         );
         assert_eq!(parse_connection_url("https://example.com"), None);
+        assert_eq!(parse_connection_url("Name=a;b"), None);
+        assert_eq!(parse_connection_url("host=db port=5432 user=me password=x"), None);
+        assert_eq!(parse_connection_url("host='db' port='5432' user='me' password='x'"), None);
         assert_eq!(parse_connection_url("not a url"), None);
+    }
+
+    #[test]
+    fn ado_net_strings() {
+        let ms = parse_connection_url(
+            "Server=127.0.0.1,1433;Database=MY_DB;User Id=sa;Password=Faaahh;Encrypt=True;TrustServerCertificate=True;",
+        )
+        .unwrap();
+        assert_eq!(ms.driver, DriverType::SqlServer);
+        assert_eq!(
+            (ms.host.as_deref(), ms.port, ms.database.as_deref()),
+            (Some("127.0.0.1"), Some(1433), Some("MY_DB"))
+        );
+        assert_eq!((ms.username.as_deref(), ms.password.as_deref()), (Some("sa"), Some("Faaahh")));
+        assert_eq!(ms.ssl_mode.as_deref(), Some("require"));
+        let inst =
+            parse_connection_url(r"Data Source=tcp:db01\SQLEXPRESS;Initial Catalog=shop;Integrated Security=True")
+                .unwrap();
+        assert_eq!(
+            (inst.host.as_deref(), inst.instance.as_deref(), inst.database.as_deref()),
+            (Some("db01"), Some("SQLEXPRESS"), Some("shop"))
+        );
+        let pg =
+            parse_connection_url("Host=localhost;Port=5432;Database=d;Username=postgres;Password=x;SSL Mode=Require")
+                .unwrap();
+        assert_eq!(
+            (pg.driver, pg.port, pg.username.as_deref(), pg.ssl_mode.as_deref()),
+            (DriverType::Postgres, Some(5432), Some("postgres"), Some("require"))
+        );
+        let my = parse_connection_url("Server=db;Port=3306;Database=d;Uid=root;Pwd=x;").unwrap();
+        assert_eq!((my.driver, my.port, my.password.as_deref()), (DriverType::MySql, Some(3306), Some("x")));
+    }
+
+    #[test]
+    fn ado_net_engines_are_told_apart() {
+        let cases = [
+            ("Server=db;Port=5432;Database=d;User Id=postgres;Password=x", DriverType::Postgres),
+            ("Host=db;Port=3306;Database=d;User=root;Password=x", DriverType::MySql),
+            ("Server=db;Port=3306;Database=d;Username=root;Password=x", DriverType::MySql),
+            ("Server=db;Database=d;User Id=root;Password=x;SslMode=Required", DriverType::MySql),
+            ("Server=db;Database=d;Uid=root;Pwd=x", DriverType::MySql),
+            ("Server=db,1433;Database=d;Uid=sa;Pwd=x", DriverType::SqlServer),
+            (r"Server=db\SQLEXPRESS;Database=d;Uid=sa;Pwd=x", DriverType::SqlServer),
+            ("Server=tcp:db;Database=d;Uid=sa;Pwd=x", DriverType::SqlServer),
+            ("Server=db;Database=d;Uid=sa;Pwd=x;TrustServerCertificate=True", DriverType::SqlServer),
+        ];
+        for (text, driver) in cases {
+            let parts = parse_connection_url(text).unwrap();
+            assert_eq!((parts.driver, parts.host.as_deref()), (driver, Some("db")), "{text}");
+        }
+    }
+
+    #[test]
+    fn ado_net_quotes_hold_semicolons() {
+        let cases = [
+            (r#""p;w=1""#, "p;w=1"),
+            ("'p;w'", "p;w"),
+            (r#""a""b""#, r#"a"b"#),
+            ("{p;w}", "p;w"),
+            ("it's'", "it's'"),
+            ("{ab", "{ab"),
+        ];
+        for (written, password) in cases {
+            let parts = parse_connection_url(&format!("Server=db;Password={written};Database=d")).unwrap();
+            assert_eq!(
+                (parts.password.as_deref(), parts.database.as_deref()),
+                (Some(password), Some("d")),
+                "{written}"
+            );
+        }
     }
 
     #[test]
@@ -451,6 +575,8 @@ mod tests {
             ("clickhouse://h/db?secure=true&skip_verify=true", Some("require")),
             ("jdbc:clickhouse://h/db?ssl=true&sslmode=strict", Some("verify-full")),
             ("jdbc:clickhouse://h/db?ssl=true&sslmode=none", Some("require")),
+            ("Host=h;SSL Mode=VerifyFull", Some("verify-full")),
+            ("Server=h;Port=3306;SslMode=VerifyCA", Some("verify-full")),
         ];
         for (url, expected) in cases {
             assert_eq!(mode(url).as_deref(), expected, "{url}");

@@ -1010,7 +1010,9 @@ impl ConnectionForm {
             .flex_1()
             .gap(rems(0.615))
             .child(
-                form::icon_button("conn-paste-url", Icon::new(Lucide::ClipboardPaste), t(cx, "connection.pasteUrl"))
+                Button::new("conn-paste-url")
+                    .large_with_icon(Lucide::ClipboardPaste, t(cx, "connection.pasteUrlLabel"))
+                    .tooltip(t(cx, "connection.pasteUrl"))
                     .debug_selector(|| "conn-paste-url".into())
                     .on_click(cx.listener(|form, _, window, cx| form.paste_url(window, cx))),
             )
@@ -1556,7 +1558,7 @@ mod tests {
         }
         assert_eq!(driver(&form, cx), DriverType::Postgres);
         let toasts = cx.update(|_, cx| crate::toast::messages(cx));
-        let said = "The clipboard doesn't hold a connection URL BarSQL can read";
+        let said = "The clipboard doesn't hold a connection URL or string BarSQL can read";
         assert!(toasts.iter().any(|(_, text)| text == said), "{toasts:?}");
         assert_eq!(error(&form, cx), None, "nothing inline");
     }
@@ -1666,6 +1668,7 @@ mod tests {
         assert!(paste.left() >= name.left() - gpui_kit::px(0.5), "{paste:?} vs {name:?}");
         assert!(save.right() <= close.right() + gpui_kit::px(0.5), "{save:?} vs {close:?}");
         assert_eq!(paste.size.height, save.size.height, "as tall as the buttons beside it");
+        assert_eq!(paste.top(), save.top(), "on one row");
     }
 
     #[gpui_kit::test]
