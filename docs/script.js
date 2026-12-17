@@ -80,12 +80,27 @@ async function pointDownloadAtVisitor() {
   }
 }
 
-// The hero's screenshot swaps in the demo video on click, so none of it loads before. Each chip below starts it at
-// its chapter, at the time the video's recording wrote down.
+// The hero's screenshot swaps in the demo video on click, so none of it loads before. Each chapter under it starts it
+// at the time the video's recording wrote down, and fills up as it plays.
 function setUpDemo() {
   const button = document.getElementById("demo");
   if (!button) return;
+  const chapters = [...document.querySelectorAll(".chapter[data-chapter]")];
+  const startOf = (chapter) => Number(chapter.dataset.t) || 0;
   let video = null;
+
+  // A chapter lasts until the next one starts.
+  const showProgress = () => {
+    const now = video.currentTime;
+    chapters.forEach((chapter, index) => {
+      const from = startOf(chapter);
+      const to = index + 1 < chapters.length ? startOf(chapters[index + 1]) : video.duration;
+      const playing = now >= from && now < to;
+      chapter.style.setProperty("--played", playing ? (now - from) / (to - from) : Number(now >= to));
+      if (playing) chapter.setAttribute("aria-current", "true");
+      else chapter.removeAttribute("aria-current");
+    });
+  };
 
   const start = (at) => {
     if (!video) {
@@ -98,6 +113,8 @@ function setUpDemo() {
       video.controls = true;
       video.playsInline = true;
       video.setAttribute("aria-label", "BarSQL demo video");
+      video.addEventListener("timeupdate", showProgress);
+      video.addEventListener("seeking", showProgress);
       button.replaceWith(video);
     }
     const play = () => {
@@ -110,21 +127,18 @@ function setUpDemo() {
   };
 
   button.addEventListener("click", () => start(0));
-  const chips = [...document.querySelectorAll(".chapter[data-chapter]")];
-  for (const chip of chips) {
-    chip.addEventListener("click", () => start(Number(chip.dataset.t) || 0));
+  for (const chapter of chapters) {
+    chapter.addEventListener("click", () => start(startOf(chapter)));
   }
   fetch("demo-chapters.json")
     .then((response) => (response.ok ? response.json() : []))
-    .then((chapters) => {
-      for (const { id, t } of chapters) {
-        const chip = chips.find((chip) => chip.dataset.chapter === id);
-        if (!chip) continue;
-        chip.dataset.t = t;
-        const time = document.createElement("span");
-        time.className = "chapter-time";
-        time.textContent = `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
-        chip.append(time);
+    .then((times) => {
+      for (const { id, t } of times) {
+        const chapter = chapters.find((chapter) => chapter.dataset.chapter === id);
+        if (!chapter) continue;
+        chapter.dataset.t = t;
+        chapter.querySelector(".chapter-time").textContent =
+          `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
       }
     })
     .catch(() => {});
