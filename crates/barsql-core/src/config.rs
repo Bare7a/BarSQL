@@ -163,7 +163,7 @@ pub struct ConnectionConfig {
     pub extra: Map<String, Value>,
 }
 
-// Case-insensitive regexes for the schemas the tree lists; exclude wins.
+// Case-insensitive regexes for the schemas and tables the tree lists; exclude wins.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SchemaFilter {
@@ -173,6 +173,10 @@ pub struct SchemaFilter {
     pub include: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub exclude: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tables_include: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tables_exclude: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -183,7 +187,7 @@ impl SchemaFilter {
     }
 
     fn normalize(&mut self) {
-        for text in [&mut self.include, &mut self.exclude] {
+        for text in [&mut self.include, &mut self.exclude, &mut self.tables_include, &mut self.tables_exclude] {
             if text.trim().is_empty() {
                 text.clear();
             }
@@ -193,8 +197,13 @@ impl SchemaFilter {
     // A pattern that doesn't compile keeps everything; the dialog won't switch one on.
     pub fn matcher(&self) -> SchemaMatcher {
         let compiled = |text: &str| if self.enabled { pattern(text).ok().flatten() } else { None };
-        let (include, exclude) = (compiled(&self.include), compiled(&self.exclude));
-        SchemaMatcher { filter: Some(self.clone()), include, exclude }
+        SchemaMatcher {
+            filter: Some(self.clone()),
+            include: compiled(&self.include),
+            exclude: compiled(&self.exclude),
+            tables_include: compiled(&self.tables_include),
+            tables_exclude: compiled(&self.tables_exclude),
+        }
     }
 
     // The last line of the regex crate's message, which draws the pattern above it.
@@ -217,6 +226,8 @@ pub struct SchemaMatcher {
     filter: Option<SchemaFilter>,
     include: Option<Regex>,
     exclude: Option<Regex>,
+    tables_include: Option<Regex>,
+    tables_exclude: Option<Regex>,
 }
 
 impl SchemaMatcher {
@@ -232,6 +243,11 @@ impl SchemaMatcher {
     pub fn keeps(&self, name: &str) -> bool {
         self.include.as_ref().is_none_or(|r| r.is_match(name))
             && self.exclude.as_ref().is_none_or(|r| !r.is_match(name))
+    }
+
+    pub fn keeps_table(&self, name: &str) -> bool {
+        self.tables_include.as_ref().is_none_or(|r| r.is_match(name))
+            && self.tables_exclude.as_ref().is_none_or(|r| !r.is_match(name))
     }
 }
 
@@ -946,6 +962,27 @@ mod tests {
         assert!(matcher(true, "  ", "^pg_").keeps("public"));
         assert!(!matcher(true, "", "^pg_").keeps("PG_toast"));
         assert!(matcher(false, "^app", "^pg_").keeps("pg_toast"));
+    }
+
+    #[test]
+    fn table_patterns_filter_tables_apart_from_schemas() {
+        let filter = SchemaFilter {
+            enabled: true,
+            tables_include: "^app_".into(),
+            tables_exclude: "_old$".into(),
+            ..Default::default()
+        }
+        .matcher();
+        assert!(filter.keeps("main"), "schemas are untouched");
+        assert!(filter.keeps_table("App_users"));
+        assert!(!filter.keeps_table("app_users_old"));
+        assert!(!filter.keeps_table("sqlite_sequence"));
+        let off = SchemaFilter { tables_exclude: "^x".into(), ..Default::default() }.matcher();
+        assert!(off.keeps_table("x1"), "a filter that is off ignores its patterns");
+        let json = r#"{"driver":"postgres","schemaFilter":{"enabled":true,"tablesInclude":"^a"}}"#;
+        let cfg: ConnectionConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.schema_filter.tables_include, "^a");
+        assert!(serde_json::to_string(&cfg).unwrap().contains("tablesInclude"));
     }
 
     #[test]

@@ -254,8 +254,9 @@
     "openFolder": "Abrir carpeta",
     "removeFromConnection": "Quitar de esta conexión",
     "moveQueryTo": "Mover a",
-    "filterSchemas": "Filtrar esquemas…",
-    "schemasFiltered": "El filtro oculta todos los esquemas"
+    "filterSchemas": "Filtrar esquemas y tablas…",
+    "schemasFiltered": "El filtro oculta todos los esquemas",
+    "tablesFiltered": "El filtro oculta todas las tablas"
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",
@@ -919,10 +920,12 @@
     "deleteSharedDescription": "¿Eliminar {{file}} del disco? Las pestañas del editor vinculadas siguen abiertas, pero dejan de sincronizarse."
   },
   "schemaFilter": {
-    "title": "Filtrar esquemas",
+    "title": "Filtrar esquemas y tablas",
     "enabled": "Usar el filtro",
-    "include": "Incluir (regex)",
-    "exclude": "Excluir (regex)",
+    "include": "Incluir esquemas (regex)",
+    "exclude": "Excluir esquemas (regex)",
+    "tablesInclude": "Incluir tablas (regex)",
+    "tablesExclude": "Excluir tablas (regex)",
     "hint": "Sin distinguir mayúsculas, coincide en cualquier parte del nombre. Excluir tiene prioridad.",
     "invalid": "Regex no válida: {{error}}",
     "spaces": "Los espacios al principio o al final cuentan"

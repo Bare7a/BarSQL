@@ -323,6 +323,31 @@ fn only_a_filter_that_empties_the_tree_says_so(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_table_filter_hides_tables_inside_a_schema_the_filter_keeps(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let id = env.connection.id.clone();
+    env.runtime.block_on(env.bar.execute_query(&id, "CREATE TABLE others (id INTEGER)")).unwrap();
+    let (tree, cx) = open(&env, cx);
+    connect(&tree, cx);
+    assert!(has(&tree, "t:main.things")(cx) && has(&tree, "t:main.others")(cx));
+    let with = |include: &str, exclude: &str| ConnectionConfig {
+        schema_filter: SchemaFilter {
+            enabled: true,
+            tables_include: include.into(),
+            tables_exclude: exclude.into(),
+            ..Default::default()
+        },
+        ..env.connection.clone()
+    };
+    tree.update(cx, |tree, cx| tree.set_connection(Some(with("", "^others$")), cx));
+    let rows = ids(&tree, cx);
+    assert!(rows.contains(&"t:main.things".into()) && !rows.contains(&"t:main.others".into()), "{rows:?}");
+    tree.update(cx, |tree, cx| tree.set_connection(Some(with("^zzz$", "")), cx));
+    let rows = ids(&tree, cx);
+    assert!(rows.contains(&"s:main".into()) && !rows.iter().any(|id| id.starts_with("t:")), "{rows:?}");
+}
+
+#[gpui_kit::test]
 fn a_closed_row_leaves_the_saved_expansion_and_reads_back_at_once(cx: &mut TestAppContext) {
     let env = Env::new(cx);
     let (tree, cx) = open(&env, cx);

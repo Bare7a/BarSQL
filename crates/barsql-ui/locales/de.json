@@ -254,8 +254,9 @@
     "openFolder": "Ordner öffnen",
     "removeFromConnection": "Aus dieser Verbindung entfernen",
     "moveQueryTo": "Verschieben nach",
-    "filterSchemas": "Schemas filtern…",
-    "schemasFiltered": "Der Filter blendet alle Schemas aus"
+    "filterSchemas": "Schemas und Tabellen filtern…",
+    "schemasFiltered": "Der Filter blendet alle Schemas aus",
+    "tablesFiltered": "Der Filter blendet alle Tabellen aus"
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",
@@ -910,10 +911,12 @@
     "deleteSharedDescription": "{{file}} von der Festplatte löschen? Verknüpfte Editor-Tabs bleiben offen, sind aber nicht mehr synchronisiert."
   },
   "schemaFilter": {
-    "title": "Schemas filtern",
+    "title": "Schemas und Tabellen filtern",
     "enabled": "Filter verwenden",
-    "include": "Einschließen (Regex)",
-    "exclude": "Ausschließen (Regex)",
+    "include": "Schemas einschließen (Regex)",
+    "exclude": "Schemas ausschließen (Regex)",
+    "tablesInclude": "Tabellen einschließen (Regex)",
+    "tablesExclude": "Tabellen ausschließen (Regex)",
     "hint": "Ohne Beachtung der Groß-/Kleinschreibung, Treffer irgendwo im Namen. Ausschließen hat Vorrang.",
     "invalid": "Kein gültiger Regex: {{error}}",
     "spaces": "Leerzeichen am Anfang oder Ende zählen mit"
