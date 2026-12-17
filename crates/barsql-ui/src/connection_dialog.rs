@@ -1558,7 +1558,7 @@ mod tests {
         }
         assert_eq!(driver(&form, cx), DriverType::Postgres);
         let toasts = cx.update(|_, cx| crate::toast::messages(cx));
-        let said = "The clipboard doesn't hold a connection URL BarSQL can read";
+        let said = "The clipboard doesn't hold a connection URL or string BarSQL can read";
         assert!(toasts.iter().any(|(_, text)| text == said), "{toasts:?}");
         assert_eq!(error(&form, cx), None, "nothing inline");
     }
@@ -1668,6 +1668,7 @@ mod tests {
         assert!(paste.left() >= name.left() - gpui_kit::px(0.5), "{paste:?} vs {name:?}");
         assert!(save.right() <= close.right() + gpui_kit::px(0.5), "{save:?} vs {close:?}");
         assert_eq!(paste.size.height, save.size.height, "as tall as the buttons beside it");
+        assert_eq!(paste.top(), save.top(), "on one row");
     }
 
     #[gpui_kit::test]
