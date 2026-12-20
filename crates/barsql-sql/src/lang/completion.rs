@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
-use barsql_core::{DriverType, FunctionKind};
+use barsql_core::{DriverType, FunctionKind, SqlDialect};
 
 use super::catalog::{Catalog, TableBinding};
 use super::context::{Clause, CursorSlot, SqlCursor, StatementShape, analyze_cursor};
@@ -65,6 +65,7 @@ fn function_detail(ctx: &CompletionContext, doc: &FunctionDoc) -> String {
         FunctionKind::Aggregate => &labels.aggregate_function,
         FunctionKind::Window => &labels.window_function,
         FunctionKind::Table => &labels.table_function,
+        FunctionKind::Procedure => &labels.procedure,
     };
     let mut parts = vec![kind.clone()];
     if let Some((_, returns)) = doc.signatures.first().filter(|(_, r)| !r.is_empty()) {
@@ -124,6 +125,46 @@ fn function_items(ctx: &CompletionContext, prefix: &str, kinds: KindMask, typing
     matches.into_iter().map(|m| function_item(ctx, m, typing)).collect()
 }
 
+// What CALL or EXEC can run, then the schemas to qualify a name with. T-SQL's EXEC takes no parentheses.
+fn routine_items(ctx: &CompletionContext, schema: Option<&str>, prefix: &str, typing: &Typing) -> Vec<CompletionItem> {
+    let driver = ctx.driver();
+    let tsql = driver.dialect() == Some(SqlDialect::TSql);
+    let functions = &ctx.catalog.functions;
+    let found = match schema {
+        Some(schema) => functions.matches_in(schema, prefix, KindMask::PROCEDURE, MAX_FUNCTIONS),
+        None => functions.matches(prefix, KindMask::PROCEDURE, MAX_FUNCTIONS),
+    };
+    let mut items: Vec<CompletionItem> = found
+        .into_iter()
+        .map(|(tier, score, doc)| {
+            let mut name = if doc.builtin { doc.name.clone() } else { format_sql_identifier(&doc.name, driver) };
+            if schema.is_none() && doc.qualified_only {
+                name = format!("{}.{name}", format_sql_identifier(&doc.schema, driver));
+            }
+            let (insert_text, snippet) = match doc.call {
+                _ if tsql || typing.paren_follows => (name, false),
+                CallForm::Args => (format!("{}($0)", snippet_escape(&name)), true),
+                CallForm::Empty | CallForm::NoParens => (format!("{name}()"), false),
+            };
+            let args = doc.signatures.first().map(|(args, _)| args.as_str()).filter(|a| !a.is_empty());
+            CompletionItem {
+                sort_text: rank(tier, score, &doc.name),
+                detail: Some(function_detail(ctx, &doc)),
+                label_detail: args.map(|a| if tsql { format!(" {a}") } else { format!("({a})") }),
+                label: doc.name,
+                kind: ItemKind::Procedure,
+                insert_text,
+                snippet,
+                filter_text: None,
+            }
+        })
+        .collect();
+    if schema.is_none() {
+        items.extend(suggest_schemas(ctx, prefix));
+    }
+    items
+}
+
 // Lets the editor load just the columns this completion can show. Without a catalog, a dot qualifier
 // only resolves through the query's own bindings.
 pub fn bindings_needing_columns(before: &str, parsed: &ParsedQuery, catalog: Option<&Catalog>) -> Vec<TableBinding> {
@@ -150,7 +191,7 @@ pub fn bindings_needing_columns(before: &str, parsed: &ParsedQuery, catalog: Opt
     let bindings = || parsed.bindings.values().filter(|b| !is_virtual(&b.table)).cloned().collect::<Vec<_>>();
 
     match &cursor.slot {
-        CursorSlot::None | CursorSlot::Table { .. } | CursorSlot::Limit { .. } => {}
+        CursorSlot::None | CursorSlot::Table { .. } | CursorSlot::Limit { .. } | CursorSlot::Routine { .. } => {}
         CursorSlot::Dot { segments, .. } => {
             if !is_virtual(&segments[0]) {
                 match catalog {
@@ -397,6 +438,7 @@ fn completion_items(
         CursorSlot::General { prefix, in_filter, expects_expr, .. } => {
             general_items(ctx, prefix, *in_filter, *expects_expr, shape, parsed, typing)
         }
+        CursorSlot::Routine { schema, prefix, .. } => routine_items(ctx, schema.as_deref(), prefix, typing),
     }
 }
 

@@ -178,6 +178,51 @@ fn lone_transaction_statements_drive_the_tab_transaction(cx: &mut TestAppContext
     assert_eq!(count.rows[0][0], barsql_core::Value::Int(3000), "the rollback kept every row");
 }
 
+fn listed(env: &Env, table: &str, cx: &mut VisualTestContext) -> bool {
+    let id = env.connection.id.clone();
+    cx.update(|_, cx| {
+        schema::get(cx, &id).and_then(|data| data.tables("main")).is_some_and(|t| t.iter().any(|t| t.name == table))
+    })
+}
+
+fn run(tab: &Entity<QueryTab>, sql: &str, cx: &mut VisualTestContext) {
+    set_text(tab, sql, cx);
+    tab.update_in(cx, |tab, window, cx| tab.run_all(window, cx));
+    settle(cx, idle(tab));
+}
+
+// A table made in a tab shows in the schema without a Refresh.
+#[gpui_kit::test]
+fn a_runs_ddl_loads_the_schema_again(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (tab, cx) = open(&env, cx, "");
+    settle(cx, |cx| listed(&env, "things", cx));
+    run(&tab, "CREATE TABLE later (id INTEGER)", cx);
+    settle(cx, |cx| listed(&env, "later", cx));
+}
+
+// SQLite rolls DDL back with its transaction, so the schema loads again once the transaction commits.
+#[gpui_kit::test]
+fn ddl_in_a_transaction_waits_for_the_commit(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (tab, cx) = open(&env, cx, "");
+    settle(cx, |cx| listed(&env, "things", cx));
+    let pending = |cx: &mut VisualTestContext| cx.update(|_, cx| tab.read(cx).ddl_pending.len());
+    for (end, kept) in [("ROLLBACK", false), ("COMMIT", true)] {
+        run(&tab, "BEGIN;", cx);
+        settle(cx, |cx| cx.update(|_, cx| tab.read(cx).txn == TxnState::Active));
+        run(&tab, &format!("CREATE TABLE made_before_{end} (id INTEGER)"), cx);
+        assert_eq!(pending(cx), 1, "held until {end}");
+        run(&tab, end, cx);
+        settle(cx, |cx| cx.update(|_, cx| tab.read(cx).txn == TxnState::Idle));
+        assert_eq!(pending(cx), 0);
+        if kept {
+            settle(cx, |cx| listed(&env, "made_before_COMMIT", cx));
+        }
+    }
+    assert!(!listed(&env, "made_before_ROLLBACK", cx));
+}
+
 // A SQLite file stands in for another database: the move is the tab's connection id, its suggestions and its
 // results, and an open transaction keeps the tab where it is.
 #[gpui_kit::test]

@@ -298,6 +298,18 @@
   ],
   "functions": [
     {
+      "name": "count_orders",
+      "schema": "barsql_golden",
+      "kind": "procedure",
+      "signatures": [
+        {
+          "args": "@status varchar"
+        }
+      ],
+      "builtin": false,
+      "qualifiedOnly": true
+    },
+    {
       "name": "with_tax",
       "schema": "barsql_golden",
       "kind": "scalar",

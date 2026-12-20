@@ -83,7 +83,8 @@ pub struct CatalogGroups {
     pub indexes: bool,
     pub constraints: bool,
     pub triggers: bool,
-    pub routines: bool,
+    pub functions: bool,
+    pub procedures: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,7 +133,10 @@ pub struct Capabilities {
     pub structure: StructureEditing,
 }
 
-const ALL_GROUPS: CatalogGroups = CatalogGroups { indexes: true, constraints: true, triggers: true, routines: true };
+const ALL_GROUPS: CatalogGroups =
+    CatalogGroups { indexes: true, constraints: true, triggers: true, functions: true, procedures: true };
+// SQLite and libSQL store no routines.
+const FILE_GROUPS: CatalogGroups = CatalogGroups { functions: false, procedures: false, ..ALL_GROUPS };
 const NETWORK_TLS: &[&str] = &["disable", "require", "verify-full"];
 const ALL_ACTIONS: &[RefAction] =
     &[RefAction::NoAction, RefAction::Restrict, RefAction::Cascade, RefAction::SetNull, RefAction::SetDefault];
@@ -177,7 +181,7 @@ pub const SQLITE: Capabilities = Capabilities {
     server_cancel: CancelKind::Interrupt,
     multi_statement_requests: false,
     server_read_only: ServerReadOnly::QueryOnlyPragma,
-    catalog: ALL_GROUPS,
+    catalog: FILE_GROUPS,
     server_messages: false,
     max_rows_per_insert: None,
     structure: EDIT_ALL,
@@ -286,7 +290,7 @@ pub const TURSO: Capabilities = Capabilities {
     server_cancel: CancelKind::AbortRequest,
     multi_statement_requests: false,
     server_read_only: ServerReadOnly::None,
-    catalog: CatalogGroups { indexes: true, constraints: true, triggers: true, routines: false },
+    catalog: FILE_GROUPS,
     server_messages: false,
     max_rows_per_insert: None,
     structure: EDIT_ALL,
@@ -320,7 +324,7 @@ pub const CLICKHOUSE: Capabilities = Capabilities {
     server_cancel: CancelKind::KillQueryById,
     multi_statement_requests: false,
     server_read_only: ServerReadOnly::ReadonlySetting,
-    catalog: CatalogGroups { indexes: true, constraints: false, triggers: false, routines: true },
+    catalog: CatalogGroups { indexes: true, constraints: false, triggers: false, functions: true, procedures: false },
     server_messages: false,
     max_rows_per_insert: None,
     structure: StructureEditing {
@@ -403,7 +407,7 @@ pub const UNSUPPORTED: Capabilities = Capabilities {
     server_cancel: CancelKind::AbortRequest,
     multi_statement_requests: false,
     server_read_only: ServerReadOnly::None,
-    catalog: CatalogGroups { indexes: false, constraints: false, triggers: false, routines: false },
+    catalog: CatalogGroups { indexes: false, constraints: false, triggers: false, functions: false, procedures: false },
     server_messages: false,
     max_rows_per_insert: None,
     structure: StructureEditing {

@@ -25,9 +25,10 @@ pub struct SqlLabels {
     pub aggregate_function: String,
     pub window_function: String,
     pub table_function: String,
+    pub procedure: String,
 }
 
-const KEYS: [&str; 22] = [
+const KEYS: [&str; 23] = [
     "pk",
     "fk",
     "notNull",
@@ -50,9 +51,10 @@ const KEYS: [&str; 22] = [
     "aggregateFunction",
     "windowFunction",
     "tableFunction",
+    "procedure",
 ];
 
-const ENGLISH: [&str; 22] = [
+const ENGLISH: [&str; 23] = [
     "PK",
     "FK",
     "not null",
@@ -75,6 +77,7 @@ const ENGLISH: [&str; 22] = [
     "aggregate",
     "window function",
     "table function",
+    "procedure",
 ];
 
 impl Default for SqlLabels {
@@ -114,6 +117,7 @@ impl SqlLabels {
             aggregate_function: value(19),
             window_function: value(20),
             table_function: value(21),
+            procedure: value(22),
         }
     }
 }

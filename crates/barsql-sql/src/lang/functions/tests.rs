@@ -45,6 +45,37 @@ fn packs_are_sorted_unique_and_documented() {
 }
 
 #[test]
+fn a_schemas_matches_leave_the_others_and_the_built_ins_out() {
+    let functions = vec![
+        server("tidy", "billing", false, FunctionKind::Procedure),
+        server("tidy_up", "sales", false, FunctionKind::Procedure),
+        server("total", "billing", false, FunctionKind::Scalar),
+    ];
+    let catalog =
+        FunctionCatalog::with_server(&DriverType::SqlServer, FunctionList { functions, ..Default::default() });
+    let names = |schema: &str, prefix: &str, kinds| {
+        catalog.matches_in(schema, prefix, kinds, 10).into_iter().map(|(_, _, doc)| doc.name).collect::<Vec<_>>()
+    };
+    assert_eq!(names("BILLING", "t", KindMask::PROCEDURE), ["tidy"]);
+    assert_eq!(names("billing", "t", KindMask::SCALAR), ["total"]);
+    assert!(names("sys", "sp_", KindMask::PROCEDURE).is_empty(), "the pack's sp_ procedures have no schema");
+}
+
+// System procedures run with EXEC, so a mask for expressions or FROM never offers them.
+#[test]
+fn procedures_only_match_where_they_run() {
+    let tsql = FunctionCatalog::builtin(&DriverType::SqlServer);
+    let names = |kinds| tsql.matches("sp_", kinds, 100).into_iter().map(|(_, _, doc)| doc.name).collect::<Vec<_>>();
+    assert!(names(KindMask::PROCEDURE).contains(&"sp_who".to_string()));
+    assert!(names(KindMask::EXPR.with(KindMask::TABLE)).is_empty());
+    assert_eq!(
+        tsql.lookup(None, "SP_WHO").map(|doc| (doc.name, doc.kind)),
+        Some(("sp_who".into(), FunctionKind::Procedure))
+    );
+    assert!(FunctionCatalog::builtin(&DriverType::Postgres).matches("sp_", KindMask::PROCEDURE, 100).is_empty());
+}
+
+#[test]
 fn shared_functions_resolve_everywhere() {
     for driver in DriverType::KNOWN {
         let catalog = FunctionCatalog::builtin(&driver);

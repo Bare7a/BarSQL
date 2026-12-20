@@ -5,6 +5,7 @@ use barsql_app::BarApp;
 use barsql_core::{
     ColumnInfo, ConnectionConfig, ConnectionStatus, DriverType, ReferencingKey, SchemaInfo, TableInfo, TableSize, scope,
 };
+use barsql_sql::catalog_changes::{CatalogChange, CatalogPart};
 use barsql_sql::lang::quoting::column_cache_key;
 use barsql_sql::lang::{Catalog, FunctionCatalog};
 use futures_util::FutureExt as _;
@@ -83,6 +84,8 @@ pub struct ConnectionSchema {
     next_load: u64,
     // Bumped by a reload, so loads started before it are dropped.
     generation: u64,
+    // Bumped by DDL a query tab ran, so the tree loads its open folders again.
+    ddl_runs: u64,
 }
 
 impl ConnectionSchema {
@@ -141,6 +144,10 @@ impl ConnectionSchema {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub fn ddl_runs(&self) -> u64 {
+        self.ddl_runs
     }
 
     fn next_load(&mut self) -> u64 {
@@ -685,6 +692,37 @@ pub fn reload_tables(connection_id: &str, schema: &str, cx: &mut App) {
     entry.sizes.remove(schema);
     entry.references.clear();
     start_tables(connection_id, schema, cx);
+}
+
+// After DDL a query tab ran. Everything loads again in place, so the tree keeps its rows while the new lists come in.
+pub fn refresh_after_ddl(connection_id: &str, changes: &[CatalogChange], cx: &mut App) {
+    let Some(cached) = get(cx, connection_id).filter(|cached| cached.schemas.is_some()) else { return };
+    let (driver, generation) = (cached.driver.clone(), cached.generation);
+    let changed = |part: CatalogPart| changes.iter().any(|change| change.part == part);
+    let loaded: Vec<&String> = cached.tables.keys().collect();
+    let mut schemas: Vec<String> = Vec::new();
+    for change in changes.iter().filter(|change| change.part == CatalogPart::Relations) {
+        let named = |schema: &str| {
+            let exact = loaded.iter().find(|loaded| loaded.as_str() == schema);
+            exact.or_else(|| loaded.iter().find(|loaded| loaded.eq_ignore_ascii_case(schema)))
+        };
+        match &change.schema {
+            Some(schema) => schemas.extend(named(schema).map(|s| s.to_string())),
+            None => schemas.extend(loaded.iter().map(|s| s.to_string())),
+        }
+    }
+    schemas.sort_unstable();
+    schemas.dedup();
+    // A load keeps what it replaces and brings the functions with it.
+    if changed(CatalogPart::Schemas) {
+        load(connection_id, driver, cx);
+    } else if changed(CatalogPart::Routines) {
+        load_functions(connection_id, generation, cx);
+    }
+    for schema in schemas {
+        reload_tables(connection_id, &schema, cx);
+    }
+    entry(cx, connection_id).ddl_runs += 1;
 }
 
 // Keeps the cached columns until the new ones arrive.

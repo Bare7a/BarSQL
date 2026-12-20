@@ -1,5 +1,6 @@
 pub mod algebra;
 pub mod alter;
+pub mod catalog_changes;
 pub mod ddl;
 pub mod design;
 pub mod dialect;
@@ -14,6 +15,7 @@ pub mod plan;
 mod plan_showplan;
 pub mod quote;
 pub mod readonly;
+pub mod routine;
 pub mod schema_diff;
 pub mod select;
 pub mod select_source;

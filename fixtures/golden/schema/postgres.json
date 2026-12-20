@@ -1378,6 +1378,18 @@
       "source": "citext"
     },
     {
+      "name": "reset_status",
+      "schema": "golden",
+      "kind": "procedure",
+      "signatures": [
+        {
+          "args": "IN target text"
+        }
+      ],
+      "builtin": false,
+      "qualifiedOnly": true
+    },
+    {
       "name": "skeys",
       "schema": "golden",
       "kind": "table",

@@ -36,6 +36,7 @@ pub enum ItemKind {
     Class,
     Module,
     Function,
+    Procedure,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +103,7 @@ const PG_MY: DialectSet = DialectSet::of(&[SqlDialect::Postgres, SqlDialect::MyS
 const MY_LITE: DialectSet = DialectSet::of(&[SqlDialect::MySql, SqlDialect::Sqlite]);
 const PG_LITE: DialectSet = DialectSet::of(&[SqlDialect::Postgres, SqlDialect::Sqlite]);
 const PG_CH: DialectSet = DialectSet::of(&[SqlDialect::Postgres, SqlDialect::ClickHouse]);
+const TSQL: DialectSet = DialectSet::of(&[SqlDialect::TSql]);
 
 fn always(_: &StatementShape) -> bool {
     true
@@ -125,6 +127,8 @@ const KEYWORD_RULES: &[KeywordRule] = &[
     rule("ALTER TABLE", ANY, false, |s| s.at_statement_start),
     rule("DROP TABLE", ANY, false, |s| s.at_statement_start),
     rule("EXPLAIN", ANY, false, |s| s.at_statement_start),
+    rule("CALL", PG_MY, false, |s| s.at_statement_start),
+    rule("EXEC", TSQL, false, |s| s.at_statement_start),
     rule("TRUNCATE TABLE", PG_MY, false, |s| s.at_statement_start),
     rule("REPLACE INTO", MY_LITE, false, |s| s.at_statement_start),
     rule("VACUUM", PG_LITE, false, |s| s.at_statement_start),

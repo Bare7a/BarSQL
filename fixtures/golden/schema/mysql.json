@@ -536,6 +536,18 @@
       ],
       "builtin": false,
       "qualifiedOnly": true
+    },
+    {
+      "name": "reset_status",
+      "schema": "barsql_golden",
+      "kind": "procedure",
+      "signatures": [
+        {
+          "args": "IN target varchar(20)"
+        }
+      ],
+      "builtin": false,
+      "qualifiedOnly": true
     }
   ],
   "ddl": [

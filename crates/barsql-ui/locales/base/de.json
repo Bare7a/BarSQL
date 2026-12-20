@@ -243,7 +243,6 @@
     "refreshSchema": "Schema aktualisieren",
     "loadingSchemasTables": "Schemas und Tabellen werden geladen",
     "noSchemasRefresh": "Keine Schemas geladen. Klicken Sie auf Schema aktualisieren.",
-    "searchTablesColumns": "Tabellen und Spalten suchen",
     "noConnectionsYet": "Noch keine Verbindungen",
     "newConnection": "Neue Verbindung",
     "filterHistory": "Verlauf filtern",
@@ -283,14 +282,12 @@
     "group": {
       "indexes": "Indizes",
       "constraints": "Constraints",
-      "triggers": "Trigger",
-      "routines": "Funktionen"
+      "triggers": "Trigger"
     },
     "empty": {
       "indexes": "Keine Indizes",
       "constraints": "Keine Constraints",
-      "triggers": "Keine Trigger",
-      "routines": "Keine Funktionen"
+      "triggers": "Keine Trigger"
     },
     "badge": {
       "pk": "PK",
@@ -298,8 +295,6 @@
       "unique": "UQ",
       "check": "CK",
       "index": "IDX",
-      "function": "FN",
-      "procedure": "PROZ",
       "view": "VIEW"
     },
     "importData": "Daten importieren",

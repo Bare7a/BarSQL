@@ -535,7 +535,8 @@ fn kind_icon(kind: Option<CompletionItemKind>, theme: &Theme) -> (Lucide, Hsla) 
         Some(CompletionItemKind::CLASS) => (Lucide::Workflow, theme.yellow),
         Some(CompletionItemKind::FIELD) => (Lucide::Box, theme.blue),
         Some(CompletionItemKind::MODULE) => (Lucide::Braces, theme.muted_foreground),
-        Some(CompletionItemKind::FUNCTION | CompletionItemKind::METHOD) => (Lucide::SquareFunction, theme.magenta),
+        Some(CompletionItemKind::FUNCTION) => (Lucide::SquareFunction, theme.magenta),
+        Some(CompletionItemKind::METHOD) => (Lucide::SquareTerminal, theme.magenta),
         _ => (Lucide::TextAlignStart, theme.muted_foreground),
     }
 }

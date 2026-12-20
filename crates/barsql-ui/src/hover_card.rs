@@ -432,6 +432,7 @@ fn function_card(span: Range<usize>, doc: FunctionDoc, labels: &SqlLabels, cx: &
         FunctionKind::Aggregate => (Lucide::Sigma, &labels.aggregate_function),
         FunctionKind::Window => (Lucide::SquareFunction, &labels.window_function),
         FunctionKind::Table => (Lucide::Table2, &labels.table_function),
+        FunctionKind::Procedure => (Lucide::SquareTerminal, &labels.procedure),
     };
     let deprecated = if doc.deprecated { t(cx, "editor.sql.deprecated").to_string() } else { String::new() };
     let detail = joined([kind.clone(), doc.schema.clone(), deprecated]);

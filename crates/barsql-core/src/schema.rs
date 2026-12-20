@@ -216,6 +216,8 @@ pub enum FunctionKind {
     Window,
     // Returns rows, so it belongs in FROM.
     Table,
+    // Runs with CALL or EXEC, never inside an expression.
+    Procedure,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

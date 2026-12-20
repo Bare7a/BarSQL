@@ -1,7 +1,7 @@
 // SQL Server built-ins. Overrides the shared core where T-SQL differs.
 
 use super::flags::{DEPRECATED, NO_PARENS, SYNTAX};
-use super::{BuiltinFn, aggregate, scalar, sig, table, window};
+use super::{BuiltinFn, aggregate, procedure, scalar, sig, table, window};
 
 pub(super) const PACK: &[BuiltinFn] = &[
     scalar("ABS", &[sig("numeric_expression", "same type as numeric_expression")], "Absolute value of a number."),
@@ -758,6 +758,59 @@ pub(super) const PACK: &[BuiltinFn] = &[
         "SOUNDEX",
         &[sig("character_expression", "varchar")],
         "Four-character code for how a string sounds, for matching similar names.",
+    ),
+    procedure(
+        "sp_columns",
+        &[sig("@table_name [, @table_owner] [, @table_qualifier] [, @column_name]", "")],
+        "Lists the columns of a table or view that the current environment can query.",
+    ),
+    procedure(
+        "sp_configure",
+        &[sig("[@configname [, @configvalue]]", "")],
+        "Shows or changes a server-wide configuration option, applied with RECONFIGURE.",
+    ),
+    procedure("sp_databases", &[sig("", "")], "Lists the databases on the server, with their sizes."),
+    procedure(
+        "sp_describe_first_result_set",
+        &[sig("@tsql [, @params] [, @browse_information_mode]", "")],
+        "Describes the columns of the first result set a batch would return, without running it.",
+    ),
+    procedure(
+        "sp_executesql",
+        &[sig("@stmt [, @params, @param1 = value [, ...]]", "")],
+        "Runs a statement or batch built at run time, with typed parameters that let its plan be reused.",
+    ),
+    procedure(
+        "sp_help",
+        &[sig("[@objname]", "")],
+        "Reports on a database object or type, or on every object in the database when given none.",
+    ),
+    procedure("sp_helpdb", &[sig("[@dbname]", "")], "Reports on one database, or on every database on the server."),
+    procedure("sp_helpindex", &[sig("@objname", "")], "Lists the indexes on a table or view."),
+    procedure(
+        "sp_helptext",
+        &[sig("@objname [, @columnname]", "")],
+        "Shows the definition of a procedure, function, view, trigger or computed column.",
+    ),
+    procedure(
+        "sp_rename",
+        &[sig("@objname, @newname [, @objtype]", "")],
+        "Renames a table, column, index or other object in the current database.",
+    ),
+    procedure(
+        "sp_spaceused",
+        &[sig("[@objname] [, @updateusage]", "")],
+        "Shows the disk space a table uses, or the whole database's when given none.",
+    ),
+    procedure(
+        "sp_tables",
+        &[sig("[@table_name] [, @table_owner] [, @table_qualifier] [, @table_type]", "")],
+        "Lists the tables and views that the current environment can query.",
+    ),
+    procedure(
+        "sp_who",
+        &[sig("[@loginame | session_id | 'ACTIVE']", "")],
+        "Lists the current sessions and processes, with their logins, hosts and commands.",
     ),
     scalar("SPACE", &[sig("integer_expression", "varchar")], "String of the given number of spaces."),
     scalar(

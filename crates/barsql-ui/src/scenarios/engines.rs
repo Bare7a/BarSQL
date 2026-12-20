@@ -814,7 +814,7 @@ mod postgres_only {
 
     use super::{Engine, analyzed, drop_item, label, open_on, plan_rows, ran_in_new_tab, temp, tree_row, unique};
     use crate::scenarios::driver::{Driver, selector};
-    use crate::scenarios::editor::suggestions;
+    use crate::scenarios::editor::{suggest, suggestions};
 
     fn seeded(cx: &mut TestAppContext) -> (Driver<'_>, String) {
         let mut app = open_on(cx, Engine::Postgres);
@@ -954,19 +954,73 @@ mod postgres_only {
     }
 
     #[gpui_kit::test]
-    fn schema_functions_are_listed_under_routines(cx: &mut TestAppContext) {
+    fn functions_and_procedures_list_apart_and_open_as_a_replacing_script(cx: &mut TestAppContext) {
         let mut app = open_on(cx, Engine::Postgres);
-        let function = unique("e2e_ddl_fn");
+        let (function, procedure) = (unique("e2e_ddl_fn"), unique("e2e_ddl_proc"));
         app.defer(format!("DROP FUNCTION IF EXISTS {function}(int)"));
+        app.defer(format!("DROP PROCEDURE IF EXISTS {procedure}()"));
         app.seed(&format!("CREATE FUNCTION {function}(a int) RETURNS int LANGUAGE sql AS 'SELECT a'"));
+        app.seed(&format!("CREATE PROCEDURE {procedure}() LANGUAGE sql AS 'SELECT 1'"));
         app.connect();
         app.refresh_schema();
         let sidebar = app.sidebar();
         let tree = app.cx.update(|_, cx| sidebar.read(cx).panels().0);
-        app.cx.update(|_, cx| tree.update(cx, |tree, cx| tree.reveal("g:public:routines", cx)));
-        app.click(selector("tree:g:public:routines".into()));
-        let wanted = function.clone();
-        app.settle(|cx| cx.update(|_, cx| tree.read(cx).listed().iter().any(|(_, label, _)| label.contains(&wanted))));
+        for folder in ["g:public:functions", "g:public:procedures"] {
+            app.cx.update(|_, cx| tree.update(cx, |tree, cx| tree.reveal(folder, cx)));
+            app.click(selector(format!("tree:{folder}")));
+        }
+        let rows = |app: &mut Driver| {
+            app.cx.update(|_, cx| tree.read(cx).listed().into_iter().map(|(id, ..)| id).collect::<Vec<_>>())
+        };
+        let found = format!("o:public:procedures:{procedure}");
+        let listed = [format!("o:public:functions:{function}(a integer)"), found.clone()];
+        eventually(&mut app, |app| listed.iter().all(|row| rows(app).contains(row)));
+
+        app.click("schema-search");
+        app.type_text(&procedure);
+        eventually(&mut app, |app| rows(app) == ["s:public", "g:public:procedures", found.as_str()]);
+        let tabs = app.titles().len();
+        let at = app.bounds(selector(format!("tree:{found}"))).expect("the procedure's row").center();
+        app.double_click_at(at);
+        eventually(&mut app, |app| app.titles().len() == tabs + 1);
+        assert_eq!(app.titles().last(), Some(&procedure));
+        let sql = app.sql();
+        assert!(sql.starts_with(&format!("CREATE OR REPLACE PROCEDURE public.{procedure}()")), "{sql}");
+        app.run(&sql);
+        assert!(app.error().is_none(), "{:?}", app.error());
+    }
+
+    // A procedure made in a query tab shows in the open folder and after CALL, without a Refresh.
+    #[gpui_kit::test]
+    fn a_procedure_made_in_a_query_tab_shows_without_a_refresh(cx: &mut TestAppContext) {
+        let mut app = open_on(cx, Engine::Postgres);
+        let procedure = unique("e2e_made_proc");
+        app.defer(format!("DROP PROCEDURE IF EXISTS {procedure}()"));
+        app.connect();
+        app.refresh_schema();
+        let sidebar = app.sidebar();
+        let tree = app.cx.update(|_, cx| sidebar.read(cx).panels().0);
+        app.cx.update(|_, cx| tree.update(cx, |tree, cx| tree.reveal("g:public:procedures", cx)));
+        app.click(selector("tree:g:public:procedures".into()));
+        app.run(&format!("CREATE PROCEDURE {procedure}() LANGUAGE sql AS 'SELECT 1'"));
+        let row = format!("o:public:procedures:{procedure}");
+        eventually(&mut app, |app| app.cx.update(|_, cx| tree.read(cx).listed().iter().any(|(id, ..)| *id == row)));
+        suggest(&mut app, "CALL e2e_made", &procedure);
+    }
+
+    // The server's procedures come after CALL, its functions don't.
+    #[gpui_kit::test]
+    fn call_suggests_the_servers_procedures(cx: &mut TestAppContext) {
+        let mut app = open_on(cx, Engine::Postgres);
+        let (procedure, function) = (unique("e2e_call_proc"), unique("e2e_call_fn"));
+        app.defer(format!("DROP PROCEDURE IF EXISTS {procedure}()"));
+        app.defer(format!("DROP FUNCTION IF EXISTS {function}()"));
+        app.seed(&format!("CREATE PROCEDURE {procedure}() LANGUAGE sql AS 'SELECT 1'"));
+        app.seed(&format!("CREATE FUNCTION {function}() RETURNS int LANGUAGE sql AS 'SELECT 1'"));
+        app.connect();
+        app.refresh_schema();
+        let labels = suggest(&mut app, "CALL e2e_call", &procedure);
+        assert!(!labels.contains(&function), "{labels:?}");
     }
 
     fn other_schema(app: &mut Driver) -> String {

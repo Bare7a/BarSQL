@@ -1,6 +1,7 @@
 use barsql_app::{BackupOutcome, BackupRequest, SqlImportRequest};
 use barsql_core::{ObjectKind, ObjectRef};
 use barsql_sql::alter::{self, ConstraintKind};
+use barsql_sql::routine::edit_script;
 
 use crate::harness::{E2e, Kind, run, unique_table};
 use crate::support::{import_outcome, text};
@@ -371,6 +372,52 @@ each_engine!(async fn object_drops_run(e) {
         let object = ObjectRef { schema: routine.schema, name: routine.name, kind: routine.kind, table: String::new(), args: routine.args };
         change(&e, &drop(&object, ConstraintKind::Other)).await;
         assert!(!e.app.list_routines(&e.id, &schema).await.unwrap().iter().any(|r| &r.name == name));
+    }
+});
+
+// The tree's Edit script, changed and run whole as the editor runs it, replaces the routine.
+each_engine!(async fn an_edited_routine_script_replaces_the_routine(e) {
+    if e.is_lite() {
+        return;
+    }
+    let (driver, schema) = (e.driver(), e.schema());
+    let (add, tidy) = (unique_table("edit_fn"), unique_table("edit_proc"));
+    let (create_function, create_procedure) = if e.is_postgres() {
+        (
+            format!("CREATE FUNCTION {add}(a integer) RETURNS integer LANGUAGE sql AS 'SELECT a + 1'"),
+            Some(format!("CREATE PROCEDURE {tidy}() LANGUAGE sql AS 'SELECT 1 + 1'")),
+        )
+    } else if e.is_sqlserver() {
+        (
+            format!("CREATE FUNCTION {add}(@a INT) RETURNS INT AS BEGIN RETURN @a + 1 END"),
+            Some(format!("CREATE PROCEDURE {tidy} AS BEGIN SELECT 1; SELECT 1 + 1; END")),
+        )
+    } else if e.is_clickhouse() {
+        (format!("CREATE FUNCTION {add} AS (a) -> a + 1"), None)
+    } else {
+        (
+            format!("CREATE FUNCTION {add}(a INT) RETURNS INT DETERMINISTIC RETURN a + 1"),
+            Some(format!("DELIMITER //\nCREATE PROCEDURE {tidy}() BEGIN SELECT 1; SELECT 1 + 1; END//\nDELIMITER ;")),
+        )
+    };
+    e.exec(&create_function).await;
+    e.defer(format!("DROP FUNCTION IF EXISTS {add}{}", if e.is_postgres() { "(integer)" } else { "" }));
+    let mut names = vec![add];
+    if let Some(create) = create_procedure {
+        e.exec(&create).await;
+        e.defer(format!("DROP PROCEDURE IF EXISTS {tidy}{}", if e.is_postgres() { "()" } else { "" }));
+        names.push(tidy);
+    }
+    for name in names {
+        let routine = e.app.list_routines(&e.id, &schema).await.unwrap().into_iter().find(|r| r.name == name);
+        let routine = routine.unwrap_or_else(|| panic!("[{}] {name} is listed", e.kind.name()));
+        let object = ObjectRef { schema: routine.schema, name, kind: routine.kind, table: String::new(), args: routine.args };
+        let ddl = e.app.object_ddl(&e.id, &object).await.unwrap();
+        let script = edit_script(&driver, &object, &ddl).unwrap_or_else(|| panic!("[{}] {ddl}", e.kind.name()));
+        assert!(script.contains("+ 1"), "[{}] {script}", e.kind.name());
+        e.exec(&script.replace("+ 1", "+ 2")).await;
+        let edited = e.app.object_ddl(&e.id, &object).await.unwrap();
+        assert!(edited.contains("+ 2") && !edited.contains("+ 1"), "[{}] {edited}", e.kind.name());
     }
 });
 

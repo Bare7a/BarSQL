@@ -522,8 +522,8 @@ impl MsEngine {
             .collect())
     }
 
-    // The database's own functions. SQL Server lists none of its built-ins, so those come from the pack.
-    // A scalar function is only ever called with its schema.
+    // The database's own functions and procedures. SQL Server lists none of its built-ins, so those come from the
+    // pack. A scalar function is only ever called with its schema, and a procedure outside dbo needs it.
     pub async fn list_functions(self: &Arc<Self>) -> Result<FunctionList, QueryError> {
         let rows = self
             .rows(
@@ -538,7 +538,7 @@ impl MsEngine {
                 JOIN sys.schemas s ON s.schema_id = o.schema_id
                 LEFT JOIN sys.extended_properties ep
                     ON ep.major_id = o.object_id AND ep.minor_id = 0 AND ep.class = 1 AND ep.name = 'MS_Description'
-                WHERE o.type IN ('FN', 'IF', 'TF', 'FS', 'FT', 'AF') AND o.is_ms_shipped = 0
+                WHERE o.type IN ('FN', 'IF', 'TF', 'FS', 'FT', 'AF', 'P', 'PC') AND o.is_ms_shipped = 0
                 ORDER BY s.name, o.name",
                 &[],
             )
@@ -549,16 +549,19 @@ impl MsEngine {
                 let kind = match string(r, 2).as_str() {
                     "IF" | "TF" | "FT" => FunctionKind::Table,
                     "AF" => FunctionKind::Aggregate,
+                    "P" | "PC" => FunctionKind::Procedure,
                     _ => FunctionKind::Scalar,
                 };
                 let returns = if kind == FunctionKind::Table { "TABLE".to_string() } else { string(r, 4) };
+                let schema = string(r, 0);
                 FunctionInfo {
-                    schema: string(r, 0),
+                    qualified_only: kind == FunctionKind::Scalar
+                        || (kind == FunctionKind::Procedure && schema != "dbo"),
+                    schema,
                     name: string(r, 1),
                     kind,
                     signatures: vec![FunctionSignature { args: string(r, 3), returns }],
                     description: string(r, 5),
-                    qualified_only: kind == FunctionKind::Scalar,
                     ..Default::default()
                 }
             })

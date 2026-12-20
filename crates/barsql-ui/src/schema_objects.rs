@@ -7,8 +7,6 @@ pub enum Badge {
     Unique,
     Check,
     Index,
-    Function,
-    Procedure,
 }
 
 impl Badge {
@@ -19,8 +17,6 @@ impl Badge {
             Self::Unique => "unique",
             Self::Check => "check",
             Self::Index => "index",
-            Self::Function => "function",
-            Self::Procedure => "procedure",
         }
     }
 }
@@ -33,6 +29,8 @@ pub struct ObjectRow {
     pub detail: String,
     pub badge: Option<Badge>,
     pub object: ObjectRef,
+    // The name lowercased once, for the tree's search.
+    pub lower_name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -40,11 +38,13 @@ pub enum Group {
     Indexes,
     Constraints,
     Triggers,
-    Routines,
+    Functions,
+    Procedures,
 }
 
 impl Group {
     pub const TABLE: [Group; 3] = [Group::Indexes, Group::Constraints, Group::Triggers];
+    pub const SCHEMA: [Group; 2] = [Group::Functions, Group::Procedures];
 
     // Whether the driver's catalog has this kind of object at all.
     pub fn listed(self, driver: &barsql_core::DriverType) -> bool {
@@ -53,7 +53,8 @@ impl Group {
             Self::Indexes => catalog.indexes,
             Self::Constraints => catalog.constraints,
             Self::Triggers => catalog.triggers,
-            Self::Routines => catalog.routines,
+            Self::Functions => catalog.functions,
+            Self::Procedures => catalog.procedures,
         }
     }
 
@@ -62,7 +63,8 @@ impl Group {
             Self::Indexes => "indexes",
             Self::Constraints => "constraints",
             Self::Triggers => "triggers",
-            Self::Routines => "routines",
+            Self::Functions => "functions",
+            Self::Procedures => "procedures",
         }
     }
 }
@@ -71,8 +73,8 @@ pub fn group_key(connection_id: &str, schema: &str, table: &str, group: Group) -
     format!("{connection_id}:{schema}:{table}:{}", group.key())
 }
 
-pub fn routines_key(connection_id: &str, schema: &str) -> String {
-    format!("{connection_id}:{schema}:routines")
+pub fn schema_group_key(connection_id: &str, schema: &str, group: Group) -> String {
+    format!("{connection_id}:{schema}:{}", group.key())
 }
 
 fn columns(list: &[String]) -> String {
@@ -97,6 +99,7 @@ pub fn index_rows(indexes: Vec<IndexInfo>) -> Vec<ObjectRow> {
             } else {
                 Badge::Index
             }),
+            lower_name: idx.name.to_lowercase(),
             object: object(idx.schema, idx.name, ObjectKind::Index, idx.table),
         })
         .collect()
@@ -132,6 +135,7 @@ pub fn constraint_rows(constraints: Vec<ConstraintInfo>) -> Vec<ObjectRow> {
             label: if c.name.is_empty() { c.kind.clone() } else { c.name.clone() },
             detail: constraint_detail(&c),
             badge: constraint_badge(&c.kind),
+            lower_name: c.name.to_lowercase(),
             object: object(c.schema, c.name, ObjectKind::Constraint, c.table),
         })
         .collect()
@@ -149,22 +153,26 @@ pub fn trigger_rows(triggers: Vec<TriggerInfo>) -> Vec<ObjectRow> {
                 .collect::<Vec<_>>()
                 .join(" "),
             badge: None,
+            lower_name: tr.name.to_lowercase(),
             object: object(tr.schema, tr.name, ObjectKind::Trigger, tr.table),
         })
         .collect()
 }
 
-pub fn routine_rows(routines: Vec<RoutineInfo>) -> Vec<ObjectRow> {
-    routines
+// One catalog list holds both, so the two folders load together.
+pub fn routine_rows(routines: Vec<RoutineInfo>) -> [(Group, Vec<ObjectRow>); 2] {
+    let (procedures, functions) = routines
         .into_iter()
         .map(|r| ObjectRow {
             key: if r.args.is_empty() { r.name.clone() } else { format!("{}({})", r.name, r.args) },
             label: format!("{}({})", r.name, r.args),
             detail: if r.return_type.is_empty() { String::new() } else { format!("→ {}", r.return_type) },
-            badge: Some(if r.kind == ObjectKind::Procedure { Badge::Procedure } else { Badge::Function }),
+            badge: None,
+            lower_name: r.name.to_lowercase(),
             object: ObjectRef { schema: r.schema, name: r.name, kind: r.kind, table: String::new(), args: r.args },
         })
-        .collect()
+        .partition(|row| row.object.kind == ObjectKind::Procedure);
+    [(Group::Functions, functions), (Group::Procedures, procedures)]
 }
 
 #[cfg(test)]
@@ -269,17 +277,37 @@ mod tests {
         };
         let typed =
             RoutineInfo { return_type: "integer".into(), ..routine("a integer, b integer", ObjectKind::Function) };
-        let row = routine_rows(vec![typed]).remove(0);
-        assert_eq!((row.label.as_str(), row.detail.as_str()), ("add(a integer, b integer)", "→ integer"));
-        assert_eq!(row.badge, Some(Badge::Function));
-        let rows =
-            routine_rows(vec![routine("a integer", ObjectKind::Function), routine("a text", ObjectKind::Function)]);
-        assert_eq!(rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), ["add(a integer)", "add(a text)"]);
-        assert_eq!(rows[0].object.args, "a integer");
-        let procedure =
-            routine_rows(vec![RoutineInfo { name: "cleanup".into(), ..routine("", ObjectKind::Procedure) }]);
-        assert_eq!((procedure[0].label.as_str(), procedure[0].detail.as_str()), ("cleanup()", ""));
-        assert_eq!(procedure[0].badge, Some(Badge::Procedure));
+        let cleanup = RoutineInfo { name: "cleanup".into(), ..routine("", ObjectKind::Procedure) };
+        let [(functions_group, functions), (procedures_group, procedures)] =
+            routine_rows(vec![typed, cleanup, routine("a text", ObjectKind::Function)]);
+        assert_eq!((functions_group, procedures_group), (Group::Functions, Group::Procedures));
+        assert_eq!(
+            (functions[0].label.as_str(), functions[0].detail.as_str()),
+            ("add(a integer, b integer)", "→ integer")
+        );
+        assert_eq!(
+            functions.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+            ["add(a integer, b integer)", "add(a text)"]
+        );
+        assert_eq!(functions[1].object.args, "a text");
+        assert_eq!((procedures[0].label.as_str(), procedures[0].detail.as_str()), ("cleanup()", ""));
+        assert!(functions.iter().chain(&procedures).all(|row| row.badge.is_none()), "each folder says what it holds");
+    }
+
+    #[test]
+    fn only_engines_that_store_routines_list_their_folders() {
+        use barsql_core::DriverType::*;
+        for (driver, functions, procedures) in [
+            (Sqlite, false, false),
+            (Turso, false, false),
+            (ClickHouse, true, false),
+            (Postgres, true, true),
+            (MySql, true, true),
+            (SqlServer, true, true),
+        ] {
+            let listed = (Group::Functions.listed(&driver), Group::Procedures.listed(&driver));
+            assert_eq!(listed, (functions, procedures), "{driver}");
+        }
     }
 
     #[test]
@@ -289,6 +317,7 @@ mod tests {
             group_key("c1", "public", "users", Group::Triggers),
             group_key("c1", "public", "users", Group::Indexes)
         );
-        assert_eq!(routines_key("c1", "public"), "c1:public:routines");
+        assert_eq!(schema_group_key("c1", "public", Group::Functions), "c1:public:functions");
+        assert_eq!(schema_group_key("c1", "public", Group::Procedures), "c1:public:procedures");
     }
 }
