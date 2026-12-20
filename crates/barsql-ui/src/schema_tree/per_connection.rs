@@ -1,13 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use crate::schema_objects::{Group, ObjectRow, group_key, routines_key};
+use crate::schema_objects::{Group, ObjectRow, group_key, schema_group_key};
 
 pub(super) enum GroupState {
     Loading,
     Loaded(Vec<ObjectRow>),
+    // Kept so a search doesn't ask again, while opening the group does.
+    Failed,
 }
 
-// A table's object group, or a schema's routines without `table`.
+// A table's object group, or a schema's functions or procedures without `table`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct GroupKey {
     pub schema: String,
@@ -20,15 +22,23 @@ impl GroupKey {
         Self { schema: schema.to_string(), table: Some(table.to_string()), group }
     }
 
-    pub fn routines(schema: &str) -> Self {
-        Self { schema: schema.to_string(), table: None, group: Group::Routines }
+    pub fn schema(schema: &str, group: Group) -> Self {
+        Self { schema: schema.to_string(), table: None, group }
     }
 
     // The part of row ids that names the group.
     pub fn row_key(&self, connection_id: &str) -> String {
         match &self.table {
             Some(table) => group_key(connection_id, &self.schema, table, self.group),
-            None => routines_key(connection_id, &self.schema),
+            None => schema_group_key(connection_id, &self.schema, self.group),
+        }
+    }
+
+    // The groups one catalog read fills.
+    pub fn loaded_with(&self) -> Vec<GroupKey> {
+        match &self.table {
+            Some(_) => vec![self.clone()],
+            None => Group::SCHEMA.map(|group| Self { group, ..self.clone() }).to_vec(),
         }
     }
 }
@@ -42,6 +52,8 @@ pub(super) struct ConnectionTree {
     pub open_groups: HashSet<GroupKey>,
     // The schema generation the groups were loaded under.
     pub generation: Option<u64>,
+    // The cache's count of DDL runs the open groups have followed.
+    pub ddl_runs: Option<u64>,
 }
 
 impl ConnectionTree {
@@ -185,12 +197,22 @@ mod tests {
         tree.open_schema("a:b");
         tree.open_table("a", "b:c");
         tree.groups.insert(GroupKey::table("a:b", "t", Group::Indexes), GroupState::Loading);
-        tree.groups.insert(GroupKey::routines("a"), GroupState::Loading);
+        tree.groups.insert(GroupKey::schema("a", Group::Functions), GroupState::Loading);
         assert!(!tree.schema_open("a"));
         assert!(!tree.table_open("a:b", "c"));
         tree.forget_schema_groups("a");
         assert_eq!(tree.groups.keys().map(|key| key.schema.as_str()).collect::<Vec<_>>(), ["a:b"]);
-        assert_eq!(GroupKey::routines("a").row_key("c1"), "c1:a:routines");
+        assert_eq!(GroupKey::schema("a", Group::Procedures).row_key("c1"), "c1:a:procedures");
         assert_eq!(GroupKey::table("a", "t", Group::Indexes).row_key("c1"), "c1:a:t:indexes");
+    }
+
+    #[test]
+    fn a_schemas_functions_and_procedures_load_together() {
+        let functions = GroupKey::schema("s", Group::Functions);
+        let both = [functions.clone(), GroupKey::schema("s", Group::Procedures)];
+        assert_eq!(functions.loaded_with(), both);
+        assert_eq!(both[1].loaded_with(), both);
+        let indexes = GroupKey::table("s", "t", Group::Indexes);
+        assert_eq!(indexes.loaded_with(), std::slice::from_ref(&indexes));
     }
 }

@@ -52,13 +52,13 @@ const FUNCTIONS_SQL: &str = "WITH hidden AS (
     LEFT JOIN pg_catalog.pg_depend d
         ON d.classid = 'pg_catalog.pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e'
     LEFT JOIN pg_catalog.pg_extension x ON x.oid = d.refobjid
-    WHERE p.prokind IN ('f', 'a', 'w')
+    WHERE p.prokind IN ('f', 'a', 'w', 'p')
         AND n.nspname <> 'information_schema'
         AND n.nspname !~ '^pg_(toast|temp_)'
         AND p.proname !~ '^(_|binary_upgrade_)'
         AND NOT (p.prorettype = ANY (pseudo.oids) OR p.proargtypes::oid[] && pseudo.oids)
         AND p.oid NOT IN (SELECT oid FROM hidden)
-    ORDER BY 1, 2, 5";
+    ORDER BY 1, 2, p.prokind = 'p', 5";
 
 // A Postgres-compatible server can send other types or NULLs here, which fails the read rather than the app.
 fn get<'a, T: FromSql<'a>>(row: &'a Row, ix: usize) -> Result<T, QueryError> {
@@ -71,6 +71,7 @@ fn overload_kind(a: FunctionKind, b: FunctionKind) -> FunctionKind {
         (FunctionKind::Window, _) | (_, FunctionKind::Window) => FunctionKind::Window,
         (FunctionKind::Aggregate, _) | (_, FunctionKind::Aggregate) => FunctionKind::Aggregate,
         (FunctionKind::Table, FunctionKind::Table) => FunctionKind::Table,
+        (FunctionKind::Procedure, FunctionKind::Procedure) => FunctionKind::Procedure,
         _ => FunctionKind::Scalar,
     }
 }
@@ -559,7 +560,7 @@ impl PgEngine {
             .collect()
     }
 
-    // Overloads fold into one function per schema and name.
+    // Overloads fold into one function per schema and name, and a procedure apart from a function of its name.
     pub async fn list_functions(self: &Arc<Self>) -> Result<FunctionList, QueryError> {
         let rows = self.rows(FUNCTIONS_SQL, &[]).await?;
         let mut functions: Vec<FunctionInfo> = Vec::new();
@@ -568,13 +569,15 @@ impl PgEngine {
             let kind = match get::<String>(r, 2)?.as_str() {
                 "a" => FunctionKind::Aggregate,
                 "w" => FunctionKind::Window,
+                "p" => FunctionKind::Procedure,
                 _ if get(r, 3)? => FunctionKind::Table,
                 _ => FunctionKind::Scalar,
             };
             let signature = FunctionSignature { args: get(r, 4)?, returns: get(r, 5)? };
             let description: String = get(r, 6)?;
+            let procedure = |kind: FunctionKind| kind == FunctionKind::Procedure;
             match functions.last_mut() {
-                Some(last) if last.schema == schema && last.name == name => {
+                Some(last) if last.schema == schema && last.name == name && procedure(last.kind) == procedure(kind) => {
                     last.kind = overload_kind(last.kind, kind);
                     last.signatures.push(signature);
                     if last.description.is_empty() {

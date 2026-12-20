@@ -72,6 +72,10 @@ pub const fn table(name: &'static str, sigs: &'static [Sig], summary: &'static s
     entry(FunctionKind::Table, name, sigs, summary)
 }
 
+pub const fn procedure(name: &'static str, sigs: &'static [Sig], summary: &'static str) -> BuiltinFn {
+    entry(FunctionKind::Procedure, name, sigs, summary)
+}
+
 impl BuiltinFn {
     pub const fn flags(mut self, flags: u16) -> Self {
         self.flags = flags;
@@ -155,6 +159,7 @@ impl KindMask {
     pub const AGGREGATE: Self = Self(2);
     pub const WINDOW: Self = Self(4);
     pub const TABLE: Self = Self(8);
+    pub const PROCEDURE: Self = Self(16);
     pub const NONE: Self = Self(0);
     // Anything that yields a value inside an expression.
     pub const EXPR: Self = Self(1 | 2 | 4);
@@ -169,6 +174,7 @@ impl KindMask {
             FunctionKind::Aggregate => 2,
             FunctionKind::Window => 4,
             FunctionKind::Table => 8,
+            FunctionKind::Procedure => 16,
         };
         self.0 & bit != 0
     }
@@ -459,6 +465,30 @@ impl FunctionCatalog {
             Found::Server(f) => self.server_doc(f),
         };
         found.into_iter().map(|(tier, q, _, f)| (tier, q, doc(f))).collect()
+    }
+
+    // Like `matches`, among the server's functions of one schema, as after `sales.` where no built-in belongs.
+    pub fn matches_in(&self, schema: &str, lc_prefix: &str, kinds: KindMask, limit: usize) -> Vec<FunctionMatch> {
+        let in_schema = |f: &&ServerFn| kinds.allows(f.info.kind) && f.info.schema.eq_ignore_ascii_case(schema);
+        let mut found: Vec<(u8, u8, &ServerFn)> = self
+            .server
+            .iter()
+            .filter(in_schema)
+            .filter_map(|f| {
+                let tier = match &f.info {
+                    info if info.builtin => TIER_SERVER,
+                    info if info.source.is_empty() => TIER_USER,
+                    _ => TIER_BUILTIN,
+                };
+                Some((tier, word_match(&f.info.name, lc_prefix)?, f))
+            })
+            .collect();
+        found.sort_by(|a, b| {
+            let (x, y) = (&a.2.info.name, &b.2.info.name);
+            (a.0, a.1, x.len(), x).cmp(&(b.0, b.1, y.len(), y))
+        });
+        found.truncate(limit);
+        found.into_iter().map(|(tier, q, f)| (tier, q, self.server_doc(f))).collect()
     }
 }
 

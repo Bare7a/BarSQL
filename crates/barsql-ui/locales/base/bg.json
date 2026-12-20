@@ -243,7 +243,6 @@
     "refreshSchema": "Обнови схемата",
     "loadingSchemasTables": "Зареждане на схеми и таблици",
     "noSchemasRefresh": "Няма заредени схеми. Кликнете „Обнови схемата“.",
-    "searchTablesColumns": "Търсене в таблици и колони",
     "noConnectionsYet": "Все още няма връзки",
     "newConnection": "Нова връзка",
     "filterHistory": "Филтрирай историята",
@@ -283,14 +282,12 @@
     "group": {
       "indexes": "Индекси",
       "constraints": "Ограничения",
-      "triggers": "Тригери",
-      "routines": "Функции"
+      "triggers": "Тригери"
     },
     "empty": {
       "indexes": "Няма индекси",
       "constraints": "Няма ограничения",
-      "triggers": "Няма тригери",
-      "routines": "Няма функции"
+      "triggers": "Няма тригери"
     },
     "badge": {
       "pk": "PK",
@@ -298,8 +295,6 @@
       "unique": "UQ",
       "check": "CK",
       "index": "IDX",
-      "function": "FN",
-      "procedure": "ПРОЦ",
       "view": "VIEW"
     },
     "importData": "Импортиране на данни",

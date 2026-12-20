@@ -5,6 +5,7 @@
 - **Smart autocomplete** - fuzzy matching, context-aware (`SELECT` / `FROM` / `JOIN` / `WHERE` / `UPDATE` / `DELETE` / `INSERT`), `schema.table.column` dot completion, quoted identifiers, aliases and CTEs
 - Built-in **`JOIN` snippets** where a join fits
 - **Function completion and hover** for every engine - each dialect's built-in functions (from about 150 on SQLite to over 400 on ClickHouse) plus the server's own (user functions, extensions, ClickHouse combinators like `sumIf`), each with its signatures, return type and a short description
+- **Procedure completion** - `CALL` on PostgreSQL and MySQL / MariaDB, and `EXEC` on SQL Server, offer the server's procedures (with SQL Server's own `sp_` ones), qualified with their schema when they need it; `CALL` adds the parentheses, `EXEC` leaves them out
 - Driver-correct identifier quoting (PostgreSQL, MySQL, SQLite, SQL Server `[brackets]`, ClickHouse)
 - **VS Code-style multiple cursors** - `Ctrl/⌘+D` adds a cursor at the next occurrence of the word or selection, `Ctrl/⌘+Shift+L` at every one, `Ctrl/⌘+K Ctrl/⌘+D` skips one and `Ctrl/⌘+U` takes the last back
 - **Occurrence highlighting** - the word at the caret, or the selected text, is marked wherever else it appears

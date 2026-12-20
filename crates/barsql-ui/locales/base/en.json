@@ -243,7 +243,6 @@
     "refreshSchema": "Refresh schema",
     "loadingSchemasTables": "Loading schemas and tables",
     "noSchemasRefresh": "No schemas loaded. Click Refresh schema.",
-    "searchTablesColumns": "Search tables and columns",
     "noConnectionsYet": "No connections yet",
     "newConnection": "New connection",
     "filterHistory": "Filter history",
@@ -283,14 +282,12 @@
     "group": {
       "indexes": "Indexes",
       "constraints": "Constraints",
-      "triggers": "Triggers",
-      "routines": "Functions"
+      "triggers": "Triggers"
     },
     "empty": {
       "indexes": "No indexes",
       "constraints": "No constraints",
-      "triggers": "No triggers",
-      "routines": "No functions"
+      "triggers": "No triggers"
     },
     "badge": {
       "pk": "PK",
@@ -298,8 +295,6 @@
       "unique": "UQ",
       "check": "CK",
       "index": "IDX",
-      "function": "FN",
-      "procedure": "PROC",
       "view": "VIEW"
     },
     "importData": "Import data",

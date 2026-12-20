@@ -10,6 +10,7 @@ use barsql_core::{
 use barsql_sql::alter::ConstraintKind;
 use barsql_sql::dml::preview_select;
 use barsql_sql::lang::quoting::build_qualified_table;
+use barsql_sql::routine::edit_script;
 use barsql_sql::system_views::{ViewScope, views};
 use barsql_sql::{TypeFamily, display_type, type_family};
 use gpui_kit::assets::IconName as Lucide;
@@ -141,7 +142,7 @@ enum RowKind {
     Schema { name: String, expanded: bool, kept_open: bool, count: Option<String> },
     Table { schema: String, table: TableInfo, expanded: bool, kept_open: bool },
     Column { column: ColumnInfo, schema: String, table: String, view: bool },
-    Group { key: GroupKey, expanded: bool, count: Option<usize> },
+    Group { key: GroupKey, expanded: bool, kept_open: bool, count: Option<String> },
     Object { row: ObjectRow, schema: String, table: Option<String> },
     Note { text: SharedString, spinner: bool },
 }
@@ -186,7 +187,7 @@ impl EventEmitter<SchemaTreeEvent> for SchemaTree {}
 
 impl SchemaTree {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let placeholder = t(cx, "sidebar.searchTablesColumns");
+        let placeholder = t(cx, "sidebar.searchSchema");
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let subscriptions = vec![
             cx.subscribe_in(&search, window, |this, search, event: &InputEvent, _, cx| {
@@ -200,7 +201,7 @@ impl SchemaTree {
             }),
             cx.observe_global::<Schemas>(|this, cx| this.schema_changed(cx)),
             cx.observe_global_in::<I18n>(window, |this, window, cx| {
-                let placeholder = t(cx, "sidebar.searchTablesColumns");
+                let placeholder = t(cx, "sidebar.searchSchema");
                 this.search.update(cx, |search, cx| search.set_placeholder(placeholder, window, cx));
                 this.rebuild(cx);
             }),
@@ -416,6 +417,7 @@ impl SchemaTree {
             && let Some(data) = schema::get(cx, &conn.id)
         {
             self.follow_generation(&conn.id, data.generation());
+            let ddl_runs = data.ddl_runs();
             match self.shown_error(data) {
                 Some(error) => self.set_error(Some(error), Some(ErrorSource::Schema)),
                 None if self.error_source == Some(ErrorSource::Schema) => self.set_error(None, None),
@@ -441,9 +443,29 @@ impl SchemaTree {
                 }
                 self.save_schemas(cx);
             }
+            self.follow_ddl(&conn, ddl_runs, cx);
             self.hydrate(&conn, cx);
         }
         self.rebuild(cx);
+    }
+
+    // DDL a query tab ran loads the open groups again in place. Closed ones load on their next expand.
+    fn follow_ddl(&mut self, conn: &ConnectionConfig, ddl_runs: u64, cx: &mut Context<Self>) {
+        let tree = self.trees.entry(&conn.id);
+        if tree.ddl_runs.replace(ddl_runs).is_none_or(|seen| seen == ddl_runs) {
+            return;
+        }
+        tree.groups.clear();
+        let mut reloads: Vec<GroupKey> = Vec::new();
+        for key in &tree.open_groups {
+            let first = key.loaded_with().swap_remove(0);
+            if !reloads.contains(&first) {
+                reloads.push(first);
+            }
+        }
+        for key in reloads {
+            self.load_group(conn, &key, cx);
+        }
     }
 
     // A failed table load in a schema the filter hides isn't shown.
@@ -470,8 +492,8 @@ impl SchemaTree {
         save_setting_soon(cx, TABLES_EXPANDED_KEY, &self.trees.saved_tables());
     }
 
-    // Loads tables of open schemas and columns of open tables. A search loads every schema's tables, plus the
-    // columns of tables whose names don't match.
+    // Loads tables of open schemas and columns of open tables. A search loads every schema's tables and routines,
+    // plus the columns of tables whose names don't match.
     fn hydrate(&mut self, conn: &ConnectionConfig, cx: &mut Context<Self>) {
         let Some(data) = schema::get(cx, &conn.id) else { return };
         let Some(schemas) = data.schemas() else { return };
@@ -480,9 +502,15 @@ impl SchemaTree {
         let mut columns_to_load = Vec::new();
         let (mut searched, mut search_loading) = (Vec::new(), 0);
         let mut sizes_to_load = Vec::new();
+        let mut routines_to_load = Vec::new();
         let tree = self.trees.get(&conn.id);
         for sch in schemas.iter().filter(|s| self.keeps(&s.name)) {
             let open = tree.is_some_and(|t| t.schema_open(&sch.name));
+            let unasked =
+                |group: Group| tree.is_none_or(|t| !t.groups.contains_key(&GroupKey::schema(&sch.name, group)));
+            if searching && Group::SCHEMA.into_iter().any(|group| group.listed(&conn.driver) && unasked(group)) {
+                routines_to_load.push(GroupKey::schema(&sch.name, Group::Functions));
+            }
             let Some(tables) = data.tables(&sch.name) else {
                 // A failed load waits for a toggle, a Refresh or a reconnect.
                 if (open || searching) && !data.tables_loading(&sch.name) && !data.tables_failed(&sch.name) {
@@ -523,6 +551,9 @@ impl SchemaTree {
         }
         for (schema_name, table) in columns_to_load {
             self.load_columns(&conn.id, &schema_name, &table, cx);
+        }
+        for group in routines_to_load {
+            self.load_group(conn, &group, cx);
         }
     }
 
@@ -584,24 +615,37 @@ impl SchemaTree {
             return;
         }
         tree.open_groups.insert(key.clone());
-        if tree.groups.contains_key(&key) {
-            self.rebuild(cx);
-            return;
+        if !matches!(tree.groups.get(&key), Some(GroupState::Loading | GroupState::Loaded(_))) {
+            self.load_group(&conn, &key, cx);
         }
-        tree.groups.insert(key.clone(), GroupState::Loading);
+        self.rebuild(cx);
+    }
+
+    fn load_group(&mut self, conn: &ConnectionConfig, key: &GroupKey, cx: &mut Context<Self>) {
+        let keys = key.loaded_with();
+        let tree = self.trees.entry(&conn.id);
+        for key in &keys {
+            tree.groups.insert(key.clone(), GroupState::Loading);
+        }
         let generation = |cx: &App, id: &str| schema::get(cx, id).map(|d| d.generation());
         let started = generation(cx, &conn.id);
         let bar = state::bar(cx);
         let id = conn.id.clone();
         let (group, schema_name, table) = (key.group, key.schema.clone(), key.table.clone().unwrap_or_default());
         let load = state::spawn(cx, async move {
+            let one = |rows| vec![(group, rows)];
             match group {
-                Group::Indexes => bar.list_indexes(&id, &schema_name, &table).await.map(index_rows),
-                Group::Constraints => bar.list_constraints(&id, &schema_name, &table).await.map(constraint_rows),
-                Group::Triggers => bar.list_triggers(&id, &schema_name, &table).await.map(trigger_rows),
-                Group::Routines => bar.list_routines(&id, &schema_name).await.map(routine_rows),
+                Group::Indexes => bar.list_indexes(&id, &schema_name, &table).await.map(|i| one(index_rows(i))),
+                Group::Constraints => {
+                    bar.list_constraints(&id, &schema_name, &table).await.map(|c| one(constraint_rows(c)))
+                }
+                Group::Triggers => bar.list_triggers(&id, &schema_name, &table).await.map(|t| one(trigger_rows(t))),
+                Group::Functions | Group::Procedures => {
+                    bar.list_routines(&id, &schema_name).await.map(|r| Vec::from(routine_rows(r)))
+                }
             }
         });
+        let (conn, key) = (conn.clone(), key.clone());
         cx.spawn(async move |this, cx| {
             let result = load.await;
             let _ = this.update(cx, |this, cx| {
@@ -611,25 +655,30 @@ impl SchemaTree {
                 }
                 let tree = this.trees.entry(&conn.id);
                 match result {
-                    Some(Ok(rows)) => {
-                        tree.groups.insert(key, GroupState::Loaded(rows));
+                    Some(Ok(lists)) => {
+                        for (group, rows) in lists {
+                            tree.groups.insert(GroupKey { group, ..key.clone() }, GroupState::Loaded(rows));
+                        }
                     }
                     Some(Err(error)) => {
-                        tree.groups.remove(&key);
-                        tree.open_groups.remove(&key);
+                        for key in &keys {
+                            tree.groups.insert(key.clone(), GroupState::Failed);
+                            tree.open_groups.remove(key);
+                        }
                         if this.shows(&conn.id) {
                             this.set_error(Some(error.message), None);
                         }
                     }
                     None => {
-                        tree.groups.remove(&key);
+                        for key in &keys {
+                            tree.groups.remove(key);
+                        }
                     }
                 }
                 this.rebuild(cx);
             });
         })
         .detach();
-        self.rebuild(cx);
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
@@ -659,7 +708,13 @@ impl SchemaTree {
                     needle.is_empty() || table_matches(&conn.driver, &t.name, columns, needle)
                 })
                 .collect();
-            if !needle.is_empty() && visible.is_empty() && !loading {
+            let groups: Vec<GroupKey> = Group::SCHEMA
+                .into_iter()
+                .filter(|group| group.listed(&conn.driver))
+                .map(|group| GroupKey::schema(&sch.name, group))
+                .filter(|group| needle.is_empty() || self.group_found(conn, group))
+                .collect();
+            if !needle.is_empty() && visible.is_empty() && groups.is_empty() && !loading {
                 continue;
             }
             let kept_open = !needle.is_empty();
@@ -677,21 +732,34 @@ impl SchemaTree {
             }
             if loading {
                 rows.push(note(&key, 1, t(cx, "sidebar.loadingTables"), true));
-            } else if all.is_empty() && !listed.is_empty() {
-                rows.push(note(&key, 1, t(cx, "sidebar.tablesFiltered"), false));
-            } else if all.is_empty() {
-                rows.push(note(&key, 1, t(cx, "sidebar.noTablesRefresh"), false));
-            } else {
-                for table in visible {
-                    let schema_name = if table.schema.is_empty() { &sch.name } else { &table.schema };
-                    self.push_table(&mut rows, conn, schema_name, table, cx);
-                }
+                continue;
             }
-            if !loading && needle.is_empty() && Group::Routines.listed(&conn.driver) {
-                self.push_group(&mut rows, 1, conn, GroupKey::routines(&sch.name), cx);
+            if all.is_empty() && needle.is_empty() {
+                let text = if listed.is_empty() { "sidebar.noTablesRefresh" } else { "sidebar.tablesFiltered" };
+                rows.push(note(&key, 1, t(cx, text), false));
+            }
+            for table in visible {
+                let schema_name = if table.schema.is_empty() { &sch.name } else { &table.schema };
+                self.push_table(&mut rows, conn, schema_name, table, cx);
+            }
+            for group in groups {
+                self.push_group(&mut rows, 1, conn, group, cx);
             }
         }
         rows
+    }
+
+    // A search shows a schema's group while it loads, then only if a name in it matches.
+    fn group_found(&self, conn: &ConnectionConfig, group: &GroupKey) -> bool {
+        match self.trees.get(&conn.id).and_then(|tree| tree.groups.get(group)) {
+            Some(GroupState::Loading) => true,
+            Some(GroupState::Loaded(list)) => list.iter().any(|row| self.finds(row)),
+            Some(GroupState::Failed) | None => false,
+        }
+    }
+
+    fn finds(&self, row: &ObjectRow) -> bool {
+        self.needle.is_empty() || row.lower_name.contains(&self.needle)
     }
 
     fn push_table(
@@ -754,31 +822,39 @@ impl SchemaTree {
         }
     }
 
+    // Only a schema's groups show during a search, held open on the rows it found.
     fn push_group(&self, rows: &mut Vec<TreeRow>, depth: usize, conn: &ConnectionConfig, group: GroupKey, cx: &App) {
         let tree = self.trees.get(&conn.id);
-        let expanded = tree.is_some_and(|t| t.open_groups.contains(&group));
+        let kept_open = !self.needle.is_empty();
+        let expanded = kept_open || tree.is_some_and(|t| t.open_groups.contains(&group));
         let state = tree.and_then(|t| t.groups.get(&group));
-        let count = match state {
-            Some(GroupState::Loaded(list)) => Some(list.len()),
+        let shown = match state {
+            Some(GroupState::Loaded(list)) => {
+                Some((list.iter().filter(|row| self.finds(row)).collect::<Vec<_>>(), list))
+            }
             _ => None,
         };
+        let count = shown.as_ref().map(|(found, all)| match kept_open {
+            true => format!("{}/{}", found.len(), all.len()),
+            false => all.len().to_string(),
+        });
         let key = group.row_key(&conn.id);
-        let kind = RowKind::Group { key: group.clone(), expanded, count };
+        let kind = RowKind::Group { key: group.clone(), expanded, kept_open, count };
         rows.push(TreeRow { id: format!("g:{key}").into(), depth, kind });
         if !expanded {
             return;
         }
-        match state {
-            Some(GroupState::Loading) => rows.push(note(&key, depth + 1, t(cx, "sidebar.loadingObjects"), true)),
-            Some(GroupState::Loaded(list)) if list.is_empty() => {
+        match (state, shown) {
+            (Some(GroupState::Loading), _) => rows.push(note(&key, depth + 1, t(cx, "sidebar.loadingObjects"), true)),
+            (_, Some((found, _))) if found.is_empty() => {
                 rows.push(note(&key, depth + 1, t(cx, &format!("sidebar.empty.{}", group.group.key())), false))
             }
-            Some(GroupState::Loaded(list)) => rows.extend(list.iter().map(|row| TreeRow {
+            (_, Some((found, _))) => rows.extend(found.into_iter().map(|row| TreeRow {
                 id: format!("o:{key}:{}", row.key).into(),
                 depth: depth + 1,
                 kind: RowKind::Object { row: row.clone(), schema: group.schema.clone(), table: group.table.clone() },
             })),
-            None => {}
+            _ => {}
         }
     }
 
@@ -787,8 +863,7 @@ impl SchemaTree {
         toast::success(message, cx);
     }
 
-    // `open` puts the DDL in a new tab instead of copying it.
-    fn with_ddl(&self, object: ObjectRef, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn with_ddl(&self, object: ObjectRef, to: DdlUse, window: &mut Window, cx: &mut Context<Self>) {
         let Some(conn) = self.connection.clone() else { return };
         let bar = state::bar(cx);
         let (id, target) = (conn.id.clone(), object.clone());
@@ -797,12 +872,14 @@ impl SchemaTree {
             let result = ddl.await;
             // The tab opens on the object's connection, whichever the tree shows by now.
             let _ = this.update(cx, |_, cx| match result {
-                Some(Ok(ddl)) if open => cx.emit(SchemaTreeEvent::OpenScript {
-                    connection: Box::new(conn),
-                    sql: ddl,
-                    title: t_with(cx, "sidebar.ddlTabTitle", &[("name", &object.name)]).to_string(),
-                }),
-                Some(Ok(ddl)) => Self::copy(ddl, t(cx, "toast.copiedDDL"), cx),
+                Some(Ok(ddl)) if to == DdlUse::Copy => Self::copy(ddl, t(cx, "toast.copiedDDL"), cx),
+                Some(Ok(ddl)) => {
+                    let (sql, title) = match to {
+                        DdlUse::Edit => (edit_script(&conn.driver, &object, &ddl).unwrap_or(ddl), object.name.clone()),
+                        _ => (ddl, t_with(cx, "sidebar.ddlTabTitle", &[("name", &object.name)]).to_string()),
+                    };
+                    cx.emit(SchemaTreeEvent::OpenScript { connection: Box::new(conn), sql, title });
+                }
                 Some(Err(error)) => {
                     toast::error_in(t(cx, "errors.ddlFailed"), error.message, cx);
                 }
@@ -810,6 +887,12 @@ impl SchemaTree {
             });
         })
         .detach();
+    }
+
+    // A read-only connection gets the plain DDL to read instead.
+    fn open_routine(&self, object: ObjectRef, window: &mut Window, cx: &mut Context<Self>) {
+        let to = if self.writable() { DdlUse::Edit } else { DdlUse::Open };
+        self.with_ddl(object, to, window, cx);
     }
 
     fn open_change(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
@@ -860,7 +943,7 @@ impl SchemaTree {
                 (schema, table, TableChange::Altered)
             }
             Change::DropObject { object, .. } if object.table.is_empty() => {
-                self.forget_group(id, GroupKey::routines(&object.schema), true, cx);
+                self.forget_routines(id, &object.schema, cx);
                 self.rebuild(cx);
                 return;
             }
@@ -927,6 +1010,20 @@ impl SchemaTree {
     fn forget_groups(&mut self, connection_id: &str, schema: &str, table: &str, reload: bool, cx: &mut Context<Self>) {
         for group in Group::TABLE {
             self.forget_group(connection_id, GroupKey::table(schema, table, group), reload, cx);
+        }
+    }
+
+    // One read fills both of a schema's groups, so they go together and stay open while it reloads.
+    fn forget_routines(&mut self, connection_id: &str, schema: &str, cx: &mut Context<Self>) {
+        let Some(tree) = self.trees.get_mut(connection_id) else { return };
+        let keys = GroupKey::schema(schema, Group::Functions).loaded_with();
+        let mut shown = !self.needle.is_empty();
+        for key in &keys {
+            tree.groups.remove(key);
+            shown |= tree.open_groups.contains(key);
+        }
+        if shown && let Some(conn) = self.connection.clone().filter(|c| c.id == connection_id) {
+            self.load_group(&conn, &keys[0], cx);
         }
     }
 
@@ -1082,10 +1179,10 @@ impl SchemaTree {
                     }
                 }
             };
-            let ddl = |open: bool| {
+            let ddl = |to: DdlUse| {
                 let (this, object) = (this.clone(), object.clone());
                 move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                    let _ = this.update(cx, |this, cx| this.with_ddl(object.clone(), open, window, cx));
+                    let _ = this.update(cx, |this, cx| this.with_ddl(object.clone(), to, window, cx));
                 }
             };
             let copy = |text: String| {
@@ -1145,8 +1242,8 @@ impl SchemaTree {
                         .item(PopupMenuItem::new(t(cx, "sidebar.backup")).on_click(backup))
                 })
                 .separator()
-                .item(PopupMenuItem::new(t(cx, "sidebar.copyDDL")).on_click(ddl(false)))
-                .item(PopupMenuItem::new(t(cx, "sidebar.openDDLInTab")).on_click(ddl(true)))
+                .item(PopupMenuItem::new(t(cx, "sidebar.copyDDL")).on_click(ddl(DdlUse::Copy)))
+                .item(PopupMenuItem::new(t(cx, "sidebar.openDDLInTab")).on_click(ddl(DdlUse::Open)))
                 .separator()
                 .item(
                     PopupMenuItem::new(t(cx, "sidebar.insertName"))
@@ -1264,16 +1361,21 @@ impl SchemaTree {
         let primary_index = object.kind == ObjectKind::Index && row.badge == Some(Badge::Pk);
         let has_ddl = !(primary_index && driver == DriverType::ClickHouse);
         let drop = (!primary_index && drop.supported(&driver)).then_some(drop);
+        let routine = is_routine(&object.kind);
         move |menu, _, cx| {
-            let ddl = |open: bool| {
+            let ddl = |to: DdlUse| {
                 let (this, object) = (this.clone(), object.clone());
                 move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                    let _ = this.update(cx, |this, cx| this.with_ddl(object.clone(), open, window, cx));
+                    let _ = this.update(cx, |this, cx| this.with_ddl(object.clone(), to, window, cx));
                 }
             };
-            menu.when(has_ddl, |menu| {
-                menu.item(PopupMenuItem::new(t(cx, "sidebar.copyDDL")).on_click(ddl(false)))
-                    .item(PopupMenuItem::new(t(cx, "sidebar.openDDLInTab")).on_click(ddl(true)))
+            menu.when(routine, |menu| {
+                let edit = PopupMenuItem::new(t(cx, "sidebar.editInNewTab")).disabled(!writable);
+                menu.item(edit.on_click(ddl(DdlUse::Edit)))
+            })
+            .when(has_ddl, |menu| {
+                menu.item(PopupMenuItem::new(t(cx, "sidebar.copyDDL")).on_click(ddl(DdlUse::Copy)))
+                    .item(PopupMenuItem::new(t(cx, "sidebar.openDDLInTab")).on_click(ddl(DdlUse::Open)))
                     .separator()
             })
             .item(Self::copy_item(object.name.clone(), cx))
@@ -1329,8 +1431,12 @@ impl SchemaTree {
     fn collapse_cursor(&mut self, cx: &mut Context<Self>) {
         let Some(ix) = self.cursor_index() else { return };
         let (kind, depth) = (self.rows[ix].kind.clone(), self.rows[ix].depth);
-        let kept_open =
-            matches!(kind, RowKind::Schema { kept_open: true, .. } | RowKind::Table { kept_open: true, .. });
+        let kept_open = matches!(
+            kind,
+            RowKind::Schema { kept_open: true, .. }
+                | RowKind::Table { kept_open: true, .. }
+                | RowKind::Group { kept_open: true, .. }
+        );
         if Self::open_state(&kind) == Some(true) && !kept_open {
             return self.activate(kind, cx);
         }
@@ -1376,9 +1482,11 @@ impl SchemaTree {
         self.put_cursor(target, cx);
     }
 
-    fn activate_cursor(&mut self, cx: &mut Context<Self>) {
-        if let Some(ix) = self.cursor_index() {
-            self.activate(self.rows[ix].kind.clone(), cx);
+    fn activate_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.cursor_index() else { return };
+        match self.rows[ix].kind.clone() {
+            RowKind::Object { row, .. } if is_routine(&row.object.kind) => self.open_routine(row.object, window, cx),
+            kind => self.activate(kind, cx),
         }
     }
 
@@ -1436,13 +1544,13 @@ impl SchemaTree {
                 self.table_row(base, schema, table, expanded, (ring, clearance), cx)
             }
             RowKind::Column { column, schema, table, view } => self.column_row(base, column, schema, table, view, cx),
-            RowKind::Group { key, expanded, count: objects } => clickable(base, hover)
+            RowKind::Group { key, expanded, count, .. } => clickable(base, hover)
                 .text_size(TEXT_SM)
                 .text_color(muted)
                 .child(chevron(expanded, ICON_XS))
                 .child(icon(group_icon(key.group)))
                 .child(div().flex_1().min_w_0().truncate().child(t(cx, &format!("sidebar.group.{}", key.group.key()))))
-                .children(objects.map(|n| count_label(n.to_string(), muted)))
+                .children(count.map(|text| count_label(text, muted)))
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_group(key.clone(), cx)))
                 .into_any_element(),
             RowKind::Object { row, schema, table } => self.object_row(base, &row, schema, table, cx),
@@ -1647,9 +1755,20 @@ impl SchemaTree {
         };
         // The group's row already shows its icon, and every index would say IDX, so neither repeats here.
         let shown_badge = row.badge.filter(|badge| *badge != Badge::Index);
+        // The label starts with the name, which is all a search matches.
+        let found = match_ranges(&row.object.name, &self.needle).into_iter().map(|at| (at, search_mark(theme.primary)));
+        let label = StyledText::new(row.label.clone()).with_highlights(found);
+        let routine = is_routine(&row.object.kind).then(|| row.object.clone());
         column_line(base)
             .hover(|s| s.bg(theme.sidebar_accent))
-            .child(mono(div()).flex_shrink_0().max_w(relative(0.7)).truncate().child(row.label.clone()))
+            .when_some(routine, |el, object| {
+                el.on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if event.click_count() >= 2 {
+                        this.open_routine(object.clone(), window, cx);
+                    }
+                }))
+            })
+            .child(mono(div()).flex_shrink_0().max_w(relative(0.7)).truncate().child(label))
             .children(shown_badge.map(|b| form::badge(t(cx, &format!("sidebar.badge.{}", b.key())), badge_color)))
             .child(
                 mono(div())
@@ -2005,8 +2124,21 @@ fn group_icon(group: Group) -> Lucide {
         Group::Indexes => Lucide::ListTree,
         Group::Constraints => Lucide::KeyRound,
         Group::Triggers => Lucide::Zap,
-        Group::Routines => Lucide::SquareFunction,
+        Group::Functions => Lucide::SquareFunction,
+        Group::Procedures => Lucide::SquareTerminal,
     }
+}
+
+fn is_routine(kind: &ObjectKind) -> bool {
+    matches!(kind, ObjectKind::Function | ObjectKind::Procedure)
+}
+
+// Edit opens a function or procedure as a script that replaces it.
+#[derive(Clone, Copy, PartialEq)]
+enum DdlUse {
+    Copy,
+    Open,
+    Edit,
 }
 
 impl Render for SchemaTree {
@@ -2055,7 +2187,7 @@ impl Render for SchemaTree {
                 .on_action(cx.listener(|this, _: &CursorDown, _, cx| this.move_cursor(1, cx)))
                 .on_action(cx.listener(|this, _: &CursorFirst, _, cx| this.move_cursor(isize::MIN, cx)))
                 .on_action(cx.listener(|this, _: &CursorLast, _, cx| this.move_cursor(isize::MAX, cx)))
-                .on_action(cx.listener(|this, _: &ActivateRow, _, cx| this.activate_cursor(cx)))
+                .on_action(cx.listener(|this, _: &ActivateRow, window, cx| this.activate_cursor(window, cx)))
                 .on_action(cx.listener(|this, _: &CollapseRow, _, cx| this.collapse_cursor(cx)))
                 .on_action(cx.listener(|this, _: &ExpandRow, _, cx| this.expand_cursor(cx)))
                 .child(
@@ -2100,7 +2232,7 @@ impl SchemaTree {
                     RowKind::Table { table, .. } => (table.name.clone(), table.kind.clone()),
                     RowKind::Column { column, .. } => (column.name.clone(), column.data_type.clone()),
                     RowKind::Group { key, count, .. } => {
-                        (key.group.key().to_string(), count.map(|c| c.to_string()).unwrap_or_default())
+                        (key.group.key().to_string(), count.clone().unwrap_or_default())
                     }
                     RowKind::Object { row, .. } => {
                         (row.label.clone(), format!("{} {}", row.badge.map_or("", |b| b.key()), row.detail))
@@ -2151,7 +2283,7 @@ impl SchemaTree {
     pub(crate) fn open_table_ddl(&mut self, schema: &str, table: &str, window: &mut Window, cx: &mut Context<Self>) {
         let object =
             ObjectRef { schema: schema.into(), name: table.into(), kind: ObjectKind::Table, ..Default::default() };
-        self.with_ddl(object, true, window, cx);
+        self.with_ddl(object, DdlUse::Open, window, cx);
     }
 
     pub(crate) fn import_into(&mut self, schema: &str, table: &str, window: &mut Window, cx: &mut Context<Self>) {

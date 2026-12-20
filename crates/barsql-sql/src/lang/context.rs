@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 
-use barsql_core::DriverType;
+use barsql_core::{DriverType, SqlDialect};
 
 use super::tokens::{Token, TokenKind, is_ident_like, is_keyword, is_punct, tokenize};
 
@@ -108,6 +108,12 @@ pub enum CursorSlot {
         in_filter: bool,
         expects_expr: bool,
     },
+    // The name after CALL, or EXEC on SQL Server. `schema` is a qualifier typed before it.
+    Routine {
+        schema: Option<String>,
+        prefix: String,
+        replace_len: usize,
+    },
 }
 
 impl CursorSlot {
@@ -131,7 +137,8 @@ impl CursorSlot {
             | Self::Value { replace_len, .. }
             | Self::OrderGroup { replace_len, .. }
             | Self::Limit { replace_len, .. }
-            | Self::General { replace_len, .. } => *replace_len,
+            | Self::General { replace_len, .. }
+            | Self::Routine { replace_len, .. } => *replace_len,
             Self::None | Self::FilterStart => 0,
         }
     }
@@ -404,6 +411,10 @@ fn analyze(before: &str, driver: Option<&DriverType>) -> SqlCursor {
     let replace_len = partial_tok.map_or(0, |p| len - p.start);
     shape.after_on_keyword = shape.has_join && (is_keyword(prev, "on") || partial_tok.is_some_and(|p| p.lower == "on"));
 
+    if let Some(slot) = routine_slot(&code, partial, &prefix, replace_len, driver) {
+        return SqlCursor { slot, shape };
+    }
+
     // After `alias.` or `schema.table.`, with or without a partial word.
     if is_punct(prev, ".") && is_ident_like(at(ce - 2)) {
         let mut segments = vec![at(ce - 2).map(Token::ident_text).unwrap_or_default()];
@@ -432,6 +443,40 @@ fn analyze(before: &str, driver: Option<&DriverType>) -> SqlCursor {
     let caret = Caret { code, partial, complete_end, prefix, replace_len };
     let slot = caret.clause_slot(&m, &shape).unwrap_or_else(|| caret.general(&m, &shape));
     SqlCursor { slot, shape }
+}
+
+// Words a CALL follows inside a routine's body, as a statement of its own.
+const CALL_LEADS: [&str; 6] = ["begin", "then", "else", "do", "loop", "repeat"];
+// T-SQL's EXEC starts a statement anywhere but in a permission or an EXECUTE AS clause.
+const NOT_EXEC_LEADS: [&str; 4] = ["grant", "revoke", "deny", "with"];
+
+// The caret on the procedure name of `CALL name`, `CALL schema.name` or T-SQL's `EXEC [@rc =] name`.
+fn routine_slot(
+    code: &[&Token],
+    partial: Option<usize>,
+    prefix: &str,
+    replace_len: usize,
+    driver: Option<&DriverType>,
+) -> Option<CursorSlot> {
+    let tsql = driver.and_then(DriverType::dialect) == Some(SqlDialect::TSql);
+    let mut at = partial.unwrap_or(code.len());
+    let mut schema = None;
+    if at >= 2 && code[at - 1].is_punct(".") && code[at - 2].is_ident_like() {
+        schema = Some(code[at - 2].ident_text());
+        at -= 2;
+    }
+    if tsql && schema.is_none() && at >= 2 && code[at - 1].text == "=" && code[at - 2].text.starts_with('@') {
+        at -= 2;
+    }
+    let keyword = code[..at].last()?;
+    let lead = at.checked_sub(2).map(|i| code[i]);
+    let starts = if tsql {
+        (keyword.is_keyword("exec") || keyword.is_keyword("execute"))
+            && !lead.is_some_and(|t| t.is_punct(",") || NOT_EXEC_LEADS.iter().any(|w| t.is_keyword(w)))
+    } else {
+        keyword.is_keyword("call") && lead.is_none_or(|t| t.is_punct(";") || CALL_LEADS.iter().any(|w| t.is_keyword(w)))
+    };
+    starts.then(|| CursorSlot::Routine { schema, prefix: prefix.to_string(), replace_len })
 }
 
 // Caret touching a just-typed clause keyword like `WHERE|` or `ORDER BY|`. Offer the clause body with

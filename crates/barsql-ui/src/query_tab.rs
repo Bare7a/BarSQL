@@ -4,6 +4,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use barsql_app::{BarApp, BuilderRef, EditorTab, RunEvent, TablePlace};
 use barsql_core::{ConnectionConfig, DatabaseInfo, SavedQuery, SchemaFilter, scope};
+use barsql_sql::catalog_changes::{CatalogChange, catalog_changes};
 use barsql_sql::design;
 use barsql_sql::lang::{self, TxnControl, detect_transaction_control};
 use barsql_sql::params::{find_params, param_names, substitute};
@@ -188,6 +189,8 @@ pub struct QueryTab {
     results: Entity<ResultsPanel>,
     running: Option<Running>,
     txn: TxnState,
+    // What runs changed in the catalog, held while an open transaction could still roll it back.
+    ddl_pending: Vec<CatalogChange>,
     run_origin: Option<RunOrigin>,
     // Server error the user jumped to. Squiggled until the next edit or run.
     query_error: Option<(Range<usize>, String)>,
@@ -346,6 +349,7 @@ impl QueryTab {
             results,
             running: None,
             txn: TxnState::Idle,
+            ddl_pending: Vec::new(),
             run_origin: None,
             query_error: None,
             diagnostics: Task::ready(()),
@@ -1093,6 +1097,11 @@ impl QueryTab {
             return;
         }
         self.results.update(cx, |results, cx| results.clear(cx));
+        // Off the UI thread, as a big script takes a while to read and only the run's end needs it.
+        let scan = {
+            let (driver, sql) = (self.connection.driver.clone(), sql.clone());
+            cx.background_spawn(async move { catalog_changes(&driver, &sql) })
+        };
         let bar = state::bar(cx);
         let (connection_id, tab_id) = (self.connection.id.clone(), self.id.clone());
         let start = state::spawn(cx, async move { bar.execute_query_stream(&connection_id, &tab_id, &sql).await });
@@ -1121,7 +1130,15 @@ impl QueryTab {
                 }
                 None => {}
             }
-            let _ = this.update(cx, |this, cx| this.finish_run(failed, cx));
+            let changes = scan.await;
+            let _ = this.update(cx, |this, cx| {
+                for change in changes {
+                    if !this.ddl_pending.contains(&change) {
+                        this.ddl_pending.push(change);
+                    }
+                }
+                this.finish_run(failed, cx)
+            });
         });
         self.start_running(work, cx);
     }
@@ -1145,10 +1162,19 @@ impl QueryTab {
         self.running = None;
         self.results.update(cx, |results, cx| results.set_running(None, cx));
         self.sync_transaction(failed, cx);
+        self.refresh_catalog(cx);
         cx.emit(QueryTabEvent::RunFinished);
         // A tab opened while the server was down gets its schema once a run gets through.
         schema::ensure_loaded(&self.connection.id, self.connection.driver.clone(), cx);
         cx.notify();
+    }
+
+    // A failed or unrun statement only costs a needless load. DDL that a rollback can undo waits for the commit.
+    fn refresh_catalog(&mut self, cx: &mut Context<Self>) {
+        let held = self.txn != TxnState::Idle && self.connection.driver.capabilities().transactional_ddl;
+        if !held && !self.ddl_pending.is_empty() {
+            schema::refresh_after_ddl(&self.connection.id, &std::mem::take(&mut self.ddl_pending), cx);
+        }
     }
 
     fn track_statement(&mut self, failed: bool) {
@@ -1197,6 +1223,10 @@ impl QueryTab {
             let Some(result) = work.await else { return };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.sync_transaction(false, cx);
+                if control == TxnControl::Rollback && result.is_ok() {
+                    this.ddl_pending.clear();
+                }
+                this.refresh_catalog(cx);
                 let message = match control {
                     TxnControl::Begin => "results.txnBegin",
                     TxnControl::Commit => "results.txnCommit",

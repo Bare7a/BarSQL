@@ -82,6 +82,7 @@
       "aggregateFunction": "агрегатна функция",
       "windowFunction": "прозоречна функция",
       "tableFunction": "таблична функция",
+      "procedure": "процедура",
       "signaturesCount_one": "{{count}} сигнатура",
       "signaturesCount_other": "{{count}} сигнатури",
       "moreSignatures_one": "+{{count}} още сигнатура",
@@ -256,7 +257,17 @@
     "moveQueryTo": "Премести в",
     "filterSchemas": "Филтриране на схеми и таблици…",
     "schemasFiltered": "Филтърът скрива всички схеми",
-    "tablesFiltered": "Филтърът скрива всички таблици"
+    "tablesFiltered": "Филтърът скрива всички таблици",
+    "searchSchema": "Търсене в схемата",
+    "editInNewTab": "Редактирай в нов таб",
+    "group": {
+      "functions": "Функции",
+      "procedures": "Процедури"
+    },
+    "empty": {
+      "functions": "Няма функции",
+      "procedures": "Няма процедури"
+    }
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",

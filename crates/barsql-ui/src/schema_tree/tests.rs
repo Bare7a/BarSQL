@@ -1,19 +1,21 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use barsql_core::{ColumnInfo, ConnectionConfig, DriverType, ObjectKind, ObjectRef, SchemaFilter, SqlDialect};
+use barsql_core::{
+    ColumnInfo, ConnectionConfig, DriverType, ObjectKind, ObjectRef, RoutineInfo, SchemaFilter, SqlDialect,
+};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Entity, Modifiers, MouseButton, MouseDownEvent, TestAppContext, VisualTestContext};
 
-use super::per_connection::GroupKey;
+use super::per_connection::{GroupKey, GroupState};
 use super::{
-    SchemaTree, SchemaTreeEvent, column_details, column_icon, column_matches, group_icon, match_ranges, relation_look,
-    search_mark, table_matches, type_label, type_needle, unbroken_paths,
+    DdlUse, SchemaTree, SchemaTreeEvent, column_details, column_icon, column_matches, group_icon, match_ranges,
+    relation_look, search_mark, table_matches, type_label, type_needle, unbroken_paths,
 };
 use crate::assets::AppAssets;
 use crate::i18n::I18n;
-use crate::schema_objects::{Group, group_key};
+use crate::schema_objects::{Group, group_key, routine_rows, schema_group_key};
 use crate::state;
 use crate::test_support::{Env, in_root, settle};
 
@@ -117,7 +119,7 @@ fn every_icon_the_tree_can_draw_is_shipped() {
     icons.push(column_icon(&ColumnInfo { is_foreign: true, ..column("c", "text") }, pg));
     icons
         .extend([ObjectKind::Table, ObjectKind::View, ObjectKind::MaterializedView].iter().map(|k| relation_look(k).0));
-    icons.extend([Group::Indexes, Group::Constraints, Group::Triggers, Group::Routines].map(group_icon));
+    icons.extend(Group::TABLE.into_iter().chain(Group::SCHEMA).map(group_icon));
     for icon in icons {
         let path = icon.path();
         assert!(AppAssets.load(&path).ok().flatten().is_some(), "{path}");
@@ -416,13 +418,133 @@ fn refresh_reloads_and_forgets_loaded_groups(cx: &mut TestAppContext) {
     let id = env.connection.id.clone();
     let (tree, cx) = open(&env, cx);
     connect(&tree, cx);
-    let key = crate::schema_objects::routines_key(&id, "main");
-    tree.update(cx, |tree, cx| tree.toggle_group(GroupKey::routines("main"), cx));
+    tree.update(cx, |tree, cx| tree.toggle_table("main", "things", cx));
+    settle(cx, has(&tree, "c:main.things.id"));
+    let key = group_key(&id, "main", "things", Group::Indexes);
+    tree.update(cx, |tree, cx| tree.toggle_group(GroupKey::table("main", "things", Group::Indexes), cx));
     settle(cx, has(&tree, &format!("n:{key}")));
     env.runtime.block_on(env.bar.execute_query(&id, "CREATE TABLE later (id INTEGER)")).unwrap();
     tree.update(cx, |tree, cx| tree.refresh(cx));
     settle(cx, has(&tree, "t:main.later"));
     assert!(!ids(&tree, cx).contains(&format!("n:{key}")), "groups start collapsed again");
+}
+
+// DDL a query tab ran shows without a Refresh: the lists load again in place, and an open group with them.
+#[gpui_kit::test]
+fn ddl_from_a_query_tab_reloads_the_lists_and_open_groups_in_place(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let id = env.connection.id.clone();
+    let (tree, cx) = open(&env, cx);
+    connect(&tree, cx);
+    tree.update(cx, |tree, cx| tree.toggle_table("main", "things", cx));
+    settle(cx, has(&tree, "c:main.things.id"));
+    let key = group_key(&id, "main", "things", Group::Indexes);
+    tree.update(cx, |tree, cx| tree.toggle_group(GroupKey::table("main", "things", Group::Indexes), cx));
+    settle(cx, has(&tree, &format!("n:{key}")));
+    let script = "CREATE TABLE later (id INTEGER); CREATE INDEX things_name ON things(name)";
+    for sql in script.split("; ") {
+        env.runtime.block_on(env.bar.execute_query(&id, sql)).unwrap();
+    }
+    let changes = barsql_sql::catalog_changes::catalog_changes(&DriverType::Sqlite, script);
+    cx.update(|_, cx| crate::schema::refresh_after_ddl(&id, &changes, cx));
+    assert!(has(&tree, "c:main.things.id")(cx), "the rows stay while the lists load");
+    settle(cx, has(&tree, "t:main.later"));
+    settle(cx, has(&tree, &format!("o:{key}:things_name")));
+}
+
+// SQLite stores no routines, so the tree is told it shows a server that does, with these listed in main.
+fn show_routines(tree: &Entity<SchemaTree>, env: &Env, cx: &mut VisualTestContext, names: &[(&str, ObjectKind)]) {
+    let server = ConnectionConfig { driver: DriverType::Postgres, ..env.connection.clone() };
+    let routine = |(name, kind): &(&str, ObjectKind)| RoutineInfo {
+        name: name.to_string(),
+        schema: "main".into(),
+        kind: kind.clone(),
+        ..Default::default()
+    };
+    let id = env.connection.id.clone();
+    tree.update(cx, |tree, cx| {
+        tree.set_connection(Some(server), cx);
+        for (group, rows) in routine_rows(names.iter().map(routine).collect()) {
+            tree.trees.entry(&id).groups.insert(GroupKey::schema("main", group), GroupState::Loaded(rows));
+        }
+        tree.rebuild(cx);
+    });
+}
+
+#[gpui_kit::test]
+fn functions_and_procedures_list_apart_and_a_search_finds_them_by_name(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let id = env.connection.id.clone();
+    let (tree, cx) = open(&env, cx);
+    connect(&tree, cx);
+    let names = [
+        ("order_total", ObjectKind::Function),
+        ("tidy_text", ObjectKind::Function),
+        ("tidy_orders", ObjectKind::Procedure),
+        ("purge_logs", ObjectKind::Procedure),
+    ];
+    show_routines(&tree, &env, cx, &names);
+    let (functions, procedures) =
+        (schema_group_key(&id, "main", Group::Functions), schema_group_key(&id, "main", Group::Procedures));
+    let folders = [format!("g:{functions}"), format!("g:{procedures}")];
+    let rows = ids(&tree, cx);
+    assert!(rows.ends_with(&folders), "both folders, closed, under the tables: {rows:?}");
+
+    tree.update(cx, |tree, cx| tree.set_needle("tidy".into(), cx));
+    let found = [&folders[0], &format!("o:{functions}:tidy_text"), &folders[1], &format!("o:{procedures}:tidy_orders")];
+    assert_eq!(ids(&tree, cx), ["s:main"].into_iter().chain(found.map(String::as_str)).collect::<Vec<_>>());
+    let counts: Vec<String> = cx.update(|_, cx| {
+        let rows = &tree.read(cx).rows;
+        rows.iter()
+            .filter_map(|row| match &row.kind {
+                super::RowKind::Group { count, kept_open: true, .. } => count.clone(),
+                _ => None,
+            })
+            .collect()
+    });
+    assert_eq!(counts, ["1/2", "1/2"], "each folder held open on what it found");
+
+    tree.update(cx, |tree, cx| tree.set_needle("purge".into(), cx));
+    assert_eq!(ids(&tree, cx), ["s:main", &folders[1], &format!("o:{procedures}:purge_logs")]);
+    tree.update(cx, |tree, cx| tree.set_needle(String::new(), cx));
+    assert!(ids(&tree, cx).ends_with(&folders), "closed again once the search ends");
+}
+
+#[gpui_kit::test]
+fn a_search_loads_routines_and_a_failed_list_waits_for_its_folder(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let id = env.connection.id.clone();
+    let (tree, cx) = open(&env, cx);
+    connect(&tree, cx);
+    let server = ConnectionConfig { driver: DriverType::Postgres, ..env.connection.clone() };
+    tree.update(cx, |tree, cx| tree.set_connection(Some(server), cx));
+    let state = |cx: &mut VisualTestContext, group: Group| {
+        cx.update(|_, cx| {
+            match tree.read(cx).trees.get(&id).and_then(|t| t.groups.get(&GroupKey::schema("main", group))) {
+                Some(GroupState::Loading) => "loading",
+                Some(GroupState::Loaded(_)) => "loaded",
+                Some(GroupState::Failed) => "failed",
+                None => "unasked",
+            }
+        })
+    };
+    tree.update(cx, |tree, cx| tree.set_needle("tidy".into(), cx));
+    assert_eq!(state(cx, Group::Procedures), "loading");
+    settle(cx, |cx| state(cx, Group::Functions) == "loaded");
+
+    tree.update(cx, |tree, cx| {
+        for group in Group::SCHEMA {
+            tree.trees.entry(&id).groups.insert(GroupKey::schema("main", group), GroupState::Failed);
+        }
+        tree.set_needle("tidy_".into(), cx);
+    });
+    assert_eq!(state(cx, Group::Procedures), "failed", "the search doesn't ask again");
+    tree.update(cx, |tree, cx| {
+        tree.set_needle(String::new(), cx);
+        tree.toggle_group(GroupKey::schema("main", Group::Procedures), cx);
+    });
+    assert_eq!(state(cx, Group::Functions), "loading", "one list fills both folders");
+    settle(cx, has(&tree, &format!("n:{}", schema_group_key(&id, "main", Group::Procedures))));
 }
 
 fn error(tree: &Entity<SchemaTree>, cx: &mut VisualTestContext) -> Option<String> {
@@ -567,7 +689,7 @@ fn a_late_result_stays_with_its_own_connection(cx: &mut TestAppContext) {
         ObjectRef { schema: "main".into(), name: "things".into(), kind: ObjectKind::Table, ..Default::default() };
     let shown = other;
     tree.update_in(cx, |tree, window, cx| {
-        tree.with_ddl(things, true, window, cx);
+        tree.with_ddl(things, DdlUse::Open, window, cx);
         tree.set_connection(Some(shown), cx);
     });
     settle(cx, |_| !opened.borrow().is_empty());

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use barsql_core::{Check, ForeignKey, Identity, PrimaryKey, RefAction, StructColumn, StructIndex, TableStructure};
 use barsql_core::{
-    ColumnInfo, ConnectionStatus, ConstraintInfo, DatabaseInfo, DriverType, FunctionInfo, FunctionList,
+    ColumnInfo, ConnectionStatus, ConstraintInfo, DatabaseInfo, DriverType, FunctionInfo, FunctionKind, FunctionList,
     FunctionSignature, IndexInfo, ObjectKind, ObjectRef, QueryError, ReferencingKey, RoutineInfo, SchemaInfo,
     TableInfo, TableSize, TriggerInfo,
 };
@@ -398,44 +398,50 @@ impl MyEngine {
             .collect())
     }
 
-    // Stored functions only, since MySQL doesn't list its built-ins. The sys schema's helpers count as the
-    // server's own and need their schema.
+    // Stored functions and procedures only, since MySQL doesn't list its built-ins. The sys schema's helpers count as
+    // the server's own and need their schema.
     pub async fn list_functions(self: &Arc<Self>) -> Result<FunctionList, QueryError> {
         let (_, about) = self.text_rows("SELECT VERSION(), DATABASE()").await?;
         let (version, database) = about.first().map(|r| (string(r, 0), string(r, 1))).unwrap_or_default();
         let routines = self
             .rows(
-                "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, COALESCE(DTD_IDENTIFIER, ''), COALESCE(ROUTINE_COMMENT, '')
+                "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE, COALESCE(DTD_IDENTIFIER, ''),
+                    COALESCE(ROUTINE_COMMENT, '')
                 FROM information_schema.ROUTINES
-                WHERE ROUTINE_TYPE = 'FUNCTION'
+                WHERE ROUTINE_TYPE IN ('FUNCTION', 'PROCEDURE')
                     AND ROUTINE_SCHEMA NOT IN ('information_schema', 'performance_schema', 'mysql')
-                ORDER BY ROUTINE_SCHEMA, ROUTINE_NAME",
+                ORDER BY ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE",
                 (),
             )
             .await?;
         let params = self
             .rows(
-                "SELECT SPECIFIC_SCHEMA, SPECIFIC_NAME, COALESCE(PARAMETER_NAME, ''), COALESCE(DTD_IDENTIFIER, '')
+                "SELECT SPECIFIC_SCHEMA, SPECIFIC_NAME, ROUTINE_TYPE, COALESCE(PARAMETER_MODE, ''),
+                    COALESCE(PARAMETER_NAME, ''), COALESCE(DTD_IDENTIFIER, '')
                 FROM information_schema.PARAMETERS
-                WHERE ROUTINE_TYPE = 'FUNCTION' AND ORDINAL_POSITION > 0
+                WHERE ORDINAL_POSITION > 0
                     AND SPECIFIC_SCHEMA NOT IN ('information_schema', 'performance_schema', 'mysql')
-                ORDER BY SPECIFIC_SCHEMA, SPECIFIC_NAME, ORDINAL_POSITION",
+                ORDER BY SPECIFIC_SCHEMA, SPECIFIC_NAME, ROUTINE_TYPE, ORDINAL_POSITION",
                 (),
             )
             .await?;
-        let mut args: HashMap<(String, String), Vec<String>> = HashMap::new();
+        // A function and a procedure may share a name, and only a procedure's parameters show IN, OUT or INOUT.
+        let mut args: HashMap<(String, String, String), Vec<String>> = HashMap::new();
         for r in &params {
-            let arg = format!("{} {}", string(r, 2), string(r, 3)).trim().to_string();
-            args.entry((string(r, 0), string(r, 1))).or_default().push(arg);
+            let mode = if string(r, 2) == "PROCEDURE" { string(r, 3) } else { String::new() };
+            let arg = format!("{mode} {} {}", string(r, 4), string(r, 5)).trim().to_string();
+            args.entry((string(r, 0), string(r, 1), string(r, 2))).or_default().push(arg);
         }
         let functions = routines
             .iter()
             .map(|r| {
-                let (schema, name) = (string(r, 0), string(r, 1));
-                let args = args.remove(&(schema.clone(), name.clone())).unwrap_or_default().join(", ");
+                let (schema, name, routine_type) = (string(r, 0), string(r, 1), string(r, 2));
+                let procedure = routine_type == "PROCEDURE";
+                let args = args.remove(&(schema.clone(), name.clone(), routine_type)).unwrap_or_default().join(", ");
                 FunctionInfo {
-                    signatures: vec![FunctionSignature { args, returns: string(r, 2) }],
-                    description: string(r, 3),
+                    kind: if procedure { FunctionKind::Procedure } else { FunctionKind::Scalar },
+                    signatures: vec![FunctionSignature { args, returns: string(r, 3) }],
+                    description: string(r, 4),
                     qualified_only: schema != database,
                     source: if schema == "sys" { schema.clone() } else { String::new() },
                     name,

@@ -1,5 +1,9 @@
-use barsql_core::{DriverType, FunctionKind, SchemaInfo, TableInfo};
-use barsql_sql::lang::{Catalog, ColumnLookup, HoverQuery, HoverSubject, TableBinding, analyze_hover, parse_query};
+use std::sync::Arc;
+
+use barsql_core::{DriverType, FunctionInfo, FunctionKind, FunctionList, FunctionSignature, SchemaInfo, TableInfo};
+use barsql_sql::lang::{
+    Catalog, ColumnLookup, FunctionCatalog, HoverQuery, HoverSubject, TableBinding, analyze_hover, parse_query,
+};
 
 fn table(name: &str, kind: &str) -> TableInfo {
     TableInfo { schema: "public".into(), name: name.into(), kind: kind.into() }
@@ -175,6 +179,23 @@ fn describes_a_called_function() {
         other => panic!("{other:?}"),
     };
     assert!(doc.builtin && !doc.summary.is_empty() && !doc.signatures.is_empty(), "{doc:?}");
+}
+
+#[test]
+fn describes_a_called_procedure() {
+    let archive = FunctionInfo {
+        name: "archive_orders".into(),
+        schema: "public".into(),
+        kind: FunctionKind::Procedure,
+        signatures: vec![FunctionSignature { args: "days integer".into(), returns: String::new() }],
+        ..Default::default()
+    };
+    let list = FunctionList { functions: vec![archive], ..Default::default() };
+    let catalog = catalog().with_functions(Arc::new(FunctionCatalog::with_server(&DriverType::Postgres, list)));
+    let sql = "CALL archive_orders(30)";
+    let hovered = analyze_hover(sql, sql.find("archive").unwrap(), &parse_query(sql, &catalog), &catalog);
+    let Some(HoverSubject::Function(doc)) = hovered.map(|q| q.subject) else { panic!("no procedure") };
+    assert_eq!((doc.name.as_str(), doc.kind, doc.signatures.len()), ("archive_orders", FunctionKind::Procedure, 1));
 }
 
 #[test]

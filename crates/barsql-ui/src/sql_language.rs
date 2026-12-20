@@ -322,6 +322,8 @@ fn lsp_completion(item: lang::CompletionItem, range: LspRange) -> lsp_types::Com
         ItemKind::Class => CompletionItemKind::CLASS,
         ItemKind::Module => CompletionItemKind::MODULE,
         ItemKind::Function => CompletionItemKind::FUNCTION,
+        // LSP has no procedure kind, and nothing else here sends METHOD.
+        ItemKind::Procedure => CompletionItemKind::METHOD,
     };
     lsp_types::CompletionItem {
         kind: Some(kind),

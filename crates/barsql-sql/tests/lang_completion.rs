@@ -960,6 +960,115 @@ fn spread_out_letters_find_tables_and_columns() {
     assert_eq!(order, ["url_map", "user_roles"], "a prefix outranks spread letters");
 }
 
+fn server_procedure(name: &str, schema: &str, args: &str, qualified_only: bool) -> FunctionInfo {
+    FunctionInfo {
+        name: name.into(),
+        schema: schema.into(),
+        kind: FunctionKind::Procedure,
+        signatures: vec![FunctionSignature { args: args.into(), returns: String::new() }],
+        qualified_only,
+        ..Default::default()
+    }
+}
+
+// Two procedures callable as they are, one that needs its schema, and a function with a name like theirs.
+fn routines(driver: DriverType, schema: &str) -> Setup {
+    let mut setup = Setup::standard(driver.clone());
+    let list = FunctionList {
+        functions: vec![
+            server_procedure("archive_orders", schema, "days integer", false),
+            server_procedure("refresh_stats", schema, "", false),
+            server_procedure("close_period", "billing", "year integer", true),
+            server_function("archive_count", schema, false),
+        ],
+        ..Default::default()
+    };
+    let functions = Arc::new(FunctionCatalog::with_server(&driver, list));
+    let schemas = setup.catalog.schemas.clone();
+    setup.catalog = Catalog::new(driver, schemas, setup.catalog.tables.clone()).with_functions(functions);
+    setup
+}
+
+fn procedures_at(setup: &Setup, text: &str) -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = setup
+        .items(text)
+        .into_iter()
+        .filter(|i| i.kind == ItemKind::Procedure)
+        .map(|i| (i.label, i.insert_text))
+        .collect();
+    found.sort();
+    found
+}
+
+fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+    expected.iter().map(|(label, insert)| (label.to_string(), insert.to_string())).collect()
+}
+
+#[test]
+fn call_offers_procedures_with_their_parentheses() {
+    let setup = routines(PG, "public");
+    let all = [
+        ("archive_orders", "archive_orders($0)"),
+        ("close_period", "billing.close_period($0)"),
+        ("refresh_stats", "refresh_stats()"),
+    ];
+    assert_eq!(procedures_at(&setup, "CALL "), pairs(&all));
+    let offered: Vec<String> = setup.items("CALL ").into_iter().map(|i| i.label).collect();
+    assert!(!has(&offered, "archive_count"), "a function doesn't run with CALL");
+    assert!(has(&offered, "public"), "schemas to qualify a name with");
+    assert_eq!(procedures_at(&setup, "call arc"), pairs(&[all[0]]));
+    assert_eq!(procedures_at(&setup, "CALL billing.cl"), pairs(&[("close_period", "close_period($0)")]));
+    assert_eq!(procedures_at(&setup, "SELECT 1; CALL ref"), pairs(&[all[2]]));
+    assert_eq!(procedures_at(&setup, "CREATE PROCEDURE p() BEGIN CALL ref"), pairs(&[all[2]]), "a step of a body");
+    let item = setup.items("CALL arc").into_iter().find(|i| i.label == "archive_orders").unwrap();
+    assert_eq!(
+        (item.label_detail.as_deref(), item.detail.as_deref()),
+        (Some("(days integer)"), Some("procedure · public"))
+    );
+    assert!(item.snippet);
+    let text = "CALL arc";
+    assert_eq!(&text[completion_replace_range(text.len(), text, 0..0, Some(&PG))], "arc");
+    assert_eq!(procedures_at(&routines(DriverType::MySql, "shop"), "CALL ref"), pairs(&[all[2]]));
+}
+
+#[test]
+fn procedures_stay_out_of_everything_but_a_call() {
+    let setup = routines(PG, "public");
+    for text in ["SELECT arc", "SELECT * FROM arc", "SELECT call ", "CALL archive_orders(", "CALL archive_orders(1, "] {
+        assert!(procedures_at(&setup, text).is_empty(), "{text}: {:?}", procedures_at(&setup, text));
+    }
+    assert!(has(&functions("SELECT * FROM users WHERE abs"), "abs"), "functions are unaffected");
+    for driver in [DriverType::Sqlite, DriverType::ClickHouse] {
+        assert!(procedures_at(&routines(driver.clone(), "main"), "EXEC ").is_empty(), "{driver:?}");
+    }
+}
+
+#[test]
+fn exec_offers_procedures_without_parentheses_on_sql_server() {
+    let setup = routines(DriverType::SqlServer, "dbo");
+    let found = procedures_at(&setup, "EXEC ");
+    for wanted in [("archive_orders", "archive_orders"), ("close_period", "billing.close_period"), ("sp_who", "sp_who")]
+    {
+        assert!(found.contains(&(wanted.0.into(), wanted.1.into())), "{wanted:?} in {found:?}");
+    }
+    let labels = |text: &str| procedures_at(&setup, text).into_iter().map(|(label, _)| label).collect::<Vec<_>>();
+    assert_eq!(labels("EXEC sp_help"), ["sp_help", "sp_helpdb", "sp_helpindex", "sp_helptext"]);
+    assert_eq!(labels("EXECUTE @rc = arc"), ["archive_orders"]);
+    assert_eq!(labels("INSERT INTO log EXEC arc"), ["archive_orders"]);
+    assert!(labels("GRANT EXECUTE ").is_empty() && labels("CREATE PROCEDURE p WITH EXECUTE ").is_empty());
+    let item = setup.items("EXEC arc").into_iter().find(|i| i.label == "archive_orders").unwrap();
+    assert_eq!((item.label_detail.as_deref(), item.snippet), (Some(" days integer"), false));
+}
+
+#[test]
+fn statements_can_start_with_call_or_exec() {
+    assert!(has(&labels("CAL"), "CALL"));
+    assert!(has(&labels_in("CAL", DriverType::MySql), "CALL"));
+    assert!(has(&labels_in("EXE", DriverType::SqlServer), "EXEC"));
+    assert!(!has(&labels("EXE"), "EXEC") && !has(&labels_in("CAL", DriverType::Sqlite), "CALL"));
+    assert!(!has(&labels("SELECT * FROM users WHERE cal"), "CALL"), "only at the start");
+}
+
 // The editor hands over the schema cache's column lists; completion reads them in place.
 #[test]
 fn loaded_columns_are_shared_not_copied() {

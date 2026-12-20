@@ -82,6 +82,7 @@
       "aggregateFunction": "aggregate",
       "windowFunction": "window function",
       "tableFunction": "table function",
+      "procedure": "procedure",
       "signaturesCount_one": "{{count}} signature",
       "signaturesCount_other": "{{count}} signatures",
       "moreSignatures_one": "+{{count}} more signature",
@@ -271,7 +272,17 @@
     "moveQueryTo": "Move to",
     "filterSchemas": "Filter schemas and tables…",
     "schemasFiltered": "The filter hides every schema",
-    "tablesFiltered": "The filter hides every table"
+    "tablesFiltered": "The filter hides every table",
+    "searchSchema": "Search the schema",
+    "editInNewTab": "Edit in new tab",
+    "group": {
+      "functions": "Functions",
+      "procedures": "Procedures"
+    },
+    "empty": {
+      "functions": "No functions",
+      "procedures": "No procedures"
+    }
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",

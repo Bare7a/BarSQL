@@ -3,17 +3,17 @@
 - Tree view: schemas → tables / views → columns, then **indexes**, **constraints** and **triggers**
 - **Databases list** - on a connection with **Show all databases** on, the server's databases sit above the tree with their size, a dot for the ones open, and a lock for the ones your login can't open. Click one to show it in the tree, double-click to open a query tab on it. Pin the ones you use, filter a long list, show the system databases from the list's menu, and drag the line below it or collapse it to one row that names the database the tree shows. On MySQL / MariaDB and ClickHouse the tree then shows just that database
 - **New, rename and drop databases** - **New database…** sits in the Databases list's menu, and **Rename…** and **Drop…** in a database's right-click menu, each showing the SQL it will run. The connection's own database and the server's system ones are left alone, and MySQL / MariaDB have no rename. BarSQL closes its own connections to the database first, holds back while a tab has an open transaction, a running query or unsaved edits on it, and moves tabs along with a renamed database
-- Views are called out with their own icon and badge; **functions and procedures** close each schema
+- Views are called out with their own icon and badge; **Functions** and **Procedures** close each schema in folders of their own (PostgreSQL, MySQL / MariaDB and SQL Server; ClickHouse has functions only)
 - Tables show their size on disk from the catalog's own figures (PostgreSQL, MySQL / MariaDB, SQL Server and ClickHouse): PostgreSQL's and MySQL 8's are estimates as of their last statistics update, which MySQL 8 caches for up to a day, and **Refresh** reads them again
 - Columns show an icon for their type, and gold primary-key and blue foreign-key icons, as the grid and ER diagram do. Hover one for its full type, foreign-key target, default, whether it's generated, and the values an enum allows
-- Search tables and columns instantly, with the matches highlighted
+- Search tables, columns, functions and procedures instantly, with the matches highlighted
 - **Filter schemas and tables…** in the tree's options menu hides schemas, tables and views by name with include and exclude regexes, saved with the connection. On MySQL / MariaDB and ClickHouse the schema patterns filter the database lists too
-- Arrow keys move through the tree, `→` / `←` expand and collapse, and `Enter` expands a row or inserts a column's name
+- Arrow keys move through the tree, `→` / `←` expand and collapse, and `Enter` expands a row, inserts a column's name or opens a function or procedure to edit
 - **Click** a column to insert its name at the cursor
 - The 👁 button on a table (or **Browse data**) opens its rows in the grid, editable when it has a primary key
 - **Count rows** answers straight away, without opening a tab
 - **System views** - see what the server is doing (PostgreSQL activity, blocking and long-running queries; MySQL processes and open transactions; SQL Server requests, sessions and blocking; ClickHouse running queries) from the activity button above the tree or a connection's menu, and how a table is doing (statistics, index usage, ClickHouse parts, mutations and merges) from its menu. Each opens as an ordinary SQL tab and runs, so you can tweak it and run it again
-- Refresh the whole schema, or one schema from its right-click menu
+- Refresh the whole schema, or one schema from its right-click menu. DDL run in a query tab (`CREATE`, `ALTER`, `DROP`, `RENAME`…) needs neither: the tree, its open folders and autocomplete catch up once the run ends, or once its transaction commits where a rollback could undo it
 - **ER diagram** of a schema from its right-click menu, in a tab that comes back with the session - every table with all its columns, keys first, laid out so referenced tables stand left of the ones referencing them and the keys cross as little as possible. Drag to pan, zoom with the buttons, `⌘/Ctrl`+scroll or a pinch, and the fit button to see it all. Hover or click a table to light up its keys and neighbours, find one by name, show only the key columns, and double-click (or use the open button) to open it. Headers show each table's estimated rows where the engine keeps them, the empty search field counts the tables and foreign keys, and **Save as SVG** writes the diagram as drawn
 - **Compare schema…** with another schema or database of the same engine - missing and extra tables, added, dropped and changed columns, and a sync script you can copy or open in a tab
 
@@ -23,12 +23,14 @@ Each group row carries what you actually want at a glance: an index's columns an
 
 ## 📋 Copy DDL
 
-Right-click any object - table, view, index, constraint, trigger, function - for **Copy DDL** and **Open DDL in new tab**. The second opens an ordinary SQL tab, so the statement arrives with syntax highlighting, search and editing, ready to run or tweak.
+Right-click any object - table, view, index, constraint, trigger, function, procedure - for **Copy DDL** and **Open DDL in new tab**. The second opens an ordinary SQL tab, so the statement arrives with syntax highlighting, search and editing, ready to run or tweak.
 
 - **SQLite**, **libSQL**, **MySQL / MariaDB** and **ClickHouse** hand back the engine's own text (`sqlite_master`, `SHOW CREATE …`), so what you copy is what the server stored
 - **SQL Server** tables are composed from the catalog as well: identity and computed columns, keys with their clustering, foreign keys with their actions, checks, and indexes with `INCLUDE` and filters. Views, procedures, functions and triggers come from `OBJECT_DEFINITION`
 - **PostgreSQL** has no `SHOW CREATE TABLE`, so the statement is composed from the catalog: columns with their types, defaults, identity and generated expressions, collations, every table constraint, the indexes no constraint already implies, and `COMMENT ON` for anything documented
 - A table's DDL includes its standalone indexes, so pasting it elsewhere rebuilds the table whole
+
+A function or procedure also has **Edit in new tab**, which a double-click does too: its DDL opens as a script that replaces it when run. That's `ALTER` on SQL Server, `CREATE OR REPLACE` on PostgreSQL and ClickHouse, and on MySQL / MariaDB, which can't replace one in place, a `DROP` before the `CREATE` under a `DELIMITER` of its own (if the `CREATE` fails, run the fixed script again). On a read-only connection the double-click opens the plain DDL.
 
 ## 🛠️ Changing the Schema
 
@@ -36,7 +38,8 @@ The same menus change things, too:
 
 - **Tables and views** - Rename, Truncate (tables), Drop
 - **Columns** - Rename, Drop
-- **Indexes, constraints, triggers, functions and procedures** - Drop
+- **Indexes, constraints and triggers** - Drop
+- **Functions and procedures** - Edit in new tab, Drop
 
 Every change opens a dialog that shows the **exact SQL** it will run, written for your engine (`RENAME TABLE` on MySQL, `ALTER VIEW … RENAME` on PostgreSQL, `DELETE FROM` for a SQLite truncate, and so on). PostgreSQL adds **Cascade** and, for a truncate, **Restart identity**. If the server refuses - say, because a view depends on the table - the dialog stays open with its message, so you can tick Cascade and try again.
 

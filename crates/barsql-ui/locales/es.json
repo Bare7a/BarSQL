@@ -82,6 +82,7 @@
       "aggregateFunction": "agregación",
       "windowFunction": "función de ventana",
       "tableFunction": "función de tabla",
+      "procedure": "procedimiento",
       "signaturesCount_one": "{{count}} firma",
       "signaturesCount_other": "{{count}} firmas",
       "moreSignatures_one": "+{{count}} firma más",
@@ -256,7 +257,17 @@
     "moveQueryTo": "Mover a",
     "filterSchemas": "Filtrar esquemas y tablas…",
     "schemasFiltered": "El filtro oculta todos los esquemas",
-    "tablesFiltered": "El filtro oculta todas las tablas"
+    "tablesFiltered": "El filtro oculta todas las tablas",
+    "searchSchema": "Buscar en el esquema",
+    "editInNewTab": "Editar en una pestaña nueva",
+    "group": {
+      "functions": "Funciones",
+      "procedures": "Procedimientos"
+    },
+    "empty": {
+      "functions": "Sin funciones",
+      "procedures": "Sin procedimientos"
+    }
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",
