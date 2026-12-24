@@ -127,7 +127,7 @@ fn missing_entry_point(file: &Path, named: Option<&str>, bytes: &[u8]) -> Option
     (!found).then(|| format!("no {default} entry point; set the right one or give the file back its original name"))
 }
 
-// What SQLite looks for when none is set, after sqlite3_extension_init.
+// SQLite's guess, after sqlite3_extension_init.
 pub fn default_entry_point(file: &Path) -> String {
     entry_point(file, false)
 }
@@ -234,7 +234,7 @@ fn built_for(bytes: &[u8]) -> Option<(Format, Vec<Option<&'static str>>)> {
     }
 }
 
-// On Unix the library already opened, so this is its init, or a missing entry point (true).
+// True if the entry point is missing.
 fn load_failure(file: &Path, named: Option<&str>, err: &rusqlite::Error) -> (String, bool) {
     let message = match err {
         rusqlite::Error::SqliteFailure(_, Some(message)) => message.clone(),

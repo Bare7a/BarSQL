@@ -34,7 +34,7 @@ pub struct QueryError {
 pub struct ExtensionFailure {
     pub path: String,
     pub reason: String,
-    // It has no such entry point, so another name may load it.
+    // Another entry point may load it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub entry_point: bool,
 }

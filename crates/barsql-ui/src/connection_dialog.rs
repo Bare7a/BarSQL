@@ -1224,13 +1224,11 @@ impl ConnectionForm {
             self.extensions.iter().enumerate().map(|(ix, row)| self.extension_row(ix, row, window, cx)).collect();
         let theme = cx.theme();
         let label = t(cx, "connection.extensionsAdd");
-        // As wide as the rows' remove buttons, so it sits right under them at any zoom.
         let plus = h_flex()
             .debug_selector(|| "conn-extension-plus".into())
             .w(rems(form::TOOL_REM))
             .justify_center()
-            // Down onto the text's baseline.
-            .child(Icon::new(Lucide::Plus).size(ICON_XS).relative().top(rems(0.05)));
+            .child(Icon::new(Lucide::Plus).size(ICON_XS));
         let add = Button::new("conn-extension-add")
             .debug_selector(|| "conn-extension-add".into())
             .ghost()
@@ -1270,7 +1268,6 @@ impl ConnectionForm {
             .into_any_element()
     }
 
-    // The entry point's field stays closed, since few extensions need one.
     fn extension_row(&self, ix: usize, row: &Extension, window: &Window, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
         let (border, danger, muted) = (theme.border, theme.danger, theme.muted_foreground);
@@ -1283,7 +1280,7 @@ impl ConnectionForm {
         let entry_point = Self::value(&row.entry_point, cx);
         let named = !row.entry_point_open && !entry_point.trim().is_empty();
         let tip = SharedString::from(row.file.path.clone());
-        // Builds of a library differ in the end of their name and of their folder, so a long one keeps it.
+        // The ends tell builds apart.
         let line = || div().min_w_0().overflow_hidden().whitespace_nowrap();
         let file = v_flex()
             .id(("conn-extension-file", ix))
@@ -1338,8 +1335,7 @@ impl ConnectionForm {
                 )
                 .child(form::input(&row.entry_point, window, cx).flex_1())
         });
-        // Under the name.
-        let below = || div().pl(rems(ICON_SM.0 + 0.615)).pr(rems(0.385));
+        let under_name = || div().pl(rems(ICON_SM.0 + 0.615)).pr(rems(0.385));
         v_flex()
             .debug_selector(move || format!("conn-extension-{ix}"))
             .when(ix > 0, |el| el.border_t_1().border_color(border))
@@ -1354,8 +1350,8 @@ impl ConnectionForm {
                     .child(file)
                     .child(h_flex().flex_none().gap(rems(0.154)).child(edit).child(remove)),
             )
-            .children(error.map(|error| below().child(error)))
-            .children(field.map(|field| below().child(field)))
+            .children(error.map(|error| under_name().child(error)))
+            .children(field.map(|field| under_name().child(field)))
     }
 
     fn toggle_entry_point(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1367,7 +1363,6 @@ impl ConnectionForm {
         cx.notify();
     }
 
-    // Opens the entry point when that's what failed.
     fn mark_failed(&mut self, failed: Option<&ExtensionFailure>) {
         let row = failed.and_then(|failed| self.extensions.iter().position(|row| row.file.path.trim() == failed.path));
         self.failed_extension = failed.zip(row).map(|(failed, row)| (row, sentence(&failed.reason)));
@@ -1378,7 +1373,6 @@ impl ConnectionForm {
         }
     }
 
-    // A file already listed isn't added again.
     fn add_extensions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pick = file_dialogs::pick_extension_files(cx);
         cx.spawn_in(window, async move |this, cx| {
