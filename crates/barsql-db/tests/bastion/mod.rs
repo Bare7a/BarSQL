@@ -75,15 +75,19 @@ const HOST_KEY: &str = include_str!("../fixtures/bastion_host_ed25519");
 const CLIENT_KEY: &str = include_str!("../fixtures/client_ed25519.pub");
 
 pub async fn start_bastion() -> Bastion {
+    start_bastion_with(russh::Preferred::default()).await
+}
+
+pub async fn start_bastion_with(preferred: russh::Preferred) -> Bastion {
     let key = PrivateKey::from_openssh(HOST_KEY).expect("bastion key");
     let client_key = PublicKey::from_openssh(CLIENT_KEY).expect("client key");
     let public = key.public_key().clone();
-    let config = Arc::new(server::Config {
-        keys: vec![key],
-        auth_rejection_time: Duration::from_millis(10),
-        auth_rejection_time_initial: Some(Duration::ZERO),
-        ..Default::default()
-    });
+    let mut config = server::Config::default();
+    config.keys = vec![key];
+    config.auth_rejection_time = Duration::from_millis(10);
+    config.auth_rejection_time_initial = Some(Duration::ZERO);
+    config.preferred = preferred;
+    let config = Arc::new(config);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind bastion");
     let port = listener.local_addr().expect("bastion addr").port();
     let (kill, _) = broadcast::channel(1);

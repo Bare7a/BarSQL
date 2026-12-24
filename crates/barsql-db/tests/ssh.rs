@@ -6,7 +6,7 @@ use barsql_core::config::{SSH_AUTH_KEY, SSH_AUTH_PASSWORD};
 use barsql_core::{ConnectionConfig, DriverType, SshConfig};
 use barsql_db::Engine;
 use barsql_db::ssh::{SshOptions, SshTunnel, parse_private_key};
-use bastion::{PASSWORD, USER, known_hosts, start_bastion, start_echo};
+use bastion::{PASSWORD, USER, known_hosts, start_bastion, start_bastion_with, start_echo};
 use russh::keys::PublicKey;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -43,6 +43,15 @@ async fn the_tunnel_forwards_bytes_to_the_target() {
     let mut buf = [0u8; 8];
     stream.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, b"SELECT 1");
+}
+
+#[tokio::test]
+async fn a_bastion_with_only_a_large_dh_group_connects() {
+    let kex = vec![russh::kex::DH_G16_SHA512].into();
+    let bastion = start_bastion_with(russh::Preferred { kex, ..Default::default() }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let known = known_hosts(&dir, bastion.port, Some(&bastion.key));
+    SshTunnel::connect(&options(bastion.port, Some(known), PASSWORD)).await.expect("tunnel");
 }
 
 #[tokio::test]

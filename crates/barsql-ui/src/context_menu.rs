@@ -1,4 +1,5 @@
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::TOP_PRIORITY;
 use gpui_kit::component::input::{Copy, Cut, EditorState, InputState, Paste, SelectAll};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::native_menu::NativeMenu;
@@ -8,8 +9,8 @@ use gpui_kit::*;
 use crate::i18n::t;
 use crate::workspace::Workspace;
 
-// Same as gpui_base::POPUP_PRIORITY.
-const PRIORITY: usize = 100;
+// Over the dialogs, as their fields open it too, and under the toasts.
+const PRIORITY: usize = TOP_PRIORITY - 1;
 
 // An item that deletes or empties something. Its icon is red, as the dialog it opens is, and screen readers still
 // get its label, which a custom-drawn item would lose.
