@@ -2,35 +2,35 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use barsql_core::QueryError;
+use barsql_core::{ExtensionFile, QueryError};
 use rusqlite::{Connection, LoadExtensionGuard};
 
 use super::lite_error;
 
 // SQLite reports most mistakes as a missing file, so the common ones are checked first. Returns each function an
 // extension added, with the extension's name.
-pub(super) fn load(conn: &Connection, files: &[PathBuf]) -> Result<Vec<(String, String)>, QueryError> {
+pub(super) fn load(conn: &Connection, files: &[ExtensionFile]) -> Result<Vec<(String, String)>, QueryError> {
     let mut added = Vec::new();
     if files.is_empty() {
         return Ok(added);
     }
     let mut known = function_names(conn)?;
-    for path in files {
-        let shown = path.display().to_string();
-        let fail = |reason: String| QueryError::extension(&shown, reason);
-        let file = resolve(path).ok_or_else(|| fail("file not found".into()))?;
+    for ExtensionFile { path, entry_point, .. } in files {
+        let fail = |reason: String| QueryError::extension(path, reason);
+        let file = resolve(Path::new(path)).ok_or_else(|| fail("file not found".into()))?;
         if let Some(reason) = mismatch(&file) {
             return Err(fail(reason));
         }
         #[cfg(unix)]
         let _library = Library::open(&file).map_err(|reason| fail(with_quarantine_hint(&file, reason)))?;
+        let named = Some(entry_point.as_str()).filter(|name| !name.is_empty());
         // SAFETY: the user chose this library. Loading is on only for this call, so SQL can't load anything later.
         let loaded = unsafe {
             let _guard = LoadExtensionGuard::new(conn).map_err(|err| lite_error(&err))?;
-            conn.load_extension(&file, None::<&str>)
+            conn.load_extension(&file, named)
         };
         if let Err(err) = loaded {
-            return Err(fail(load_failure(&file, &err)));
+            return Err(fail(load_failure(&file, named, &err)));
         }
         let source = file.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
         for name in function_names(conn)? {
@@ -115,10 +115,19 @@ fn cut_short(header: &[u8], len: u64) -> Option<String> {
 }
 
 // Only a hint after a failed load: Mach-O can store exported names in pieces.
-fn missing_entry_point(file: &Path, bytes: &[u8]) -> Option<String> {
-    let names = ["sqlite3_extension_init".to_string(), entry_point(file, false), entry_point(file, true)];
-    let found = names.iter().any(|name| bytes.windows(name.len()).any(|window| window == name.as_bytes()));
-    (!found).then(|| format!("no {} entry point; give the file back its original name", names[1]))
+fn missing_entry_point(file: &Path, named: Option<&str>, bytes: &[u8]) -> Option<String> {
+    let has = |name: &str| bytes.windows(name.len()).any(|window| window == name.as_bytes());
+    if let Some(name) = named {
+        return (!has(name)).then(|| format!("no {name} entry point; check the spelling"));
+    }
+    let default = default_entry_point(file);
+    let found = has("sqlite3_extension_init") || has(&default) || has(&entry_point(file, true));
+    (!found).then(|| format!("no {default} entry point; set the right one or give the file back its original name"))
+}
+
+// What SQLite looks for when none is set, after sqlite3_extension_init.
+pub fn default_entry_point(file: &Path) -> String {
+    entry_point(file, false)
 }
 
 // SQLite's own rule: sqlite3_, the file name's letters (or letters and digits) before the first dot, minus "lib".
@@ -223,8 +232,8 @@ fn built_for(bytes: &[u8]) -> Option<(Format, Vec<Option<&'static str>>)> {
     }
 }
 
-// On Unix the library already opened, so this is the entry point SQLite takes from the file name, or its init.
-fn load_failure(file: &Path, err: &rusqlite::Error) -> String {
+// On Unix the library already opened, so this is a missing entry point, or its init.
+fn load_failure(file: &Path, named: Option<&str>, err: &rusqlite::Error) -> String {
     let message = match err {
         rusqlite::Error::SqliteFailure(_, Some(message)) => message.clone(),
         other => other.to_string(),
@@ -232,7 +241,7 @@ fn load_failure(file: &Path, err: &rusqlite::Error) -> String {
     if message.starts_with("error during initialization") {
         return message;
     }
-    std::fs::read(file).ok().and_then(|bytes| missing_entry_point(file, &bytes)).unwrap_or(message)
+    std::fs::read(file).ok().and_then(|bytes| missing_entry_point(file, named, &bytes)).unwrap_or(message)
 }
 
 // Opened before SQLite loads it. A failure keeps the loader's own reason (SQLite retries with the suffix added again
@@ -312,8 +321,11 @@ fn with_quarantine_hint(_: &Path, reason: String) -> String {
 mod tests {
     use std::path::Path;
 
+    use barsql_core::ExtensionFile;
+
     use super::{
-        Format, built_for, cut_short, entry_point, load, mismatched, missing_entry_point, own_format, resolve,
+        Format, built_for, cut_short, default_entry_point, entry_point, load, mismatched, missing_entry_point,
+        own_format, resolve,
     };
 
     fn elf(machine: u16) -> Vec<u8> {
@@ -368,6 +380,10 @@ mod tests {
 
     fn reason<T: std::fmt::Debug>(result: Result<T, barsql_core::QueryError>) -> String {
         result.unwrap_err().extension.expect("an extension failure").reason
+    }
+
+    fn listed(path: &Path) -> ExtensionFile {
+        ExtensionFile { path: path.display().to_string(), ..Default::default() }
     }
 
     #[test]
@@ -440,17 +456,31 @@ mod tests {
 
     #[test]
     fn entry_points_come_from_the_file_name_as_sqlite_makes_them() {
-        assert_eq!(entry_point(Path::new("/x/crsqlite.dylib"), false), "sqlite3_crsqlite_init");
-        assert_eq!(entry_point(Path::new("/usr/lib/libExample5.4.3.so"), false), "sqlite3_example_init");
+        assert_eq!(default_entry_point(Path::new("/x/crsqlite.dylib")), "sqlite3_crsqlite_init");
+        assert_eq!(default_entry_point(Path::new("/usr/lib/libExample5.4.3.so")), "sqlite3_example_init");
         assert_eq!(entry_point(Path::new("/usr/lib/libExample5.4.3.so"), true), "sqlite3_example5_init");
-        assert_eq!(entry_point(Path::new("mod_spatialite.dylib"), false), "sqlite3_modspatialite_init");
-        let renamed = Path::new("/x/crsqlite-darwin-aarch64.dylib");
-        assert_eq!(missing_entry_point(Path::new("/x/crsqlite.dylib"), b"..._sqlite3_crsqlite_init..."), None);
+        assert_eq!(default_entry_point(Path::new("mod_spatialite.dylib")), "sqlite3_modspatialite_init");
+    }
+
+    #[test]
+    fn a_missing_entry_point_is_named() {
+        let (named, renamed) = (Path::new("/x/crsqlite.dylib"), Path::new("/x/crsqlite-darwin-aarch64.dylib"));
+        let library = b"..._sqlite3_crsqlite_init...";
+        assert_eq!(missing_entry_point(named, None, library), None);
         assert_eq!(
-            missing_entry_point(renamed, b"..._sqlite3_crsqlite_init...").as_deref(),
-            Some("no sqlite3_crsqlitedarwinaarch_init entry point; give the file back its original name")
+            missing_entry_point(renamed, None, library).as_deref(),
+            Some(
+                "no sqlite3_crsqlitedarwinaarch_init entry point; set the right one or give the file back its \
+                 original name"
+            )
         );
-        assert_eq!(missing_entry_point(renamed, b"sqlite3_extension_init"), None, "the default name");
+        assert_eq!(missing_entry_point(renamed, None, b"sqlite3_extension_init"), None, "the default name");
+        assert_eq!(missing_entry_point(renamed, Some("sqlite3_crsqlite_init"), library), None);
+        assert_eq!(
+            missing_entry_point(named, Some("sqlite3_crsql_init"), library).as_deref(),
+            Some("no sqlite3_crsql_init entry point; check the spelling"),
+            "the file's own name doesn't count once one is set"
+        );
     }
 
     #[test]
@@ -468,13 +498,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         let missing = dir.path().join("missing.dylib");
-        let err = load(&conn, std::slice::from_ref(&missing)).unwrap_err();
+        let err = load(&conn, &[listed(&missing)]).unwrap_err();
         assert_eq!(err.message, "can't load extension missing.dylib: file not found");
         let failure = err.extension.unwrap();
         assert_eq!((failure.path, failure.reason.as_str()), (missing.display().to_string(), "file not found"));
         let text = dir.path().join("notes.txt");
         std::fs::write(&text, "hello").unwrap();
-        assert_eq!(reason(load(&conn, &[text])), "not a shared library");
+        assert_eq!(reason(load(&conn, &[listed(&text)])), "not a shared library");
     }
 
     #[cfg(unix)]
@@ -529,15 +559,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         let ok = build(dir.path(), "barsqlok", "return 0;");
-        assert_eq!(load(&conn, std::slice::from_ref(&ok)).expect("loads"), [], "it adds no functions");
+        assert_eq!(load(&conn, &[listed(&ok)]).expect("loads"), [], "it adds no functions");
 
         let renamed = dir.path().join(format!("barsqlok-renamed.{}", std::env::consts::DLL_EXTENSION));
         std::fs::copy(&ok, &renamed).unwrap();
-        let renamed = reason(load(&conn, &[renamed]));
-        assert_eq!(renamed, "no sqlite3_barsqlokrenamed_init entry point; give the file back its original name");
+        let renamed = reason(load(&conn, &[listed(&renamed)]));
+        assert_eq!(
+            renamed,
+            "no sqlite3_barsqlokrenamed_init entry point; set the right one or give the file back its original name"
+        );
 
         let failing = build(dir.path(), "barsqlfail", "return 1;");
-        let failed = reason(load(&conn, &[failing]));
+        let failed = reason(load(&conn, &[listed(&failing)]));
         assert!(failed.starts_with("error during initialization"), "{failed}");
 
         let sql = conn.query_row("SELECT load_extension(?1)", [ok.display().to_string()], |_| Ok(()));
@@ -548,17 +581,37 @@ mod tests {
         let body = "return sqlite3_barsqldep_init(db, err, api);";
         let needs = build_with(dir.path(), "barsqlneeds", import, body, &[&dependency]);
         std::fs::remove_file(&dependency).unwrap();
-        let missing = reason(load(&conn, &[needs]));
+        let missing = reason(load(&conn, &[listed(&needs)]));
         assert!(missing.contains("libbarsqldep"), "the loader's own, not SQLite's retry with the suffix: {missing}");
 
         let cut = dir.path().join(format!("barsqlcut.{}", std::env::consts::DLL_EXTENSION));
         let bytes = std::fs::read(&ok).unwrap();
         std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
-        let cut = reason(load(&conn, &[cut]));
+        let cut = reason(load(&conn, &[listed(&cut)]));
         assert_ne!(cut, "not a shared library", "past the header check");
         if own_format() == Format::Elf {
             assert_eq!(cut, "the file is incomplete; download or copy it again", "glibc would map it and crash");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_point_that_isnt_named_after_the_file_can_be_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let register = r#"return api->create_function(db, "barsql_compress", 0, 1, 0, barsql_noop, 0, 0);"#;
+        let built = build(dir.path(), "compress", register);
+        let library = dir.path().join(format!("libsqlitecompress.{}", std::env::consts::DLL_EXTENSION));
+        std::fs::copy(&built, &library).unwrap();
+        let set = |entry_point: &str| ExtensionFile { entry_point: entry_point.into(), ..listed(&library) };
+        assert_eq!(
+            reason(load(&conn, &[set("")])),
+            "no sqlite3_sqlitecompress_init entry point; set the right one or give the file back its original name"
+        );
+        let misspelt = reason(load(&conn, &[set("sqlite3_compres_init")]));
+        assert_eq!(misspelt, "no sqlite3_compres_init entry point; check the spelling");
+        let added = load(&conn, &[set("sqlite3_compress_init")]).expect("loads");
+        assert_eq!(added, [("barsql_compress".to_string(), "libsqlitecompress".to_string())]);
     }
 
     #[cfg(unix)]
@@ -575,7 +628,7 @@ mod tests {
         let renamed = dir.path().join(format!("barsqlonce-renamed.{}", std::env::consts::DLL_EXTENSION));
         std::fs::copy(&library, &renamed).unwrap();
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        assert!(reason(load(&conn, &[renamed])).starts_with("no "), "SQLite finds no entry point");
+        assert!(reason(load(&conn, &[listed(&renamed)])).starts_with("no "), "SQLite finds no entry point");
         assert_eq!(std::fs::read_to_string(&runs).unwrap(), "x");
     }
 
@@ -610,8 +663,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let register = r#"return api->create_function(db, "barsql_hello", 0, 1, 0, barsql_noop, 0, 0);"#;
         let library = build(dir.path(), "barsqlfn", register);
-        let options =
-            SqliteConnectOptions { path: dir.path().join("fn.db"), read_only: false, extensions: vec![library] };
+        let extensions = vec![listed(&library)];
+        let options = SqliteConnectOptions { path: dir.path().join("fn.db"), read_only: false, extensions };
         let engine = SqliteEngine::connect(options).await.expect("connects");
         let functions = engine.list_functions().await.unwrap().functions;
         let find = |name: &str| functions.iter().find(|f| f.name == name).map(|f| (f.builtin, f.source.as_str()));

@@ -1648,7 +1648,7 @@ impl Workspace {
             color: parse_color(&connection.color),
             read_only: connection.read_only,
             protected: connection.confirm_changes,
-            extensions: connection.active_extensions().map(|path| path_parts(path).1.to_string()).collect(),
+            extensions: connection.active_extensions().map(|file| path_parts(&file.path).1.to_string()).collect(),
             ai: connection.mcp.then_some(match connection.mcp_changes && !connection.read_only {
                 true => AiAccess::Write,
                 false => AiAccess::Read,

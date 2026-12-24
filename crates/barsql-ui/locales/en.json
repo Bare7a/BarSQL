@@ -163,6 +163,8 @@
     "extensionsEmpty": "No extensions yet. Add a library file with +.",
     "extensionsAdd": "Add extension",
     "extensionsRemove": "Remove extension",
+    "extensionsEntryPoint": "Entry point",
+    "extensionsEntryPointHint": "The selected extension's init function. Leave it empty if it's named after the file.",
     "hostRequired": "Host is required.",
     "usernameRequired": "Username is required.",
     "urlScheme": "The database URL must start with libsql://, https://, http://, wss:// or ws://.",

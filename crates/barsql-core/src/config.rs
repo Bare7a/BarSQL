@@ -295,6 +295,9 @@ pub struct ExtensionsConfig {
 pub struct ExtensionFile {
     #[serde(default)]
     pub path: String,
+    // Empty, SQLite goes by the file's name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub entry_point: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -387,10 +390,10 @@ impl ConnectionConfig {
         }
     }
 
-    pub fn active_extensions(&self) -> impl Iterator<Item = &str> {
+    pub fn active_extensions(&self) -> impl Iterator<Item = &ExtensionFile> {
         let on = self.extensions.enabled && self.driver.capabilities().extensions;
         let files: &[ExtensionFile] = if on { &self.extensions.files } else { &[] };
-        files.iter().map(|file| file.path.as_str())
+        files.iter()
     }
 
     // A save between two configs that connect alike keeps an open connection.
@@ -434,8 +437,11 @@ impl ConnectionConfig {
                 raw.push_str(&format!("|{label}={value}"));
             }
         }
-        for path in self.active_extensions() {
-            raw.push_str(&format!("|extension={path}"));
+        for file in self.active_extensions() {
+            raw.push_str(&format!("|extension={}", file.path));
+            if !file.entry_point.is_empty() {
+                raw.push_str(&format!("|entryPoint={}", file.entry_point));
+            }
         }
         hex::encode(Sha256::digest(raw.as_bytes()))
     }
@@ -484,6 +490,7 @@ impl ExtensionsConfig {
     fn normalize(&mut self) {
         for file in &mut self.files {
             trim_in_place(&mut file.path);
+            trim_in_place(&mut file.entry_point);
         }
         self.files.retain(|file| !file.path.is_empty());
     }
@@ -852,13 +859,17 @@ mod tests {
         }
     }
 
+    fn active_paths(cfg: &ConnectionConfig) -> Vec<&str> {
+        cfg.active_extensions().map(|file| file.path.as_str()).collect()
+    }
+
     #[test]
     fn extensions_stay_out_of_the_file_until_set() {
         let plain = sqlite_with(false, &[]);
         assert!(serde_json::to_value(&plain).unwrap().get("extensions").is_none());
         let json = r#"{"driver":"sqlite","extensions":{"enabled":true,"files":[{"path":"/x/crsqlite.dylib"}]}}"#;
         let cfg: ConnectionConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(cfg.active_extensions().collect::<Vec<_>>(), ["/x/crsqlite.dylib"]);
+        assert_eq!(active_paths(&cfg), ["/x/crsqlite.dylib"]);
         assert_eq!(
             serde_json::to_value(&cfg).unwrap()["extensions"],
             serde_json::json!({ "enabled": true, "files": [{ "path": "/x/crsqlite.dylib" }] })
@@ -869,7 +880,7 @@ mod tests {
     fn only_a_switched_on_list_loads_and_only_on_sqlite() {
         let mut cfg = sqlite_with(true, &[" /x/crsqlite.dylib ", "  "]);
         cfg.normalize();
-        assert_eq!(cfg.active_extensions().collect::<Vec<_>>(), ["/x/crsqlite.dylib"], "trimmed, blanks dropped");
+        assert_eq!(active_paths(&cfg), ["/x/crsqlite.dylib"], "trimmed, blanks dropped");
         let off = sqlite_with(false, &["/x/crsqlite.dylib"]);
         assert_eq!((off.active_extensions().count(), off.extensions.files.len()), (0, 1), "off keeps the list");
         let postgres = ConnectionConfig { driver: DriverType::Postgres, ..cfg };
@@ -883,6 +894,23 @@ mod tests {
         let on = sqlite_with(true, &["/x/crsqlite.dylib"]).fingerprint();
         assert_ne!(on, base_fp);
         assert_ne!(sqlite_with(true, &["/x/crsqlite.dylib", "/x/vec0.dylib"]).fingerprint(), on);
+    }
+
+    #[test]
+    fn an_entry_point_is_saved_trimmed_and_reconnects() {
+        let mut cfg = sqlite_with(true, &["/x/libsqlitecompress.dylib"]);
+        let without = cfg.clone();
+        cfg.extensions.files[0].entry_point = "  ".into();
+        assert!(cfg.connects_like(&without), "a blank one is none");
+        cfg.extensions.files[0].entry_point = " sqlite3_compress_init ".into();
+        assert!(!cfg.connects_like(&without));
+        cfg.normalize();
+        let saved = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(
+            saved["extensions"]["files"],
+            serde_json::json!([{ "path": "/x/libsqlitecompress.dylib", "entryPoint": "sqlite3_compress_init" }])
+        );
+        assert_eq!(serde_json::from_value::<ConnectionConfig>(saved).unwrap(), cfg);
     }
 
     #[test]

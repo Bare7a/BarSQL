@@ -148,6 +148,8 @@
     "extensionsEmpty": "Noch keine Erweiterungen. Fügen Sie mit + eine Bibliotheksdatei hinzu.",
     "extensionsAdd": "Erweiterung hinzufügen",
     "extensionsRemove": "Erweiterung entfernen",
+    "extensionsEntryPoint": "Einstiegspunkt",
+    "extensionsEntryPointHint": "Die Init-Funktion der ausgewählten Erweiterung. Leer lassen, wenn sie nach der Datei benannt ist.",
     "hostRequired": "Host ist erforderlich.",
     "usernameRequired": "Benutzername ist erforderlich.",
     "urlScheme": "Die Datenbank-URL muss mit libsql://, https://, http://, wss:// oder ws:// beginnen.",

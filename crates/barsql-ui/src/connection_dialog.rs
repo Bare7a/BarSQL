@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::rc::Rc;
 
 use barsql_app::path_defaults;
@@ -5,6 +6,7 @@ use barsql_core::capabilities::{DefaultSchema, Location};
 use barsql_core::config::path_parts;
 use barsql_core::conn_url::{UrlParts, connection_url, parse_connection_url};
 use barsql_core::{ConfigError, ConnectionConfig, DriverType, ExtensionFile, ExtensionsConfig, SshConfig};
+use barsql_db::sqlite::default_entry_point;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState, Paste};
@@ -241,6 +243,23 @@ struct Fields {
     ssh_known_hosts: Entity<InputState>,
 }
 
+struct Extension {
+    file: ExtensionFile,
+    entry_point: Entity<InputState>,
+}
+
+impl Extension {
+    fn new(file: ExtensionFile, window: &mut Window, cx: &mut Context<ConnectionForm>) -> Self {
+        let default = default_entry_point(Path::new(&file.path));
+        let entry_point = input(file.entry_point.clone(), default.into(), false, window, cx);
+        Self { file, entry_point }
+    }
+
+    fn config(&self, cx: &App) -> ExtensionFile {
+        ExtensionFile { entry_point: ConnectionForm::value(&self.entry_point, cx), ..self.file.clone() }
+    }
+}
+
 pub struct ConnectionForm {
     // Keeps the id, folder and unknown fields for the save.
     original: ConnectionConfig,
@@ -256,7 +275,8 @@ pub struct ConnectionForm {
     ssh_auth: String,
     ignore_host_key: bool,
     extensions_enabled: bool,
-    extension_files: Vec<ExtensionFile>,
+    extensions: Vec<Extension>,
+    // Its entry point shows under the list.
     selected_extension: Option<usize>,
     // The row the last Test couldn't load, and why.
     failed_extension: Option<(usize, SharedString)>,
@@ -314,6 +334,8 @@ impl ConnectionForm {
             ),
             ssh_known_hosts: input(ssh.known_hosts.clone(), paths.ssh_known_hosts.into(), false, window, cx),
         };
+        let extensions: Vec<Extension> =
+            config.extensions.files.iter().map(|file| Extension::new(file.clone(), window, cx)).collect();
         Self {
             driver: config.driver.clone(),
             show_all_databases: config.show_all_databases,
@@ -331,8 +353,8 @@ impl ConnectionForm {
             ssh_auth: if ssh.auth.is_empty() { "key".into() } else { ssh.auth.clone() },
             ignore_host_key: ssh.ignore_host_key,
             extensions_enabled: config.extensions.enabled,
-            extension_files: config.extensions.files.clone(),
-            selected_extension: None,
+            selected_extension: (!extensions.is_empty()).then_some(0),
+            extensions,
             failed_extension: None,
             original: config,
             fields,
@@ -499,7 +521,7 @@ impl ConnectionForm {
             },
             extensions: ExtensionsConfig {
                 enabled: self.extensions_enabled,
-                files: self.extension_files.clone(),
+                files: self.extensions.iter().map(|extension| extension.config(cx)).collect(),
                 ..self.original.extensions.clone()
             },
             ..self.original.clone()
@@ -586,9 +608,12 @@ impl ConnectionForm {
                 let Some(result) = result else { return };
                 this.failed_extension = result.as_ref().err().and_then(|error| {
                     let failed = error.extension.as_ref()?;
-                    let row = this.extension_files.iter().position(|file| file.path.trim() == failed.path)?;
+                    let row = this.extensions.iter().position(|row| row.file.path.trim() == failed.path)?;
                     Some((row, sentence(&failed.reason)))
                 });
+                if let Some((row, _)) = this.failed_extension {
+                    this.selected_extension = Some(row);
+                }
                 match result {
                     Ok(()) => toast::success(t(cx, "toast.connectionSuccess"), cx),
                     Err(error) => toast::error(error.message, cx),
@@ -917,7 +942,7 @@ impl ConnectionForm {
         let file_row = self.browse_row(&self.fields.file_path, "browse-sqlite", Browse::Sqlite, window, cx);
         let body = body.child(form::group(t(cx, "connection.file"), file_row, cx));
         match self.driver.capabilities().extensions {
-            true => body.child(self.extensions_section(cx)),
+            true => body.child(self.extensions_section(window, cx)),
             false => body,
         }
     }
@@ -1187,7 +1212,7 @@ impl ConnectionForm {
     }
 
     // Edited like the structure editor's lists.
-    fn extensions_section(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn extensions_section(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let enabled = self.toggle(
             "conn-extensions",
             self.extensions_enabled,
@@ -1204,7 +1229,12 @@ impl ConnectionForm {
             return section.into_any_element();
         }
         let rows: Vec<AnyElement> =
-            self.extension_files.iter().enumerate().map(|(ix, file)| self.extension_row(ix, &file.path, cx)).collect();
+            self.extensions.iter().enumerate().map(|(ix, row)| self.extension_row(ix, &row.file.path, cx)).collect();
+        let entry_point = self.selected_extension.and_then(|ix| self.extensions.get(ix)).map(|row| {
+            let field = labelled("conn-extension-entry-point", form::input(&row.entry_point, window, cx));
+            form::group(t(cx, "connection.extensionsEntryPoint"), field, cx)
+                .child(form::hint(t(cx, "connection.extensionsEntryPointHint"), cx))
+        });
         let theme = cx.theme();
         let (border, background, muted, footer) =
             (theme.border, theme.background, theme.muted_foreground, theme.sidebar);
@@ -1254,6 +1284,7 @@ impl ConnectionForm {
                     .child(list)
                     .child(buttons),
             )
+            .children(entry_point)
             .into_any_element()
     }
 
@@ -1302,12 +1333,13 @@ impl ConnectionForm {
             if picked.is_empty() {
                 return;
             }
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 for picked in picked {
                     let Some(path) = file_dialogs::path_text(&picked, cx) else { continue };
-                    let row = this.extension_files.iter().position(|file| file.path == path).unwrap_or_else(|| {
-                        this.extension_files.push(ExtensionFile { path, ..Default::default() });
-                        this.extension_files.len() - 1
+                    let row = this.extensions.iter().position(|row| row.file.path == path).unwrap_or_else(|| {
+                        let file = ExtensionFile { path, ..Default::default() };
+                        this.extensions.push(Extension::new(file, window, cx));
+                        this.extensions.len() - 1
                     });
                     this.selected_extension = Some(row);
                 }
@@ -1320,7 +1352,7 @@ impl ConnectionForm {
 
     fn remove_extension(&mut self, cx: &mut Context<Self>) {
         let Some(row) = self.selected_extension.take() else { return };
-        self.extension_files.remove(row);
+        self.extensions.remove(row);
         self.failed_extension = None;
         cx.notify();
     }
@@ -1383,7 +1415,7 @@ mod tests {
     use barsql_core::{ConnectionConfig, DriverType, ExtensionFile, ExtensionsConfig};
     use gpui_kit::component::input::InputState;
 
-    use super::{COLORS, ConnectionForm, DEFAULT_COLOR, Fields, new_connection, open, parse_port};
+    use super::{COLORS, ConnectionForm, DEFAULT_COLOR, Extension, Fields, new_connection, open, parse_port};
     use crate::file_dialogs::Stub;
 
     #[test]
@@ -1839,7 +1871,23 @@ mod tests {
     }
 
     fn extension_paths(form: &Entity<ConnectionForm>, cx: &mut VisualTestContext) -> Vec<String> {
-        cx.update(|_, cx| form.read(cx).extension_files.iter().map(|file| file.path.clone()).collect())
+        cx.update(|_, cx| form.read(cx).extensions.iter().map(|row| row.file.path.clone()).collect())
+    }
+
+    fn listed(path: &str) -> ExtensionFile {
+        ExtensionFile { path: path.into(), ..Default::default() }
+    }
+
+    fn with_extensions(connection: ConnectionConfig, paths: &[&str]) -> ConnectionConfig {
+        let files = paths.iter().map(|path| listed(path)).collect();
+        ConnectionConfig { extensions: ExtensionsConfig { enabled: true, files, ..Default::default() }, ..connection }
+    }
+
+    fn click(selector: &'static str, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let at = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is not drawn")).center();
+        cx.simulate_click(at, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
     }
 
     #[gpui_kit::test]
@@ -1863,7 +1911,48 @@ mod tests {
         form.update_in(cx, |form, window, cx| form.save(window, cx));
         settle(cx, |_| !saved.borrow().is_empty());
         let stored = saved.borrow()[0].clone();
-        assert_eq!(stored.active_extensions().collect::<Vec<_>>(), ["/x/vec0.dylib"]);
+        assert_eq!(stored.active_extensions().collect::<Vec<_>>(), [&listed("/x/vec0.dylib")]);
+    }
+
+    #[gpui_kit::test]
+    fn each_extension_keeps_its_own_entry_point(cx: &mut TestAppContext) {
+        let env = Env::new(cx);
+        let cx = window(cx);
+        let config = with_extensions(env.connection, &["/x/libsqlitecompress.dylib", "/x/vec0.dylib"]);
+        let (form, saved) = open_form(Some(config), cx);
+        let placeholders: Vec<String> = cx.update(|_, cx| {
+            let fields = form.read(cx).extensions.iter().map(|row| row.entry_point.read(cx).presentation());
+            fields.map(|field| field.placeholder().to_string()).collect()
+        });
+        assert_eq!(placeholders, ["sqlite3_sqlitecompress_init", "sqlite3_vec_init"], "what an empty one stands for");
+
+        click("conn-extension-entry-point", cx);
+        cx.simulate_input("sqlite3_compress_init");
+        click("conn-extension-1", cx);
+        click("conn-extension-entry-point", cx);
+        cx.simulate_input("vec_start");
+        cx.simulate_keystrokes("enter");
+        settle(cx, |_| !saved.borrow().is_empty());
+        let stored = saved.borrow()[0].clone();
+        let entry_points: Vec<&str> = stored.active_extensions().map(|file| file.entry_point.as_str()).collect();
+        assert_eq!(entry_points, ["sqlite3_compress_init", "vec_start"]);
+
+        let (form, _) = open_form(Some(stored.clone()), cx);
+        assert_eq!(form.read_with(cx, |form, cx| form.config(cx).extensions), stored.extensions, "shown again");
+    }
+
+    #[gpui_kit::test]
+    fn the_dialog_keeps_its_keys_when_the_entry_point_goes(cx: &mut TestAppContext) {
+        let env = Env::new(cx);
+        let cx = window(cx);
+        open_form(Some(with_extensions(env.connection, &["/x/crsqlite.dylib"])), cx);
+        click("conn-extension-entry-point", cx);
+        cx.simulate_input("crsql");
+        click("conn-extension-remove", cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("conn-extension-entry-point").is_none(), "nothing is selected");
+        cx.simulate_keystrokes("escape");
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
     }
 
     #[cfg(unix)]
@@ -1887,23 +1976,21 @@ mod tests {
     fn a_test_that_cant_load_an_extension_marks_its_row(cx: &mut TestAppContext) {
         let env = Env::new(cx);
         let cx = window(cx);
-        let missing = ExtensionFile { path: "/nowhere/crsqlite.dylib".into(), ..Default::default() };
-        let extensions = ExtensionsConfig { enabled: true, files: vec![missing], ..Default::default() };
-        let (form, _) = open_form(Some(ConnectionConfig { extensions, ..env.connection }), cx);
+        let config = with_extensions(env.connection, &["/nowhere/crsqlite.dylib", "/nowhere/vec0.dylib"]);
+        let (form, _) = open_form(Some(config), cx);
+        click("conn-extension-1", cx);
         form.update_in(cx, |form, window, cx| form.test(window, cx));
         settle(cx, |cx| cx.update(|_, cx| !form.read(cx).testing));
         let failed = cx.update(|_, cx| form.read(cx).failed_extension.clone());
         assert_eq!(failed, Some((0, "File not found".into())));
+        assert_eq!(cx.update(|_, cx| form.read(cx).selected_extension), Some(0), "its entry point is at hand");
         let toasts = cx.update(|_, cx| crate::toast::messages(cx));
         assert!(
             toasts.iter().any(|(_, text)| text == "can't load extension crsqlite.dylib: file not found"),
             "{toasts:?}"
         );
 
-        form.update(cx, |form, cx| {
-            form.selected_extension = Some(0);
-            form.remove_extension(cx);
-        });
+        form.update(cx, |form, cx| form.remove_extension(cx));
         assert_eq!(cx.update(|_, cx| form.read(cx).failed_extension.clone()), None, "the mark goes with the row");
     }
 
@@ -1915,23 +2002,26 @@ mod tests {
         let loaded = |cx: &mut VisualTestContext| {
             cx.update(|_, cx| crate::schema::get(cx, &id).is_some_and(|entry| entry.schemas().is_some()))
         };
-        let edit = |change: fn(&mut ConnectionForm), cx: &mut VisualTestContext| {
+        type Change = fn(&mut ConnectionForm, &mut gpui_kit::Window, &mut gpui_kit::Context<ConnectionForm>);
+        let edit = |change: Change, cx: &mut VisualTestContext| {
             let stored = env.bar.list_connections().into_iter().find(|c| c.id == id).unwrap();
             let (form, saved) = open_form(Some(stored), cx);
-            form.update(cx, |form, _| change(form));
-            form.update_in(cx, |form, window, cx| form.save(window, cx));
+            form.update_in(cx, |form, window, cx| {
+                change(form, window, cx);
+                form.save(window, cx);
+            });
             settle(cx, |_| !saved.borrow().is_empty());
         };
         // Env's connection skipped the dialog, whose first save fills in its defaults.
-        edit(|_| {}, cx);
+        edit(|_, _, _| {}, cx);
         cx.update(|_, cx| crate::schema::ensure_loaded(&id, DriverType::Sqlite, cx));
         settle(cx, |cx| loaded(cx));
-        edit(|form| form.color = "#ef4444".into(), cx);
+        edit(|form, _, _| form.color = "#ef4444".into(), cx);
         assert!(loaded(cx), "a new colour keeps it");
         edit(
-            |form| {
+            |form, window, cx| {
                 form.extensions_enabled = true;
-                form.extension_files = vec![ExtensionFile { path: "/x/crsqlite.dylib".into(), ..Default::default() }];
+                form.extensions.push(Extension::new(listed("/x/crsqlite.dylib"), window, cx));
             },
             cx,
         );
