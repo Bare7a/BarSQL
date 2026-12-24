@@ -13,7 +13,7 @@
 - SQL Server **named instances** - type `host\INSTANCE`, or fill in the Instance field
 - **SSH tunnel** to reach databases behind a bastion (see below)
 - SQLite file picker, or drop a database file on the window
-- **SQLite extensions** - load extensions such as [cr-sqlite](https://github.com/vlcn-io/cr-sqlite) (`.dylib` / `.so` / `.dll`) into a connection each time it opens, in list order. Test names the file that didn't load and why, such as a build for another OS or CPU, or a copy that's incomplete. If an extension's init function isn't named after its file, name it in **Entry point** under the list, as in the `sqlite3` shell's `.load FILE ENTRY`. The status bar shows how many a connection loads, and their functions complete and show on hover as coming from them. SQL can't load extensions itself
+- **SQLite extensions** - load extensions such as [cr-sqlite](https://github.com/vlcn-io/cr-sqlite) (`.dylib` / `.so` / `.dll`) into a connection each time it opens, in list order. Test names the file that didn't load and why, such as a build for another OS or CPU, or a copy that's incomplete. If an extension's init function isn't named after its file, press the pencil on its row and name it in **Entry point**, as in the `sqlite3` shell's `.load FILE ENTRY`. The status bar shows how many a connection loads, and their functions complete and show on hover as coming from them. SQL can't load extensions itself
 
 ## 🔐 SSH Tunnel
 

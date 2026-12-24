@@ -30,9 +30,13 @@ pub struct QueryError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExtensionFailure {
     pub path: String,
     pub reason: String,
+    // It has no such entry point, so another name may load it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub entry_point: bool,
 }
 
 impl QueryError {
@@ -52,15 +56,13 @@ impl QueryError {
         };
         Self { message: BUG.into(), detail, bug: true, ..Default::default() }
     }
+}
 
-    pub fn extension(path: &str, reason: impl Into<String>) -> Self {
-        let reason = reason.into();
-        let (_, name) = crate::config::path_parts(path);
-        Self {
-            message: format!("can't load extension {name}: {reason}"),
-            extension: Some(ExtensionFailure { path: path.into(), reason }),
-            ..Default::default()
-        }
+impl From<ExtensionFailure> for QueryError {
+    fn from(failure: ExtensionFailure) -> Self {
+        let (_, name) = crate::config::path_parts(&failure.path);
+        let message = format!("can't load extension {name}: {}", failure.reason);
+        Self { message, extension: Some(failure), ..Default::default() }
     }
 }
 

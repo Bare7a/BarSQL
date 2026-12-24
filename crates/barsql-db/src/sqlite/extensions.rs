@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use barsql_core::{ExtensionFile, QueryError};
+use barsql_core::{ExtensionFailure, ExtensionFile, QueryError};
 use rusqlite::{Connection, LoadExtensionGuard};
 
 use super::lite_error;
@@ -16,7 +16,8 @@ pub(super) fn load(conn: &Connection, files: &[ExtensionFile]) -> Result<Vec<(St
     }
     let mut known = function_names(conn)?;
     for ExtensionFile { path, entry_point, .. } in files {
-        let fail = |reason: String| QueryError::extension(path, reason);
+        let failure = |reason, entry_point| ExtensionFailure { path: path.clone(), reason, entry_point };
+        let fail = |reason: String| QueryError::from(failure(reason, false));
         let file = resolve(Path::new(path)).ok_or_else(|| fail("file not found".into()))?;
         if let Some(reason) = mismatch(&file) {
             return Err(fail(reason));
@@ -30,7 +31,8 @@ pub(super) fn load(conn: &Connection, files: &[ExtensionFile]) -> Result<Vec<(St
             conn.load_extension(&file, named)
         };
         if let Err(err) = loaded {
-            return Err(fail(load_failure(&file, named, &err)));
+            let (reason, entry_point) = load_failure(&file, named, &err);
+            return Err(failure(reason, entry_point).into());
         }
         let source = file.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
         for name in function_names(conn)? {
@@ -232,16 +234,19 @@ fn built_for(bytes: &[u8]) -> Option<(Format, Vec<Option<&'static str>>)> {
     }
 }
 
-// On Unix the library already opened, so this is a missing entry point, or its init.
-fn load_failure(file: &Path, named: Option<&str>, err: &rusqlite::Error) -> String {
+// On Unix the library already opened, so this is its init, or a missing entry point (true).
+fn load_failure(file: &Path, named: Option<&str>, err: &rusqlite::Error) -> (String, bool) {
     let message = match err {
         rusqlite::Error::SqliteFailure(_, Some(message)) => message.clone(),
         other => other.to_string(),
     };
     if message.starts_with("error during initialization") {
-        return message;
+        return (message, false);
     }
-    std::fs::read(file).ok().and_then(|bytes| missing_entry_point(file, named, &bytes)).unwrap_or(message)
+    match std::fs::read(file).ok().and_then(|bytes| missing_entry_point(file, named, &bytes)) {
+        Some(missing) => (missing, true),
+        None => (message, false),
+    }
 }
 
 // Opened before SQLite loads it. A failure keeps the loader's own reason (SQLite retries with the suffix added again
@@ -502,6 +507,7 @@ mod tests {
         assert_eq!(err.message, "can't load extension missing.dylib: file not found");
         let failure = err.extension.unwrap();
         assert_eq!((failure.path, failure.reason.as_str()), (missing.display().to_string(), "file not found"));
+        assert!(!failure.entry_point, "another name wouldn't help");
         let text = dir.path().join("notes.txt");
         std::fs::write(&text, "hello").unwrap();
         assert_eq!(reason(load(&conn, &[listed(&text)])), "not a shared library");
@@ -604,12 +610,13 @@ mod tests {
         let library = dir.path().join(format!("libsqlitecompress.{}", std::env::consts::DLL_EXTENSION));
         std::fs::copy(&built, &library).unwrap();
         let set = |entry_point: &str| ExtensionFile { entry_point: entry_point.into(), ..listed(&library) };
-        assert_eq!(
-            reason(load(&conn, &[set("")])),
-            "no sqlite3_sqlitecompress_init entry point; set the right one or give the file back its original name"
-        );
-        let misspelt = reason(load(&conn, &[set("sqlite3_compres_init")]));
-        assert_eq!(misspelt, "no sqlite3_compres_init entry point; check the spelling");
+        let missing =
+            "no sqlite3_sqlitecompress_init entry point; set the right one or give the file back its original name";
+        let misspelt = "no sqlite3_compres_init entry point; check the spelling";
+        for (entry_point, reason) in [("", missing), ("sqlite3_compres_init", misspelt)] {
+            let failure = load(&conn, &[set(entry_point)]).unwrap_err().extension.unwrap();
+            assert_eq!((failure.reason.as_str(), failure.entry_point), (reason, true));
+        }
         let added = load(&conn, &[set("sqlite3_compress_init")]).expect("loads");
         assert_eq!(added, [("barsql_compress".to_string(), "libsqlitecompress".to_string())]);
     }
