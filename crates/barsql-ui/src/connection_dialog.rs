@@ -1,10 +1,14 @@
+use std::path::Path;
 use std::rc::Rc;
 
 use barsql_app::path_defaults;
 use barsql_core::capabilities::{DefaultSchema, Location};
 use barsql_core::config::path_parts;
 use barsql_core::conn_url::{UrlParts, connection_url, parse_connection_url};
-use barsql_core::{ConfigError, ConnectionConfig, DriverType, ExtensionFile, ExtensionsConfig, SshConfig};
+use barsql_core::{
+    ConfigError, ConnectionConfig, DriverType, ExtensionFailure, ExtensionFile, ExtensionsConfig, SshConfig,
+};
+use barsql_db::sqlite::default_entry_point;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState, Paste};
@@ -23,7 +27,7 @@ use crate::modal::{self, Modal};
 use crate::schema;
 use crate::state;
 use crate::toast;
-use crate::tokens::{ICON_SM, RADIUS, RADIUS_SM, TEXT_BASE, TEXT_SM, TEXT_XS};
+use crate::tokens::{ICON_SM, ICON_XS, RADIUS, TEXT_BASE, TEXT_SM, TEXT_XS};
 
 pub const DEFAULT_COLOR: &str = "#3b82f6";
 // 500px. 480px fits two rows of 15 swatches with 2px to spare, and device-pixel rounding eats that at some zooms
@@ -241,6 +245,24 @@ struct Fields {
     ssh_known_hosts: Entity<InputState>,
 }
 
+struct Extension {
+    file: ExtensionFile,
+    entry_point: Entity<InputState>,
+    entry_point_open: bool,
+}
+
+impl Extension {
+    fn new(file: ExtensionFile, window: &mut Window, cx: &mut Context<ConnectionForm>) -> Self {
+        let default = default_entry_point(Path::new(&file.path));
+        let entry_point = input(file.entry_point.clone(), default.into(), false, window, cx);
+        Self { file, entry_point, entry_point_open: false }
+    }
+
+    fn config(&self, cx: &App) -> ExtensionFile {
+        ExtensionFile { entry_point: ConnectionForm::value(&self.entry_point, cx), ..self.file.clone() }
+    }
+}
+
 pub struct ConnectionForm {
     // Keeps the id, folder and unknown fields for the save.
     original: ConnectionConfig,
@@ -256,8 +278,7 @@ pub struct ConnectionForm {
     ssh_auth: String,
     ignore_host_key: bool,
     extensions_enabled: bool,
-    extension_files: Vec<ExtensionFile>,
-    selected_extension: Option<usize>,
+    extensions: Vec<Extension>,
     // The row the last Test couldn't load, and why.
     failed_extension: Option<(usize, SharedString)>,
     fields: Fields,
@@ -314,6 +335,8 @@ impl ConnectionForm {
             ),
             ssh_known_hosts: input(ssh.known_hosts.clone(), paths.ssh_known_hosts.into(), false, window, cx),
         };
+        let extensions: Vec<Extension> =
+            config.extensions.files.iter().map(|file| Extension::new(file.clone(), window, cx)).collect();
         Self {
             driver: config.driver.clone(),
             show_all_databases: config.show_all_databases,
@@ -331,8 +354,7 @@ impl ConnectionForm {
             ssh_auth: if ssh.auth.is_empty() { "key".into() } else { ssh.auth.clone() },
             ignore_host_key: ssh.ignore_host_key,
             extensions_enabled: config.extensions.enabled,
-            extension_files: config.extensions.files.clone(),
-            selected_extension: None,
+            extensions,
             failed_extension: None,
             original: config,
             fields,
@@ -499,7 +521,7 @@ impl ConnectionForm {
             },
             extensions: ExtensionsConfig {
                 enabled: self.extensions_enabled,
-                files: self.extension_files.clone(),
+                files: self.extensions.iter().map(|extension| extension.config(cx)).collect(),
                 ..self.original.extensions.clone()
             },
             ..self.original.clone()
@@ -584,11 +606,7 @@ impl ConnectionForm {
             let _ = this.update(cx, |this, cx| {
                 this.testing = false;
                 let Some(result) = result else { return };
-                this.failed_extension = result.as_ref().err().and_then(|error| {
-                    let failed = error.extension.as_ref()?;
-                    let row = this.extension_files.iter().position(|file| file.path.trim() == failed.path)?;
-                    Some((row, sentence(&failed.reason)))
-                });
+                this.mark_failed(result.as_ref().err().and_then(|error| error.extension.as_ref()));
                 match result {
                     Ok(()) => toast::success(t(cx, "toast.connectionSuccess"), cx),
                     Err(error) => toast::error(error.message, cx),
@@ -917,7 +935,7 @@ impl ConnectionForm {
         let file_row = self.browse_row(&self.fields.file_path, "browse-sqlite", Browse::Sqlite, window, cx);
         let body = body.child(form::group(t(cx, "connection.file"), file_row, cx));
         match self.driver.capabilities().extensions {
-            true => body.child(self.extensions_section(cx)),
+            true => body.child(self.extensions_section(window, cx)),
             false => body,
         }
     }
@@ -1186,8 +1204,7 @@ impl ConnectionForm {
             .into_any_element()
     }
 
-    // Edited like the structure editor's lists.
-    fn extensions_section(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn extensions_section(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let enabled = self.toggle(
             "conn-extensions",
             self.extensions_enabled,
@@ -1203,98 +1220,159 @@ impl ConnectionForm {
         if !self.extensions_enabled {
             return section.into_any_element();
         }
-        let rows: Vec<AnyElement> =
-            self.extension_files.iter().enumerate().map(|(ix, file)| self.extension_row(ix, &file.path, cx)).collect();
+        let rows: Vec<Div> =
+            self.extensions.iter().enumerate().map(|(ix, row)| self.extension_row(ix, row, window, cx)).collect();
         let theme = cx.theme();
-        let (border, background, muted, footer) =
-            (theme.border, theme.background, theme.muted_foreground, theme.sidebar);
-        let list = match rows.is_empty() {
-            true => div()
-                .h(rems(3.692))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(TEXT_SM)
-                .text_color(muted)
-                .child(t(cx, "connection.extensionsEmpty"))
-                .into_any_element(),
-            false => v_flex().p(rems(0.308)).gap(rems(0.154)).children(rows).into_any_element(),
-        };
-        let buttons = h_flex()
-            .justify_end()
-            .gap(rems(0.462))
-            .px(rems(0.462))
-            .py(rems(0.385))
-            .border_t_1()
-            .border_color(border)
-            .bg(footer)
-            .child(
-                Button::new("conn-extension-add")
-                    .debug_selector(|| "conn-extension-add".into())
-                    .tool_icon(Icon::new(Lucide::Plus), ICON_SM)
-                    .tooltip(t(cx, "connection.extensionsAdd"))
-                    .on_click(cx.listener(|form, _, window, cx| form.add_extensions(window, cx))),
-            )
-            .child(
-                Button::new("conn-extension-remove")
-                    .debug_selector(|| "conn-extension-remove".into())
-                    .tool_icon(Icon::new(Lucide::Minus), ICON_SM)
-                    .tooltip(t(cx, "connection.extensionsRemove"))
-                    .disabled(self.selected_extension.is_none())
-                    .on_click(cx.listener(|form, _, _, cx| form.remove_extension(cx))),
-            );
+        let label = t(cx, "connection.extensionsAdd");
+        let plus = h_flex()
+            .debug_selector(|| "conn-extension-plus".into())
+            .w(rems(form::TOOL_REM))
+            .justify_center()
+            .child(Icon::new(Lucide::Plus).size(ICON_XS));
+        let add = Button::new("conn-extension-add")
+            .debug_selector(|| "conn-extension-add".into())
+            .ghost()
+            .large()
+            .pl(rems(0.461))
+            .pr_0()
+            .accessibility_label(label.clone())
+            .child(h_flex().child(label).child(plus))
+            .on_click(cx.listener(|form, _, window, cx| form.add_extensions(window, cx)));
+        let empty = div()
+            .pl(rems(0.461))
+            .text_size(TEXT_SM)
+            .text_color(theme.muted_foreground)
+            .child(t(cx, "connection.extensionsEmpty"));
+        let listed = !rows.is_empty();
         section
             .child(
                 v_flex()
                     .rounded(RADIUS)
                     .border_1()
-                    .border_color(border)
-                    .bg(background)
+                    .border_color(theme.border)
+                    .bg(theme.background)
                     .overflow_hidden()
-                    .child(list)
-                    .child(buttons),
+                    .children(rows)
+                    .child(
+                        h_flex()
+                            .py(rems(0.308))
+                            .pl(rems(0.308))
+                            .pr(rems(0.385))
+                            .map(|el| match listed {
+                                true => el.justify_end().border_t_1().border_color(theme.border),
+                                false => el.justify_between().child(empty),
+                            })
+                            .child(add),
+                    ),
             )
             .into_any_element()
     }
 
-    fn extension_row(&self, ix: usize, path: &str, cx: &mut Context<Self>) -> AnyElement {
+    fn extension_row(&self, ix: usize, row: &Extension, window: &Window, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
-        let (danger, muted, selected_bg, hover_bg) =
-            (theme.danger, theme.muted_foreground, theme.sidebar_accent, theme.accent);
-        let (folder, name) = path_parts(path);
+        let (border, danger, muted) = (theme.border, theme.danger, theme.muted_foreground);
+        let (folder, name) = path_parts(&row.file.path);
         let failed = self.failed_extension.as_ref().filter(|(row, _)| *row == ix).map(|(_, reason)| reason.clone());
-        let (icon, icon_color) = match failed {
-            Some(_) => (Lucide::TriangleAlert, danger),
-            None => (Lucide::Puzzle, muted),
+        let icon = match failed {
+            Some(_) => Icon::new(Lucide::TriangleAlert).text_color(danger),
+            None => Icon::new(Lucide::Puzzle).text_color(muted),
         };
-        let detail_color = if failed.is_some() { danger } else { muted };
-        let detail = failed.unwrap_or_else(|| home_relative(folder).into());
-        let tip = SharedString::from(path.to_string());
-        let selector = format!("conn-extension-{ix}");
-        h_flex()
-            .id(SharedString::from(selector.clone()))
-            .debug_selector(move || selector)
-            .h(rems(1.846))
-            .px(rems(0.462))
-            .gap(rems(0.615))
-            .rounded(RADIUS_SM)
-            .cursor_pointer()
-            .map(|el| match self.selected_extension == Some(ix) {
-                true => el.bg(selected_bg),
-                false => el.hover(|style| style.bg(hover_bg)),
-            })
-            .child(Icon::new(icon).size(ICON_SM).text_color(icon_color))
-            .child(div().flex_none().text_size(TEXT_BASE).child(name.to_string()))
-            .child(div().flex_1().min_w_0().truncate().text_size(TEXT_XS).text_color(detail_color).child(detail))
-            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .on_click(cx.listener(move |form, _, _, cx| {
-                form.selected_extension = Some(ix);
-                cx.notify();
-            }))
-            .into_any_element()
+        let entry_point = Self::value(&row.entry_point, cx);
+        let named = !row.entry_point_open && !entry_point.trim().is_empty();
+        let tip = SharedString::from(row.file.path.clone());
+        // The ends tell builds apart.
+        let line = || div().min_w_0().overflow_hidden().whitespace_nowrap();
+        let file = v_flex()
+            .id(("conn-extension-file", ix))
+            .flex_1()
+            .min_w_0()
+            .child(line().text_ellipsis_middle().text_size(TEXT_BASE).child(name.to_string()))
+            .child(
+                h_flex()
+                    .gap(rems(0.231))
+                    .text_size(TEXT_XS)
+                    .text_color(muted)
+                    .child(line().text_ellipsis_start().child(home_relative(folder)))
+                    .when(named, |el| {
+                        let name = format!("· {}", entry_point.trim());
+                        el.child(line().flex_none().max_w(relative(0.6)).text_ellipsis_middle().child(name))
+                    }),
+            )
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
+        let button = |id: &'static str, icon: Lucide, tip: &str| {
+            Button::new((id, ix))
+                .debug_selector(move || format!("{id}-{ix}"))
+                .ghost()
+                .tool_icon(Icon::new(icon).text_color(muted), ICON_XS)
+                .w(rems(form::TOOL_REM))
+                .px_0()
+                .tooltip(t(cx, tip))
+        };
+        let edit = button("conn-extension-edit", Lucide::Pencil, "connection.extensionsEntryPoint")
+            .on_click(cx.listener(move |form, _, window, cx| form.toggle_entry_point(ix, window, cx)));
+        let remove = button("conn-extension-remove", Lucide::X, "connection.extensionsRemove")
+            .on_click(cx.listener(move |form, _, _, cx| form.remove_extension(ix, cx)));
+        let error = failed.map(|reason| {
+            div()
+                .debug_selector(move || format!("conn-extension-error-{ix}"))
+                .text_size(TEXT_XS)
+                .text_color(danger)
+                .child(reason)
+        });
+        let field = row.entry_point_open.then(|| {
+            let hint = t(cx, "connection.extensionsEntryPointHint");
+            h_flex()
+                .debug_selector(move || format!("conn-extension-entry-point-{ix}"))
+                .gap(rems(0.615))
+                .child(
+                    div()
+                        .id(("conn-extension-entry-point-label", ix))
+                        .flex_none()
+                        .text_size(TEXT_XS)
+                        .text_color(muted)
+                        .child(t(cx, "connection.extensionsEntryPoint"))
+                        .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx)),
+                )
+                .child(form::input(&row.entry_point, window, cx).flex_1())
+        });
+        let under_name = || div().pl(rems(ICON_SM.0 + 0.615)).pr(rems(0.385));
+        v_flex()
+            .debug_selector(move || format!("conn-extension-{ix}"))
+            .when(ix > 0, |el| el.border_t_1().border_color(border))
+            .pl(rems(0.769))
+            .pr(rems(0.385))
+            .py(rems(0.538))
+            .gap(rems(0.462))
+            .child(
+                h_flex()
+                    .gap(rems(0.615))
+                    .child(icon.size(ICON_SM).flex_none())
+                    .child(file)
+                    .child(h_flex().flex_none().gap(rems(0.154)).child(edit).child(remove)),
+            )
+            .children(error.map(|error| under_name().child(error)))
+            .children(field.map(|field| under_name().child(field)))
     }
 
-    // A file already listed is selected, not added again.
+    fn toggle_entry_point(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.extensions.get_mut(row) else { return };
+        row.entry_point_open = !row.entry_point_open;
+        if row.entry_point_open {
+            row.entry_point.clone().update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn mark_failed(&mut self, failed: Option<&ExtensionFailure>) {
+        let row = failed.and_then(|failed| self.extensions.iter().position(|row| row.file.path.trim() == failed.path));
+        self.failed_extension = failed.zip(row).map(|(failed, row)| (row, sentence(&failed.reason)));
+        if let Some((failed, row)) = failed.zip(row)
+            && failed.entry_point
+        {
+            self.extensions[row].entry_point_open = true;
+        }
+    }
+
     fn add_extensions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pick = file_dialogs::pick_extension_files(cx);
         cx.spawn_in(window, async move |this, cx| {
@@ -1302,14 +1380,13 @@ impl ConnectionForm {
             if picked.is_empty() {
                 return;
             }
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 for picked in picked {
                     let Some(path) = file_dialogs::path_text(&picked, cx) else { continue };
-                    let row = this.extension_files.iter().position(|file| file.path == path).unwrap_or_else(|| {
-                        this.extension_files.push(ExtensionFile { path, ..Default::default() });
-                        this.extension_files.len() - 1
-                    });
-                    this.selected_extension = Some(row);
+                    if this.extensions.iter().all(|row| row.file.path != path) {
+                        let file = ExtensionFile { path, ..Default::default() };
+                        this.extensions.push(Extension::new(file, window, cx));
+                    }
                 }
                 this.failed_extension = None;
                 cx.notify();
@@ -1318,9 +1395,10 @@ impl ConnectionForm {
         .detach();
     }
 
-    fn remove_extension(&mut self, cx: &mut Context<Self>) {
-        let Some(row) = self.selected_extension.take() else { return };
-        self.extension_files.remove(row);
+    fn remove_extension(&mut self, row: usize, cx: &mut Context<Self>) {
+        if row < self.extensions.len() {
+            self.extensions.remove(row);
+        }
         self.failed_extension = None;
         cx.notify();
     }
@@ -1380,10 +1458,10 @@ pub fn open(
 
 #[cfg(test)]
 mod tests {
-    use barsql_core::{ConnectionConfig, DriverType, ExtensionFile, ExtensionsConfig};
+    use barsql_core::{ConnectionConfig, DriverType, ExtensionFailure, ExtensionFile, ExtensionsConfig};
     use gpui_kit::component::input::InputState;
 
-    use super::{COLORS, ConnectionForm, DEFAULT_COLOR, Fields, new_connection, open, parse_port};
+    use super::{COLORS, ConnectionForm, DEFAULT_COLOR, Extension, Fields, new_connection, open, parse_port};
     use crate::file_dialogs::Stub;
 
     #[test]
@@ -1839,7 +1917,23 @@ mod tests {
     }
 
     fn extension_paths(form: &Entity<ConnectionForm>, cx: &mut VisualTestContext) -> Vec<String> {
-        cx.update(|_, cx| form.read(cx).extension_files.iter().map(|file| file.path.clone()).collect())
+        cx.update(|_, cx| form.read(cx).extensions.iter().map(|row| row.file.path.clone()).collect())
+    }
+
+    fn listed(path: &str) -> ExtensionFile {
+        ExtensionFile { path: path.into(), ..Default::default() }
+    }
+
+    fn with_extensions(connection: ConnectionConfig, paths: &[&str]) -> ConnectionConfig {
+        let files = paths.iter().map(|path| listed(path)).collect();
+        ConnectionConfig { extensions: ExtensionsConfig { enabled: true, files, ..Default::default() }, ..connection }
+    }
+
+    fn click(selector: &'static str, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let at = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is not drawn")).center();
+        cx.simulate_click(at, gpui_kit::Modifiers::none());
+        cx.run_until_parked();
     }
 
     #[gpui_kit::test]
@@ -1854,16 +1948,92 @@ mod tests {
             cx.run_until_parked();
         }
         assert_eq!(extension_paths(&form, cx), ["/x/crsqlite.dylib", "/x/vec0.dylib"], "no file is listed twice");
-        assert_eq!(cx.update(|_, cx| form.read(cx).selected_extension), Some(0), "picking it again selects it");
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(cx.debug_bounds("conn-extension-1").is_some(), "both rows are drawn");
 
-        form.update(cx, |form, cx| form.remove_extension(cx));
+        click("conn-extension-remove-0", cx);
         assert_eq!(extension_paths(&form, cx), ["/x/vec0.dylib"]);
         form.update_in(cx, |form, window, cx| form.save(window, cx));
         settle(cx, |_| !saved.borrow().is_empty());
         let stored = saved.borrow()[0].clone();
-        assert_eq!(stored.active_extensions().collect::<Vec<_>>(), ["/x/vec0.dylib"]);
+        assert_eq!(stored.active_extensions().collect::<Vec<_>>(), [&listed("/x/vec0.dylib")]);
+    }
+
+    #[gpui_kit::test]
+    fn each_extension_keeps_its_own_entry_point(cx: &mut TestAppContext) {
+        let env = Env::new(cx);
+        let cx = window(cx);
+        let config = with_extensions(env.connection, &["/x/libsqlitecompress.dylib", "/x/vec0.dylib"]);
+        let (form, saved) = open_form(Some(config), cx);
+        let placeholders: Vec<String> = cx.update(|_, cx| {
+            let fields = form.read(cx).extensions.iter().map(|row| row.entry_point.read(cx).presentation());
+            fields.map(|field| field.placeholder().to_string()).collect()
+        });
+        assert_eq!(placeholders, ["sqlite3_sqlitecompress_init", "sqlite3_vec_init"], "what an empty one stands for");
+
+        click("conn-extension-edit-0", cx);
+        cx.simulate_input("sqlite3_compress_init");
+        click("conn-extension-edit-1", cx);
+        cx.simulate_input("vec_start");
+        cx.simulate_keystrokes("enter");
+        settle(cx, |_| !saved.borrow().is_empty());
+        let stored = saved.borrow()[0].clone();
+        let entry_points: Vec<&str> = stored.active_extensions().map(|file| file.entry_point.as_str()).collect();
+        assert_eq!(entry_points, ["sqlite3_compress_init", "vec_start"]);
+
+        let (form, _) = open_form(Some(stored.clone()), cx);
+        assert_eq!(form.read_with(cx, |form, cx| form.config(cx).extensions), stored.extensions, "shown again");
+    }
+
+    #[gpui_kit::test]
+    fn the_dialog_keeps_its_keys_when_the_entry_point_goes(cx: &mut TestAppContext) {
+        let env = Env::new(cx);
+        let cx = window(cx);
+        for button in ["conn-extension-edit-0", "conn-extension-remove-0"] {
+            open_form(Some(with_extensions(env.connection.clone(), &["/x/crsqlite.dylib"])), cx);
+            click("conn-extension-edit-0", cx);
+            cx.simulate_input("crsql");
+            click(button, cx);
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert!(cx.debug_bounds("conn-extension-entry-point-0").is_none(), "{button} closes it");
+            cx.simulate_keystrokes("escape");
+            assert!(!cx.update(|window, cx| window.has_active_dialog(cx)), "after {button}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn only_a_missing_entry_point_opens_the_field(cx: &mut TestAppContext) {
+        let env = Env::new(cx);
+        let cx = window(cx);
+        let (form, _) = open_form(Some(with_extensions(env.connection, &["/x/a.dylib", "/x/b.dylib"])), cx);
+        for (entry_point, open) in [(false, [false, false]), (true, [false, true])] {
+            let failed = ExtensionFailure { path: "/x/b.dylib".into(), reason: "no".into(), entry_point };
+            form.update(cx, |form, _| form.mark_failed(Some(&failed)));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert!(cx.debug_bounds("conn-extension-error-1").is_some());
+            let fields = ["conn-extension-entry-point-0", "conn-extension-entry-point-1"];
+            assert_eq!(fields.map(|field| cx.debug_bounds(field).is_some()), open, "entry point {entry_point}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn long_names_and_folders_leave_the_buttons_in_line(cx: &mut TestAppContext) {
+        let env = Env::new(cx);
+        let cx = window(cx);
+        let long = format!("/{}libsqlitecompress-{}.dylib", "folder/".repeat(30), "3f9a8b7c".repeat(8));
+        open_form(Some(with_extensions(env.connection, &["/x/a.dylib", "/x/b.dylib", &long])), cx);
+        for zoom in [10., 13., 17.] {
+            cx.update(|window, cx| crate::theme::set_zoom(zoom, window, cx));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let mut bounds = |selector: &'static str| cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector}"));
+            assert_eq!(bounds("conn-extension-1").size, bounds("conn-extension-2").size, "one line each at {zoom}px");
+            for button in [
+                ["conn-extension-edit-1", "conn-extension-edit-2"],
+                ["conn-extension-remove-1", "conn-extension-remove-2"],
+                ["conn-extension-remove-1", "conn-extension-plus"],
+            ] {
+                let [above, below] = button.map(&mut bounds);
+                assert_eq!((above.left(), above.right()), (below.left(), below.right()), "{button:?} at {zoom}px");
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -1887,23 +2057,22 @@ mod tests {
     fn a_test_that_cant_load_an_extension_marks_its_row(cx: &mut TestAppContext) {
         let env = Env::new(cx);
         let cx = window(cx);
-        let missing = ExtensionFile { path: "/nowhere/crsqlite.dylib".into(), ..Default::default() };
-        let extensions = ExtensionsConfig { enabled: true, files: vec![missing], ..Default::default() };
-        let (form, _) = open_form(Some(ConnectionConfig { extensions, ..env.connection }), cx);
+        let config = with_extensions(env.connection, &["/nowhere/crsqlite.dylib", "/nowhere/vec0.dylib"]);
+        let (form, _) = open_form(Some(config), cx);
         form.update_in(cx, |form, window, cx| form.test(window, cx));
         settle(cx, |cx| cx.update(|_, cx| !form.read(cx).testing));
         let failed = cx.update(|_, cx| form.read(cx).failed_extension.clone());
         assert_eq!(failed, Some((0, "File not found".into())));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let shown = ["conn-extension-error-0", "conn-extension-error-1", "conn-extension-entry-point-0"];
+        assert_eq!(shown.map(|part| cx.debug_bounds(part).is_some()), [true, false, false]);
         let toasts = cx.update(|_, cx| crate::toast::messages(cx));
         assert!(
             toasts.iter().any(|(_, text)| text == "can't load extension crsqlite.dylib: file not found"),
             "{toasts:?}"
         );
 
-        form.update(cx, |form, cx| {
-            form.selected_extension = Some(0);
-            form.remove_extension(cx);
-        });
+        click("conn-extension-remove-0", cx);
         assert_eq!(cx.update(|_, cx| form.read(cx).failed_extension.clone()), None, "the mark goes with the row");
     }
 
@@ -1915,23 +2084,26 @@ mod tests {
         let loaded = |cx: &mut VisualTestContext| {
             cx.update(|_, cx| crate::schema::get(cx, &id).is_some_and(|entry| entry.schemas().is_some()))
         };
-        let edit = |change: fn(&mut ConnectionForm), cx: &mut VisualTestContext| {
+        type Change = fn(&mut ConnectionForm, &mut gpui_kit::Window, &mut gpui_kit::Context<ConnectionForm>);
+        let edit = |change: Change, cx: &mut VisualTestContext| {
             let stored = env.bar.list_connections().into_iter().find(|c| c.id == id).unwrap();
             let (form, saved) = open_form(Some(stored), cx);
-            form.update(cx, |form, _| change(form));
-            form.update_in(cx, |form, window, cx| form.save(window, cx));
+            form.update_in(cx, |form, window, cx| {
+                change(form, window, cx);
+                form.save(window, cx);
+            });
             settle(cx, |_| !saved.borrow().is_empty());
         };
         // Env's connection skipped the dialog, whose first save fills in its defaults.
-        edit(|_| {}, cx);
+        edit(|_, _, _| {}, cx);
         cx.update(|_, cx| crate::schema::ensure_loaded(&id, DriverType::Sqlite, cx));
         settle(cx, |cx| loaded(cx));
-        edit(|form| form.color = "#ef4444".into(), cx);
+        edit(|form, _, _| form.color = "#ef4444".into(), cx);
         assert!(loaded(cx), "a new colour keeps it");
         edit(
-            |form| {
+            |form, window, cx| {
                 form.extensions_enabled = true;
-                form.extension_files = vec![ExtensionFile { path: "/x/crsqlite.dylib".into(), ..Default::default() }];
+                form.extensions.push(Extension::new(listed("/x/crsqlite.dylib"), window, cx));
             },
             cx,
         );

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use barsql_core::{ConnectionConfig, DriverType, QueryError, Value};
+use barsql_core::{ConnectionConfig, DriverType, ExtensionFile, QueryError, Value};
 use barsql_sql::{ExplainStrategy, PlanRows};
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, InterruptHandle, OpenFlags, params_from_iter};
@@ -19,12 +19,13 @@ use crate::script::{self, Buffered, StatementRun, StatementRunner, summary_for_e
 use crate::{Cancel, ChunkBuilder, ColumnMeta, ColumnOrigin, join_error};
 
 pub use crate::lite::values::parse_time;
+pub use extensions::default_entry_point;
 
 #[derive(Debug, Clone)]
 pub struct SqliteConnectOptions {
     pub path: PathBuf,
     pub read_only: bool,
-    pub extensions: Vec<PathBuf>,
+    pub extensions: Vec<ExtensionFile>,
 }
 
 impl SqliteConnectOptions {
@@ -32,7 +33,7 @@ impl SqliteConnectOptions {
     pub fn from_config(cfg: &ConnectionConfig) -> Self {
         let uri = cfg.file_path.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
         let path = if uri { cfg.file_path.split('?').next().unwrap_or_default() } else { &cfg.file_path };
-        let extensions = cfg.active_extensions().map(PathBuf::from).collect();
+        let extensions = cfg.active_extensions().cloned().collect();
         Self { path: PathBuf::from(path), read_only: cfg.read_only, extensions }
     }
 }

@@ -155,9 +155,11 @@
     "driverNotInBuild": "{{driver}} no está disponible en esta compilación.",
     "extensions": "Cargar extensiones",
     "extensionsHint": "Carga extensiones de SQLite, como cr-sqlite, cada vez que se abre este archivo. Se ejecutan dentro de BarSQL, así que añade solo las que sean de confianza.",
-    "extensionsEmpty": "Aún no hay extensiones. Añade un archivo de biblioteca con +.",
+    "extensionsEmpty": "Aún no hay extensiones",
     "extensionsAdd": "Añadir extensión",
-    "extensionsRemove": "Quitar extensión"
+    "extensionsRemove": "Quitar extensión",
+    "extensionsEntryPoint": "Punto de entrada",
+    "extensionsEntryPointHint": "Déjalo vacío si la función init lleva el nombre del archivo."
   },
   "results": {
     "planFullScan": "Escaneo completo",
