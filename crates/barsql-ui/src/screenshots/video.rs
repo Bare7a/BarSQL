@@ -38,10 +38,10 @@ const RING_FRAMES: usize = 8;
 const POINTER_SIZE: f32 = 34.;
 // The arrow's tip, from the SVG's 32-unit box.
 const POINTER_TIP: (f32, f32) = (8. * POINTER_SIZE / 32., 4. * POINTER_SIZE / 32.);
-// Above dialogs and menus.
-const OVERLAY_PRIORITY: usize = 1 << 20;
-// A dialog's caret: over GPUI Kit's dialogs, which draw at 10 and up, and under its popups at 100.
-const DIALOG_MARKS_PRIORITY: usize = 99;
+// Above everything, toasts and tooltips included.
+const OVERLAY_PRIORITY: usize = usize::MAX;
+// A dialog's caret: over GPUI Kit's first dialog, which draws at 1010, and under its popups at 1100.
+const DIALOG_MARKS_PRIORITY: usize = 1099;
 // Each half of the drawn caret's blink.
 const BLINK: Duration = Duration::from_millis(530);
 const FADE_OUT: Duration = Duration::from_millis(150);

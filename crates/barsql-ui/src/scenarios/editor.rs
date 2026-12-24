@@ -214,6 +214,40 @@ fn undoing_a_line_command_puts_the_caret_back(cx: &mut TestAppContext) {
     }
 }
 
+// The older clipboard keys do what Ctrl+X, C and V do, which stay the ones the menus show.
+#[cfg(not(target_os = "macos"))]
+#[gpui_kit::test]
+fn the_insert_and_delete_keys_take_whole_lines(cx: &mut TestAppContext) {
+    use crate::actions::keystroke_label;
+    use crate::editor_commands::{CopyLine, CutLine, PasteLine};
+
+    let mut app = open(cx);
+    app.connect();
+    app.set_sql("one\ntwo\nthree");
+    select(&mut app, 5..5);
+    app.keys("shift-delete");
+    assert_eq!(app.sql(), "one\nthree");
+    app.keys("shift-insert");
+    assert_eq!(app.sql(), "one\ntwo\nthree", "a cut line pastes above the caret's line");
+    select(&mut app, 1..1);
+    app.keys("ctrl-insert shift-insert");
+    assert_eq!(app.sql(), "one\none\ntwo\nthree");
+    select(&mut app, 0..2);
+    app.keys("shift-delete");
+    assert_eq!(app.sql(), "e\none\ntwo\nthree", "a selection goes alone");
+
+    let tab = app.tab();
+    let shown = app.cx.update(|window, cx| {
+        let focus = gpui_kit::Focusable::focus_handle(tab.read(cx).editor().read(cx), cx);
+        let actions: [&dyn gpui_kit::Action; 3] = [&CutLine, &CopyLine, &PasteLine];
+        actions.map(|action| {
+            let binding = window.highest_precedence_binding_for_action_in(action, &focus).expect("bound");
+            keystroke_label(&binding.keystrokes()[0])
+        })
+    });
+    assert_eq!(shown, ["Ctrl+X", "Ctrl+C", "Ctrl+V"]);
+}
+
 // The find box is inside the editor's key context, but the line commands are the editor's alone.
 #[gpui_kit::test]
 fn the_find_box_keeps_its_own_keys(cx: &mut TestAppContext) {

@@ -4,8 +4,9 @@ use std::time::Duration;
 use barsql_core::{ConnectionConfig, Value};
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::{Root, Theme};
+use gpui_kit::test::TestQueryExt as _;
 use gpui_kit::{
-    Action, AppContext as _, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
+    Action, AppContext as _, Bounds, Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, Role,
     ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px,
 };
 
@@ -244,13 +245,27 @@ impl Driver<'_> {
     }
 
     pub fn input_menu_at(&mut self, position: Point<Pixels>, downs: usize) {
+        self.open_input_menu_at(position);
+        self.keys(&format!("{}enter", "down ".repeat(downs + 1)));
+        self.pause();
+    }
+
+    // Picks with the mouse, which only reaches a menu drawn over what it opened on.
+    pub fn click_in_input_menu(&mut self, selector: &'static str, label: &str) {
+        let position = self.center(selector);
+        self.open_input_menu_at(position);
+        let items = self.cx.update(|window, _| window.find_all_by_role(Role::MenuItem));
+        let item = items.iter().find(|item| item.label() == Some(label)).expect("the menu lists it");
+        self.cx.simulate_click(item.bounds().center(), Modifiers::none());
+        self.pause();
+    }
+
+    fn open_input_menu_at(&mut self, position: Point<Pixels>) {
         let (button, modifiers) = (MouseButton::Right, Modifiers::none());
         self.cx.simulate_event(MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false });
         self.cx.simulate_event(MouseUpEvent { button, position, modifiers, click_count: 1 });
         self.cx.run_until_parked();
         self.cx.update(|window, cx| window.draw(cx).clear(cx));
-        self.keys(&format!("{}enter", "down ".repeat(downs + 1)));
-        self.pause();
     }
 
     // Clicks the confirmation's OK.

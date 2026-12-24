@@ -132,6 +132,19 @@ fn a_saved_connection_is_edited_from_the_switcher(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_dialog_fields_menu_takes_the_mouse(cx: &mut TestAppContext) {
+    let mut app = open(cx);
+    let id = app.connection.id.clone();
+    row_button(&mut app, "edit", &id);
+    app.click("conn-name");
+    app.click_in_input_menu("conn-name", "Select all");
+    app.type_text("Renamed");
+    app.click("connection-save");
+    app.settle_dialog_closed();
+    assert_eq!(names(&app), ["Renamed"], "all of the name was selected");
+}
+
+#[gpui_kit::test]
 fn a_connection_is_deleted_after_confirming(cx: &mut TestAppContext) {
     let mut app = open(cx);
     let id = app.connection.id.clone();

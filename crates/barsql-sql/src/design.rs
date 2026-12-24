@@ -472,7 +472,7 @@ impl Design {
             Item::Value { value, .. } => !gone(value),
         });
         for list in [&mut self.filters, &mut self.having] {
-            list.retain(|condition| !condition.left().is_some_and(&gone));
+            list.retain(|condition| !condition.left().is_some_and(gone));
         }
         self.group_by.retain(|key| !gone(key));
         self.order_by.retain(|sort| !gone(&sort.by));
@@ -700,7 +700,7 @@ impl Design {
         let stale =
             |operand: &Operand| matches!(operand, Operand::Alias(name) if !names.contains(&name.to_lowercase()));
         for list in [&mut self.filters, &mut self.having] {
-            list.retain(|condition| !condition.left().is_some_and(&stale));
+            list.retain(|condition| !condition.left().is_some_and(stale));
         }
         self.group_by.retain(|key| !stale(key));
         self.order_by.retain(|sort| !stale(&sort.by));

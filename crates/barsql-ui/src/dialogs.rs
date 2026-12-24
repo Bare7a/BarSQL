@@ -218,7 +218,6 @@ pub fn confirm(
     cx.set_global(Asked(confirm.title.clone(), confirm.detail.clone()));
     let on_confirm = Rc::new(on_confirm);
     let scroll = ScrollHandle::new();
-    let cancel = cx.focus_handle();
     window.open_dialog(cx, move |dialog, window, cx| {
         let (on_ok, on_click) = (on_confirm.clone(), on_confirm.clone());
         let detail = confirm.detail.clone().map(|detail| modal::detail("confirm-detail", detail, &scroll, cx));
@@ -228,7 +227,6 @@ pub fn confirm(
                 modal::footer(cx)
                     .child(
                         Button::new("confirm-cancel")
-                            .track_focus(&cancel)
                             .large()
                             .label(t(cx, "common.cancel"))
                             .on_click(|_, window, cx| window.close_dialog(cx)),
@@ -250,17 +248,10 @@ pub fn confirm(
             .danger(confirm.danger)
             .build(dialog, content, window, cx)
             .overlay_closable(false)
-            .on_ok({
-                let cancel = cancel.clone();
-                // Enter on a focused Cancel cancels.
-                move |_, window, cx| {
-                    let cancelled = cancel.is_focused(window);
-                    window.close_dialog(cx);
-                    if !cancelled {
-                        on_ok(window, cx);
-                    }
-                    false
-                }
+            .on_ok(move |_, window, cx| {
+                window.close_dialog(cx);
+                on_ok(window, cx);
+                false
             })
     });
 }
@@ -300,11 +291,8 @@ pub fn unsaved(
     on_discard: impl Fn(&mut Window, &mut App) + 'static,
 ) {
     let (on_save, on_discard) = (Rc::new(on_save), Rc::new(on_discard));
-    let (cancel_focus, discard_focus) = (cx.focus_handle(), cx.focus_handle());
     window.open_dialog(cx, move |dialog, window, cx| {
         let (save, save_on_enter, discard) = (on_save.clone(), on_save.clone(), on_discard.clone());
-        let discard_on_enter = on_discard.clone();
-        let (cancel_on_enter, discard_focused) = (cancel_focus.clone(), discard_focus.clone());
         let content = v_flex()
             .child(modal::body().child(modal::description(t(cx, "dialog.unsavedDescription"), cx)).when(
                 !name.is_empty(),
@@ -323,14 +311,12 @@ pub fn unsaved(
                     .flex_wrap()
                     .child(
                         Button::new("unsaved-cancel")
-                            .track_focus(&cancel_focus)
                             .large()
                             .label(t(cx, "dialog.unsavedCancel"))
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
                         Button::new("unsaved-discard")
-                            .track_focus(&discard_focus)
                             .large()
                             .danger()
                             .outline()
@@ -352,13 +338,8 @@ pub fn unsaved(
             .size(modal::Size::Sm)
             .build(dialog, content, window, cx)
             .on_ok(move |_, window, cx| {
-                let (cancelled, discarded) = (cancel_on_enter.is_focused(window), discard_focused.is_focused(window));
                 window.close_dialog(cx);
-                if discarded {
-                    discard_on_enter(window, cx);
-                } else if !cancelled {
-                    save_on_enter(window, cx);
-                }
+                save_on_enter(window, cx);
                 false
             })
     });
@@ -371,7 +352,10 @@ mod tests {
 
     use gpui_kit::base::test_support::find;
     use gpui_kit::component::WindowExt as _;
-    use gpui_kit::{Context, IntoElement, Render, TestAppContext, VisualTestContext, Window, div};
+    use gpui_kit::{
+        Context, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Render, TestAppContext, VisualTestContext, Window,
+        div,
+    };
 
     use super::{Confirm, confirm, unsaved};
     use crate::test_support::{Env, in_root};
@@ -422,6 +406,13 @@ mod tests {
         cx.update(|window, _| find(window, &[], &id.into())).and_then(|button| button.focused())
     }
 
+    // A focused button is pressed as the key comes up, which simulate_keystrokes leaves out.
+    fn press_enter(cx: &mut VisualTestContext) {
+        let keystroke = Keystroke::parse("enter").unwrap();
+        cx.simulate_event(KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false });
+        cx.simulate_event(KeyUpEvent { keystroke });
+    }
+
     // Enter presses the button with the focus, so Tab to Cancel and Enter doesn't drop things.
     #[gpui_kit::test]
     fn enter_on_a_focused_cancel_or_discard_presses_that_button(cx: &mut TestAppContext) {
@@ -433,8 +424,7 @@ mod tests {
         assert_no_button_focused(cx);
         cx.simulate_keystrokes("tab");
         assert_eq!(focused("confirm-cancel", cx), Some(true));
-        cx.simulate_keystrokes("enter");
-        cx.run_until_parked();
+        press_enter(cx);
         assert!(!confirmed.get());
         assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
 
@@ -457,18 +447,15 @@ mod tests {
         ask_unsaved(cx);
         cx.simulate_keystrokes("tab");
         assert_eq!(focused("unsaved-cancel", cx), Some(true));
-        cx.simulate_keystrokes("enter");
-        cx.run_until_parked();
+        press_enter(cx);
         assert_eq!(pressed.get(), (0, 0), "Cancel");
         ask_unsaved(cx);
         cx.simulate_keystrokes("tab tab");
         assert_eq!(focused("unsaved-discard", cx), Some(true));
-        cx.simulate_keystrokes("enter");
-        cx.run_until_parked();
+        press_enter(cx);
         assert_eq!(pressed.get(), (0, 1), "Discard, once");
         ask_unsaved(cx);
-        cx.simulate_keystrokes("enter");
-        cx.run_until_parked();
+        press_enter(cx);
         assert_eq!(pressed.get(), (1, 1), "with no button focused, Save");
     }
 

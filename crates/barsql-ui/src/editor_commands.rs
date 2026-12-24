@@ -45,6 +45,14 @@ const WHOLE_LINE: &str = "barsql-whole-line";
 pub fn init(cx: &mut App) {
     // The editor's own input. GPUI Kit's find box is an Input inside it too.
     let context = Some("CodeEditor > Input && mode == editor");
+    // Ahead of Ctrl+X, C and V, as menus show the key bound last.
+    if !cfg!(target_os = "macos") {
+        cx.bind_keys([
+            KeyBinding::new("shift-delete", CutLine, context),
+            KeyBinding::new("ctrl-insert", CopyLine, context),
+            KeyBinding::new("shift-insert", PasteLine, context),
+        ]);
+    }
     cx.bind_keys([
         os_binding("secondary-x", CutLine, context, cx),
         os_binding("secondary-c", CopyLine, context, cx),

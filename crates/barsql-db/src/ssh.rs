@@ -8,6 +8,7 @@ use barsql_core::config::{SSH_AUTH_AGENT, SSH_AUTH_KEY, SSH_AUTH_PASSWORD};
 use barsql_core::{QueryError, SshConfig};
 use russh::ChannelStream;
 use russh::client::{self, AuthResult, Handle, Msg};
+use russh::kex;
 use russh::keys::known_hosts::known_host_keys_path;
 use russh::keys::{Algorithm, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate, decode_secret_key};
 use tokio::net::{TcpListener, TcpStream};
@@ -140,15 +141,18 @@ impl SshTunnel {
             .as_ref()
             .map(|path| known_host_keys_path(&options.host, options.port, path).map_err(|err| err.to_string()));
         let recorded = known.as_ref().and_then(|keys| keys.as_ref().ok()).map_or(&[][..], Vec::as_slice);
-        let preferred = russh::Preferred { key: host_key_order(recorded).into(), ..Default::default() };
-        let config = Arc::new(client::Config {
-            keepalive_interval: Some(KEEPALIVE),
-            inactivity_timeout: None,
-            preferred,
+        let preferred = russh::Preferred {
+            kex: key_exchanges().into(),
+            key: host_key_order(recorded).into(),
             ..Default::default()
-        });
+        };
+        let mut config = client::Config::default();
+        config.keepalive_interval = Some(KEEPALIVE);
+        config.inactivity_timeout = None;
+        config.preferred = preferred;
         let handler = HostKeyCheck { known, problem: problem.clone() };
-        let handshake = tokio::time::timeout(DIAL_TIMEOUT, client::connect_stream(config, socket, handler)).await;
+        let handshake =
+            tokio::time::timeout(DIAL_TIMEOUT, client::connect_stream(Arc::new(config), socket, handler)).await;
         let mut handle = match handshake {
             Ok(Ok(handle)) => handle,
             Ok(Err(err)) => {
@@ -441,6 +445,12 @@ fn host_key_order(recorded: &[(usize, PublicKey)]) -> Vec<Algorithm> {
     let (known, rest): (Vec<Algorithm>, Vec<Algorithm>) =
         russh::Preferred::DEFAULT.key.iter().cloned().partition(on_record);
     known.into_iter().chain(rest).collect()
+}
+
+// russh offers no Diffie-Hellman group past 14, which some hardened bastions insist on, so they come last.
+fn key_exchanges() -> Vec<kex::Name> {
+    let large = [kex::DH_G16_SHA512, kex::DH_G18_SHA512, kex::DH_G17_SHA512, kex::DH_G15_SHA512];
+    russh::Preferred::DEFAULT.kex.iter().copied().chain(large).collect()
 }
 
 fn tunnel_error(message: &str) -> QueryError {
