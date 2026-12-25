@@ -26,14 +26,12 @@ Get the latest build for Windows, macOS or Linux from **[barsql.bare7a.eu](https
 brew install bare7a/tap/barsql
 ```
 
-<!-- winget: uncomment once Microsoft approves Bare7a.BarSQL.
 **Windows**, with [winget](https://learn.microsoft.com/windows/package-manager/):
 
 ```powershell
 winget install Bare7a.BarSQL
 ```
 
--->
 **Windows**, with [Scoop](https://scoop.sh):
 
 ```powershell
@@ -169,7 +167,7 @@ Every feature in detail, one area per page:
 
 | Page | What it covers |
 | ---- | -------------- |
-| [⬇️ Installing](guide/install.md) | Which file to pick, Homebrew, Scoop, the Linux install script, the first launch, uninstalling |
+| [⬇️ Installing](guide/install.md) | Which file to pick, Homebrew, winget, Scoop, the Linux install script, the first launch, uninstalling |
 | [🔌 Connections](guide/connections.md) | Folders, read-only mode, every database on a server, SSL and TLS, SSH tunnels, SQLite extensions, engine notes |
 | [🧠 SQL Editor](guide/editor.md) | Autocomplete, multiple cursors, scripts, transactions, the query plan viewer, the relational algebra graph, query builder tabs, saved queries and history |
 | [🗃️ Schema Explorer](guide/schema.md) | The databases list, the schema tree, ER diagrams, schema compare, Copy DDL, schema changes, the structure editor, table backups |
