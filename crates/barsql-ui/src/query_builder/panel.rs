@@ -126,9 +126,7 @@ fn grip<T: Clone + Render>(id: impl Into<ElementId>, drag: T, cx: &App) -> State
 }
 
 fn remove_at<T>(list: &mut Vec<T>, ix: usize) {
-    if ix < list.len() {
-        list.remove(ix);
-    }
+    list.try_remove(ix);
 }
 
 fn list(design: &mut Design, clause: Clause) -> &mut Vec<Condition> {

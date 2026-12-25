@@ -1396,9 +1396,7 @@ impl ConnectionForm {
     }
 
     fn remove_extension(&mut self, row: usize, cx: &mut Context<Self>) {
-        if row < self.extensions.len() {
-            self.extensions.remove(row);
-        }
+        self.extensions.try_remove(row);
         self.failed_extension = None;
         cx.notify();
     }

@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::schema_objects::{Group, ObjectRow, group_key, schema_group_key};
 
 pub(super) enum GroupState {
-    Loading,
+    // By the load's number, so a result lands only while its group still waits for that load.
+    Loading(u64),
     Loaded(Vec<ObjectRow>),
     // Kept so a search doesn't ask again, while opening the group does.
     Failed,
@@ -50,6 +51,7 @@ pub(super) struct ConnectionTree {
     tables: BTreeMap<String, BTreeSet<String>>,
     pub groups: HashMap<GroupKey, GroupState>,
     pub open_groups: HashSet<GroupKey>,
+    pub loads: u64,
     // The schema generation the groups were loaded under.
     pub generation: Option<u64>,
     // The cache's count of DDL runs the open groups have followed.
@@ -196,8 +198,8 @@ mod tests {
         let mut tree = ConnectionTree::default();
         tree.open_schema("a:b");
         tree.open_table("a", "b:c");
-        tree.groups.insert(GroupKey::table("a:b", "t", Group::Indexes), GroupState::Loading);
-        tree.groups.insert(GroupKey::schema("a", Group::Functions), GroupState::Loading);
+        tree.groups.insert(GroupKey::table("a:b", "t", Group::Indexes), GroupState::Loading(0));
+        tree.groups.insert(GroupKey::schema("a", Group::Functions), GroupState::Loading(0));
         assert!(!tree.schema_open("a"));
         assert!(!tree.table_open("a:b", "c"));
         tree.forget_schema_groups("a");

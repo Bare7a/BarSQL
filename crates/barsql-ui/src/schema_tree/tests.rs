@@ -521,7 +521,7 @@ fn a_search_loads_routines_and_a_failed_list_waits_for_its_folder(cx: &mut TestA
     let state = |cx: &mut VisualTestContext, group: Group| {
         cx.update(|_, cx| {
             match tree.read(cx).trees.get(&id).and_then(|t| t.groups.get(&GroupKey::schema("main", group))) {
-                Some(GroupState::Loading) => "loading",
+                Some(GroupState::Loading(_)) => "loading",
                 Some(GroupState::Loaded(_)) => "loaded",
                 Some(GroupState::Failed) => "failed",
                 None => "unasked",

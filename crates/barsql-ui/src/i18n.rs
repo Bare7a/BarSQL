@@ -17,12 +17,10 @@ const DE_OWN: &str = include_str!("../locales/de.json");
 const BG_OWN: &str = include_str!("../locales/bg.json");
 const ES_OWN: &str = include_str!("../locales/es.json");
 
-// Lookups fall back to English, then to the key itself.
+// A key no language has reads as itself.
 pub struct I18n {
     lang: &'static str,
-    locale: Value,
     strings: HashMap<String, SharedString>,
-    fallback: HashMap<String, SharedString>,
     sql: Arc<SqlLabels>,
 }
 
@@ -79,25 +77,47 @@ fn parse(json: &str) -> Value {
     serde_json::from_str(json).expect("locale json")
 }
 
+// Fills each `{{name}}` that `value` knows, reading the template once so a value is never filled in turn.
+fn fill<'a>(template: &str, value: impl Fn(&str) -> Option<&'a str>) -> String {
+    let mut out = String::with_capacity(template.len() + 16);
+    let mut rest = template;
+    while let Some((before, after)) = rest.split_once("{{") {
+        out.push_str(before);
+        match after.split_once("}}").and_then(|(name, tail)| Some((value(name)?, tail))) {
+            Some((value, tail)) => {
+                out.push_str(value);
+                rest = tail;
+            }
+            None => {
+                out.push_str("{{");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn var<'a>(vars: &[(&str, &'a str)], name: &str) -> Option<&'a str> {
+    vars.iter().find(|(var, _)| *var == name).map(|(_, value)| *value)
+}
+
 impl I18n {
-    // Unknown languages fall back to English.
+    // Unknown languages fall back to English, and so does a key a language lacks.
     pub fn new(lang: &str) -> Self {
         let (lang, json, own) = source(lang).unwrap_or(("en", EN, EN_OWN));
-        let locale = load(json, own);
+        let mut locale = load(EN, EN_OWN);
+        if lang != "en" {
+            merge(&mut locale, load(json, own));
+        }
         let mut strings = HashMap::new();
         flatten(&locale, "", &mut strings);
-        let mut fallback = HashMap::new();
-        flatten(&load(EN, EN_OWN), "", &mut fallback);
         let sql = Arc::new(SqlLabels::from_locale(&locale));
-        Self { lang, locale, strings, fallback, sql }
+        Self { lang, strings, sql }
     }
 
     pub fn lang(&self) -> &'static str {
         self.lang
-    }
-
-    pub fn locale(&self) -> &Value {
-        &self.locale
     }
 
     // Language service strings, from `editor.sql.*`.
@@ -105,35 +125,24 @@ impl I18n {
         self.sql.clone()
     }
 
-    fn stored(&self, key: &str) -> Option<&SharedString> {
-        self.strings.get(key).or_else(|| self.fallback.get(key))
-    }
-
     fn raw(&self, key: &str) -> Option<&str> {
-        self.stored(key).map(SharedString::as_str)
+        self.strings.get(key).map(SharedString::as_str)
     }
 
     pub fn t(&self, key: &str) -> SharedString {
-        self.stored(key).cloned().unwrap_or_else(|| SharedString::from(key))
+        self.strings.get(key).cloned().unwrap_or_else(|| SharedString::from(key))
     }
 
     pub fn t_with(&self, key: &str, vars: &[(&str, &str)]) -> SharedString {
-        let mut text = self.raw(key).unwrap_or(key).to_string();
-        for (name, value) in vars {
-            text = text.replace(&format!("{{{{{name}}}}}"), value);
-        }
-        text.into()
+        fill(self.raw(key).unwrap_or(key), |name| var(vars, name)).into()
     }
 
     // Only `key_one` and `key_other`, enough for en, de, bg and es. The bare key stands in for `_one`.
     pub fn t_count(&self, key: &str, count: i64, vars: &[(&str, &str)]) -> SharedString {
         let form = if count == 1 { "one" } else { "other" };
-        let plural = format!("{key}_{form}");
-        let key = if self.raw(&plural).is_some() { plural.as_str() } else { key };
-        let count = count.to_string();
-        let mut all = vec![("count", count.as_str())];
-        all.extend_from_slice(vars);
-        self.t_with(key, &all)
+        let template = self.raw(&format!("{key}_{form}")).or_else(|| self.raw(key)).unwrap_or(key);
+        let count = format_number(count as f64, 0, self.lang);
+        fill(template, |name| if name == "count" { Some(count.as_str()) } else { var(vars, name) }).into()
     }
 }
 
@@ -386,12 +395,33 @@ mod tests {
 
     #[test]
     fn every_language_has_the_english_keys() {
-        let en = I18n::new("en");
+        let keys = |lang: &str| {
+            let (_, json, own) = source(lang).unwrap();
+            let mut strings = HashMap::new();
+            flatten(&load(json, own), "", &mut strings);
+            strings
+        };
+        let en = keys("en");
         for (lang, _) in LANGUAGES {
-            let other = I18n::new(lang);
-            let missing: Vec<&String> = en.strings.keys().filter(|k| !other.strings.contains_key(*k)).collect();
+            let other = keys(lang);
+            let missing: Vec<&String> = en.keys().filter(|k| !other.contains_key(*k)).collect();
             assert!(missing.is_empty(), "{lang} misses {missing:?}");
         }
+    }
+
+    #[test]
+    fn a_filled_in_value_is_not_filled_in_turn() {
+        let en = I18n::new("en");
+        assert_eq!(en.t_with("app.queryTab", &[("num", "{{num}}")]).as_ref(), "Query {{num}}");
+        let known = |name: &str| (name != "c").then_some("{{b}}");
+        assert_eq!(fill("{{a}}{{b}} {{c}} {{", known), "{{b}}{{b}} {{c}} {{");
+    }
+
+    #[test]
+    fn counts_are_grouped_as_the_language_writes_numbers() {
+        let many = |lang: &str| I18n::new(lang).t_count("results.deleteTitle", 12345, &[]);
+        assert!(many("en").contains("12,345"), "{}", many("en"));
+        assert!(many("de").contains("12.345"), "{}", many("de"));
     }
 
     #[test]

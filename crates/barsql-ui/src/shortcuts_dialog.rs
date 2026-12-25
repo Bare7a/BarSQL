@@ -7,7 +7,7 @@ use crate::form::{self, ToolButton as _};
 use crate::i18n::{t, t_with};
 use crate::modal::{self, Modal};
 use crate::shortcuts::{self, Binding, Category, SHORTCUTS, ShortcutDef};
-use crate::tokens::{RADIUS, RADIUS_SM, TEXT_SM, TINT, TINT_BORDER};
+use crate::tokens::{RADIUS_SM, TEXT_SM, TEXT_XS};
 
 pub struct ShortcutsDialog {
     recording: Option<&'static str>,
@@ -82,6 +82,7 @@ impl ShortcutsDialog {
         let binding = shortcuts::effective(def, cx);
         let is_default = shortcuts::format(&binding) == shortcuts::format(&def.default_binding());
         let recording = self.recording == Some(def.id);
+        let border = theme.border;
         h_flex()
             .py(rems(0.462))
             .gap(rems(0.615))
@@ -97,14 +98,15 @@ impl ShortcutsDialog {
                 div()
                     .id(SharedString::from(format!("keys-{}", def.id)))
                     .flex_none()
-                    .min_w(rems(11.))
                     .px(rems(0.769))
                     .py(rems(0.154))
                     .rounded(RADIUS_SM)
                     .border_1()
-                    .border_color(if recording { theme.primary } else { theme.border })
+                    .border_color(if recording { theme.primary } else { border.opacity(0.) })
+                    .hover(|style| if recording { style } else { style.border_color(border) })
+                    // The ring is a shadow, which shows whole without a fill over it.
                     .when(recording, |el| {
-                        el.shadow(vec![BoxShadow {
+                        el.bg(theme.background).shadow(vec![BoxShadow {
                             color: theme.primary,
                             offset: point(px(0.), px(0.)),
                             blur_radius: px(0.),
@@ -112,11 +114,21 @@ impl ShortcutsDialog {
                             inset: false,
                         }])
                     })
-                    .bg(theme.background)
                     .flex()
                     .justify_center()
                     .cursor_pointer()
-                    .child(form::keys(&shortcuts::format(&binding), cx))
+                    .child(if recording {
+                        // As tall as a key cap, so the row keeps its height.
+                        div()
+                            .py(rems(0.154))
+                            .border_1()
+                            .border_color(border.opacity(0.))
+                            .text_size(TEXT_XS)
+                            .text_color(theme.muted_foreground)
+                            .child(t(cx, "shortcuts.recording"))
+                    } else {
+                        form::keys(&shortcuts::format(&binding), cx)
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.record(def.id, cx))),
             )
     }
@@ -148,19 +160,6 @@ impl Render for ShortcutsDialog {
             .collect();
         let body = modal::body()
             .child(modal::description(t(cx, "shortcuts.intro"), cx))
-            .when_some(self.recording.and_then(shortcuts::find), |el, def| {
-                el.child(
-                    div()
-                        .px(rems(0.769))
-                        .py(rems(0.615))
-                        .rounded(RADIUS)
-                        .bg(theme.primary.opacity(TINT))
-                        .border_1()
-                        .border_color(theme.primary.opacity(TINT_BORDER))
-                        .text_size(TEXT_SM)
-                        .child(t_with(cx, "shortcuts.recording", &[("label", &def.label(cx))])),
-                )
-            })
             .when_some(self.error.clone(), |el, error| el.child(form::error(error, cx)))
             .children(sections)
             .child(div().text_size(TEXT_SM).text_color(muted).child(t(cx, "shortcuts.note")));

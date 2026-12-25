@@ -1,5 +1,6 @@
 #![allow(clippy::result_large_err)]
 
+mod boxed;
 mod cancel;
 pub mod clickhouse;
 pub mod display;

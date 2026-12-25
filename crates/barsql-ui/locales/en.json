@@ -371,6 +371,7 @@
     "addRowDialog": { "choosePlaceholder": "Choose a value…" }
   },
   "shortcuts": {
+    "recording": "Press keys (Esc to cancel)",
     "items": {
       "showAlgebra": "Show the query as relational algebra",
       "openQueryBuilder": "Query builder",

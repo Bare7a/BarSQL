@@ -356,6 +356,7 @@
     "addRowDialog": { "choosePlaceholder": "Wert auswählen…" }
   },
   "shortcuts": {
+    "recording": "Tasten drücken (Esc zum Abbrechen)",
     "items": {
       "showAlgebra": "Die Abfrage als relationale Algebra anzeigen",
       "openQueryBuilder": "Abfrage-Designer",

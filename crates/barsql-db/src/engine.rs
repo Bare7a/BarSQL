@@ -97,12 +97,15 @@ macro_rules! dispatch_session {
 }
 
 impl Engine {
-    pub async fn connect(cfg: &ConnectionConfig) -> Result<Self, QueryError> {
+    pub(crate) async fn connect_inner(cfg: &ConnectionConfig) -> Result<Self, QueryError> {
         Self::connect_in_zone(cfg, jiff::tz::TimeZone::system()).await
     }
 
     // Only Postgres uses `local`, to render timestamptz values.
-    pub async fn connect_in_zone(cfg: &ConnectionConfig, local: jiff::tz::TimeZone) -> Result<Self, QueryError> {
+    pub(crate) async fn connect_in_zone_inner(
+        cfg: &ConnectionConfig,
+        local: jiff::tz::TimeZone,
+    ) -> Result<Self, QueryError> {
         crate::tls::install_default_provider();
         let mut cfg = cfg.clone();
         cfg.normalize();
@@ -124,7 +127,7 @@ impl Engine {
         })
     }
 
-    pub async fn test(cfg: &ConnectionConfig) -> Result<(), QueryError> {
+    pub(crate) async fn test_inner(cfg: &ConnectionConfig) -> Result<(), QueryError> {
         let engine = Self::connect(cfg).await?;
         let result = engine.ping().await;
         engine.close().await;
@@ -132,7 +135,7 @@ impl Engine {
     }
 
     // Falls back to databases every server has when the configured one is empty or missing.
-    pub async fn databases(cfg: &ConnectionConfig) -> Result<Vec<String>, QueryError> {
+    pub(crate) async fn databases_inner(cfg: &ConnectionConfig) -> Result<Vec<String>, QueryError> {
         let mut cfg = cfg.clone();
         cfg.normalize();
         let caps = cfg.driver.capabilities();
@@ -184,7 +187,7 @@ impl Engine {
         if schema.is_empty() { self.default_schema() } else { schema.to_string() }
     }
 
-    pub async fn session(&self) -> Result<Session, QueryError> {
+    pub(crate) async fn session_inner(&self) -> Result<Session, QueryError> {
         Ok(match self {
             Self::Postgres(e) => Session::Postgres(Box::new(e.session().await?)),
             Self::MySql(e) => Session::MySql(Box::new(e.session().await?)),
@@ -196,7 +199,7 @@ impl Engine {
     }
 
     // Only for SQL the app generates, since the connection goes back to the pool.
-    pub async fn pooled_session(&self) -> Result<Session, QueryError> {
+    pub(crate) async fn pooled_session_inner(&self) -> Result<Session, QueryError> {
         match self {
             Self::Postgres(e) => Ok(Session::Postgres(Box::new(e.pooled_session().await?))),
             Self::ClickHouse(e) => Ok(Session::ClickHouse(Box::new(e.pooled_session().await?))),
@@ -205,7 +208,7 @@ impl Engine {
         }
     }
 
-    pub async fn close(&self) {
+    pub(crate) async fn close_inner(&self) {
         match self {
             Self::Postgres(e) => e.close(),
             Self::SqlServer(e) => e.close(),
@@ -214,16 +217,16 @@ impl Engine {
         }
     }
 
-    pub async fn ping(&self) -> Result<(), QueryError> {
+    pub(crate) async fn ping_inner(&self) -> Result<(), QueryError> {
         let mut session = self.session().await?;
         session.buffered("SELECT 1", &Cancel::new()).await.map(|_| ())
     }
 
-    pub async fn connection_info(&self) -> Result<ConnectionStatus, QueryError> {
+    pub(crate) async fn connection_info_inner(&self) -> Result<ConnectionStatus, QueryError> {
         dispatch!(self, e => e.connection_info().await)
     }
 
-    pub async fn round_trip(&self) -> Result<Option<Duration>, QueryError> {
+    pub(crate) async fn round_trip_inner(&self) -> Result<Option<Duration>, QueryError> {
         Ok(Some(match self {
             Engine::Postgres(e) => e.round_trip().await?,
             Engine::MySql(e) => e.round_trip().await?,
@@ -234,20 +237,24 @@ impl Engine {
         }))
     }
 
-    pub async fn list_schemas(&self) -> Result<Vec<SchemaInfo>, QueryError> {
+    pub(crate) async fn list_schemas_inner(&self) -> Result<Vec<SchemaInfo>, QueryError> {
         dispatch!(self, e => e.list_schemas().await)
     }
 
-    pub async fn list_tables(&self, schema: &str) -> Result<Vec<TableInfo>, QueryError> {
+    pub(crate) async fn list_tables_inner(&self, schema: &str) -> Result<Vec<TableInfo>, QueryError> {
         dispatch!(self, e => e.list_tables(schema).await)
     }
 
-    pub async fn list_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnInfo>, QueryError> {
+    pub(crate) async fn list_columns_inner(&self, schema: &str, table: &str) -> Result<Vec<ColumnInfo>, QueryError> {
         dispatch!(self, e => e.list_columns(schema, table).await)
     }
 
     // ClickHouse keeps no foreign keys.
-    pub async fn referencing_keys(&self, schema: &str, table: &str) -> Result<Vec<ReferencingKey>, QueryError> {
+    pub(crate) async fn referencing_keys_inner(
+        &self,
+        schema: &str,
+        table: &str,
+    ) -> Result<Vec<ReferencingKey>, QueryError> {
         match self {
             Engine::Postgres(e) => e.referencing_keys(schema, table).await,
             Engine::MySql(e) => e.referencing_keys(schema, table).await,
@@ -259,7 +266,7 @@ impl Engine {
     }
 
     // SQLite and Turso keep no figures short of counting every row.
-    pub async fn table_sizes(&self, schema: &str) -> Result<HashMap<String, TableSize>, QueryError> {
+    pub(crate) async fn table_sizes_inner(&self, schema: &str) -> Result<HashMap<String, TableSize>, QueryError> {
         match self {
             Engine::Postgres(e) => e.table_sizes(schema).await,
             Engine::MySql(e) => e.table_sizes(schema).await,
@@ -269,40 +276,44 @@ impl Engine {
         }
     }
 
-    pub async fn list_indexes(&self, schema: &str, table: &str) -> Result<Vec<IndexInfo>, QueryError> {
+    pub(crate) async fn list_indexes_inner(&self, schema: &str, table: &str) -> Result<Vec<IndexInfo>, QueryError> {
         dispatch!(self, e => e.list_indexes(schema, table).await)
     }
 
-    pub async fn list_constraints(&self, schema: &str, table: &str) -> Result<Vec<ConstraintInfo>, QueryError> {
+    pub(crate) async fn list_constraints_inner(
+        &self,
+        schema: &str,
+        table: &str,
+    ) -> Result<Vec<ConstraintInfo>, QueryError> {
         dispatch!(self, e => e.list_constraints(schema, table).await)
     }
 
-    pub async fn table_structure(&self, schema: &str, table: &str) -> Result<TableStructure, QueryError> {
+    pub(crate) async fn table_structure_inner(&self, schema: &str, table: &str) -> Result<TableStructure, QueryError> {
         dispatch!(self, e => e.table_structure(schema, table).await)
     }
 
-    pub async fn list_triggers(&self, schema: &str, table: &str) -> Result<Vec<TriggerInfo>, QueryError> {
+    pub(crate) async fn list_triggers_inner(&self, schema: &str, table: &str) -> Result<Vec<TriggerInfo>, QueryError> {
         dispatch!(self, e => e.list_triggers(schema, table).await)
     }
 
-    pub async fn list_routines(&self, schema: &str) -> Result<Vec<RoutineInfo>, QueryError> {
+    pub(crate) async fn list_routines_inner(&self, schema: &str) -> Result<Vec<RoutineInfo>, QueryError> {
         dispatch!(self, e => e.list_routines(schema).await)
     }
 
     // Every schema at once, built-ins included where the server lists them.
-    pub async fn list_functions(&self) -> Result<FunctionList, QueryError> {
+    pub(crate) async fn list_functions_inner(&self) -> Result<FunctionList, QueryError> {
         dispatch!(self, e => e.list_functions().await)
     }
 
     // Reads the catalog only, so it stays available on read-only connections.
-    pub async fn object_ddl(&self, object: &ObjectRef) -> Result<String, QueryError> {
+    pub(crate) async fn object_ddl_inner(&self, object: &ObjectRef) -> Result<String, QueryError> {
         if object.name.is_empty() {
             return Err(QueryError::message("object name is required"));
         }
         dispatch!(self, e => e.object_ddl(object).await)
     }
 
-    pub async fn list_databases(&self) -> Result<Vec<String>, QueryError> {
+    pub(crate) async fn list_databases_inner(&self) -> Result<Vec<String>, QueryError> {
         match self {
             Self::Postgres(e) => e.list_databases().await,
             Self::MySql(e) => Ok(e.list_schemas().await?.into_iter().map(|s| s.name).collect()),
@@ -312,7 +323,7 @@ impl Engine {
         }
     }
 
-    pub async fn database_list(&self) -> Result<Vec<DatabaseInfo>, QueryError> {
+    pub(crate) async fn database_list_inner(&self) -> Result<Vec<DatabaseInfo>, QueryError> {
         match self {
             Self::Postgres(e) => e.database_list().await,
             Self::MySql(e) => e.database_list().await,
@@ -322,7 +333,7 @@ impl Engine {
         }
     }
 
-    pub async fn database_sizes(&self) -> Result<HashMap<String, u64>, QueryError> {
+    pub(crate) async fn database_sizes_inner(&self) -> Result<HashMap<String, u64>, QueryError> {
         match self {
             Self::Postgres(e) => e.database_sizes().await,
             Self::MySql(e) => e.database_sizes().await,
@@ -332,7 +343,7 @@ impl Engine {
         }
     }
 
-    pub async fn dump_query(&self, schema: &str, table: &str) -> Result<DumpQuery, QueryError> {
+    pub(crate) async fn dump_query_inner(&self, schema: &str, table: &str) -> Result<DumpQuery, QueryError> {
         let schema = self.schema_or(schema);
         let driver = self.driver();
         let (columns, target) = match self {
@@ -351,7 +362,11 @@ impl Engine {
 
     // Postgres returns its foreign keys separately, to add after the rows. The other engines' files turn FK
     // checks off instead.
-    pub async fn backup_ddl(&self, schema: &str, table: &str) -> Result<(String, Vec<String>), QueryError> {
+    pub(crate) async fn backup_ddl_inner(
+        &self,
+        schema: &str,
+        table: &str,
+    ) -> Result<(String, Vec<String>), QueryError> {
         let schema = self.schema_or(schema);
         match self {
             Self::Postgres(e) => e.table_ddl(&schema, table, true).await,
@@ -365,7 +380,7 @@ impl Engine {
     }
 
     // Validated even on writable connections so the filter can never escape the WHERE clause.
-    pub async fn table_query(&self, req: &TableDataRequest) -> Result<TableQuery, QueryError> {
+    pub(crate) async fn table_query_inner(&self, req: &TableDataRequest) -> Result<TableQuery, QueryError> {
         validate_table_filter(&self.driver(), &req.filter).map_err(QueryError::message)?;
         let schema = self.schema_or(&req.schema);
         let columns = self.list_columns(&schema, &req.table).await?;
@@ -381,12 +396,12 @@ impl Engine {
         Ok(TableQuery { sql, schema, columns, primary_keys: pks })
     }
 
-    pub async fn update_row(&self, update: &RowUpdate) -> Result<(), QueryError> {
+    pub(crate) async fn update_row_inner(&self, update: &RowUpdate) -> Result<(), QueryError> {
         self.update_rows(std::slice::from_ref(update)).await
     }
 
     // A failure keeps the rows already updated.
-    pub async fn update_rows(&self, updates: &[RowUpdate]) -> Result<(), QueryError> {
+    pub(crate) async fn update_rows_inner(&self, updates: &[RowUpdate]) -> Result<(), QueryError> {
         self.require_writable()?;
         if updates.is_empty() {
             return Ok(());
@@ -406,7 +421,7 @@ impl Engine {
     }
 
     // A statement per batch of keys. A failure keeps the batches already deleted.
-    pub async fn delete_rows(&self, delete: &RowDelete) -> (i64, Option<QueryError>) {
+    pub(crate) async fn delete_rows_inner(&self, delete: &RowDelete) -> (i64, Option<QueryError>) {
         if let Err(err) = self.require_writable() {
             return (0, Some(err));
         }
@@ -435,7 +450,11 @@ impl Engine {
     }
 
     // A table's deletes and updates in one transaction, batched like a result's. Returns the deletes that found no row.
-    pub async fn apply_table_edits(&self, delete: &RowDelete, updates: &[RowUpdate]) -> Result<i64, QueryError> {
+    pub(crate) async fn apply_table_edits_inner(
+        &self,
+        delete: &RowDelete,
+        updates: &[RowUpdate],
+    ) -> Result<i64, QueryError> {
         self.require_writable()?;
         if delete.primary_keys.is_empty() && updates.is_empty() {
             return Ok(0);
@@ -455,7 +474,7 @@ impl Engine {
     }
 
     // Returns the stored row with defaults and computed columns, like Postgres RETURNING *.
-    pub async fn insert_row(&self, schema: &str, table: &str, values: &Row) -> Result<Row, QueryError> {
+    pub(crate) async fn insert_row_inner(&self, schema: &str, table: &str, values: &Row) -> Result<Row, QueryError> {
         self.require_writable()?;
         let driver = self.driver();
         match self {
@@ -563,7 +582,7 @@ impl Engine {
     }
 
     // Parameters can't change the statement, but the read-only gate still applies.
-    pub async fn execute_params(&self, sql: &str, params: &[Value]) -> Result<u64, QueryError> {
+    pub(crate) async fn execute_params_inner(&self, sql: &str, params: &[Value]) -> Result<u64, QueryError> {
         if self.read_only() {
             assert_read_only(&self.driver(), sql).map_err(QueryError::message)?;
         }
@@ -589,7 +608,7 @@ impl Session {
         if self.read_only() { assert_read_only(&self.driver(), sql).map_err(QueryError::message) } else { Ok(()) }
     }
 
-    pub async fn run_script(
+    pub(crate) async fn run_script_inner(
         &mut self,
         statements: &[String],
         sink: &Sink,
@@ -604,7 +623,7 @@ impl Session {
     }
 
     // One statement as typed, no plan detection. For table pages and helpers.
-    pub async fn stream(&mut self, sql: &str, sink: &Sink, cancel: &Cancel) -> Result<(), QueryError> {
+    pub(crate) async fn stream_inner(&mut self, sql: &str, sink: &Sink, cancel: &Cancel) -> Result<(), QueryError> {
         self.assert_allowed(sql)?;
         let run =
             dispatch_session!(self, s => s.stream_statement(sql, 0, crate::event::BATCH_ROWS, sink, cancel).await);
@@ -617,11 +636,15 @@ impl Session {
         }
     }
 
-    pub async fn buffered(&mut self, sql: &str, cancel: &Cancel) -> Result<Buffered, QueryError> {
+    pub(crate) async fn buffered_inner(&mut self, sql: &str, cancel: &Cancel) -> Result<Buffered, QueryError> {
         dispatch_session!(self, s => s.buffered(sql, cancel).await)
     }
 
-    pub async fn plan_rows(&mut self, strategy: &ExplainStrategy, cancel: &Cancel) -> Result<PlanRows, QueryError> {
+    pub(crate) async fn plan_rows_inner(
+        &mut self,
+        strategy: &ExplainStrategy,
+        cancel: &Cancel,
+    ) -> Result<PlanRows, QueryError> {
         // SQLite's session gives the file's one connection back afterwards, as its `buffered` does.
         if let Self::Sqlite(s) = self {
             return s.plan_rows(strategy, cancel).await;
@@ -629,19 +652,19 @@ impl Session {
         dispatch_session!(self, s => crate::script::plan_rows(s, strategy, cancel).await)
     }
 
-    pub async fn execute_params(&mut self, sql: &str, params: &[Value]) -> Result<u64, QueryError> {
+    pub(crate) async fn execute_params_inner(&mut self, sql: &str, params: &[Value]) -> Result<u64, QueryError> {
         dispatch_session!(self, s => s.execute_params(sql, params).await)
     }
 
-    pub async fn begin(&mut self) -> Result<(), QueryError> {
+    pub(crate) async fn begin_inner(&mut self) -> Result<(), QueryError> {
         dispatch_session!(self, s => s.begin().await)
     }
 
-    pub async fn commit(&mut self) -> Result<(), QueryError> {
+    pub(crate) async fn commit_inner(&mut self) -> Result<(), QueryError> {
         dispatch_session!(self, s => s.commit().await)
     }
 
-    pub async fn rollback(&mut self) -> Result<(), QueryError> {
+    pub(crate) async fn rollback_inner(&mut self) -> Result<(), QueryError> {
         dispatch_session!(self, s => s.rollback().await)
     }
 

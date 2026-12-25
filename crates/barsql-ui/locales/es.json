@@ -356,6 +356,7 @@
     "addRowDialog": { "choosePlaceholder": "Elige un valor…" }
   },
   "shortcuts": {
+    "recording": "Pulsa las teclas (Esc para cancelar)",
     "items": {
       "showAlgebra": "Mostrar la consulta como álgebra relacional",
       "openQueryBuilder": "Constructor de consultas",

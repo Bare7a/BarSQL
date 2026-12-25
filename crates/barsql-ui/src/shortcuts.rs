@@ -436,6 +436,8 @@ pub fn init(cx: &mut App) {
     let base = cx.key_bindings().borrow().bindings().cloned().collect();
     cx.set_global(BaseKeymap(base));
     apply(cx);
+    // Shift and a symbol is bound as the character the layout types.
+    cx.on_keyboard_layout_change(apply).detach();
 }
 
 pub fn apply(cx: &mut App) {

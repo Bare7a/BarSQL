@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use barsql_core::config::{SSH_AUTH_AGENT, SSH_AUTH_KEY, SSH_AUTH_PASSWORD};
 use barsql_core::{QueryError, SshConfig};
+use futures_util::future::BoxFuture;
 use russh::ChannelStream;
 use russh::client::{self, AuthResult, Handle, Msg};
 use russh::kex;
@@ -212,14 +213,17 @@ impl TunnelSlot {
         slot
     }
 
-    pub(crate) async fn get(&self) -> Result<Arc<SshTunnel>, QueryError> {
-        let mut current = self.current.lock().await;
-        if let Some(tunnel) = current.as_ref().filter(|t| !t.is_closed()) {
-            return Ok(tunnel.clone());
-        }
-        let tunnel = Arc::new(SshTunnel::connect(&self.options).await?);
-        *current = Some(tunnel.clone());
-        Ok(tunnel)
+    // Boxed, so the SSH handshake compiles once rather than into every engine that opens a channel.
+    pub(crate) fn get(&self) -> BoxFuture<'_, Result<Arc<SshTunnel>, QueryError>> {
+        Box::pin(async move {
+            let mut current = self.current.lock().await;
+            if let Some(tunnel) = current.as_ref().filter(|t| !t.is_closed()) {
+                return Ok(tunnel.clone());
+            }
+            let tunnel = Arc::new(SshTunnel::connect(&self.options).await?);
+            *current = Some(tunnel.clone());
+            Ok(tunnel)
+        })
     }
 
     pub(crate) async fn open(&self, host: &str, port: u16) -> Result<ChannelStream<Msg>, QueryError> {

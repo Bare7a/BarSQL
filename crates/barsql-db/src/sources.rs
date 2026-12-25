@@ -35,7 +35,7 @@ impl ResultSources {
 impl Session {
     // Postgres names its OIDs from the catalog and SQL Server describes the statement again. MySQL and SQLite named
     // them with the rows.
-    pub async fn column_sources(
+    pub(crate) async fn column_sources_inner(
         &mut self,
         statement: &str,
         columns: &[ColumnMeta],
@@ -49,7 +49,7 @@ impl Session {
     }
 
     // A transaction keeps SQLite's one connection on its session, so SQLite reads its catalog through this one.
-    pub async fn list_columns(
+    pub(crate) async fn list_columns_inner(
         &mut self,
         engine: &Engine,
         schema: &str,
@@ -61,7 +61,7 @@ impl Session {
         }
     }
 
-    pub async fn current_database(&mut self) -> Result<String, QueryError> {
+    pub(crate) async fn current_database_inner(&mut self) -> Result<String, QueryError> {
         if self.driver() != DriverType::SqlServer {
             return Ok(String::new());
         }
@@ -72,7 +72,7 @@ impl Session {
     // Inside the session's transaction when one is open, else in one of its own, so a failure lands nothing. `columns`
     // is read beforehand: a session holding SQLite's one connection would wait on itself for it. Returns the deletes
     // that found no row.
-    pub async fn apply_row_edits(
+    pub(crate) async fn apply_row_edits_inner(
         &mut self,
         delete: &RowDelete,
         updates: &[RowUpdate],
