@@ -7,7 +7,7 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::{
     Action, App, Entity, Global, KeyBinding, KeyBindingContextPredicate, KeybindingKeystroke, Keystroke, Menu,
-    MenuItem, OsAction, SharedString, SystemMenuType, WeakEntity, Window, actions,
+    MenuItem, OsAction, SharedString, SystemMenuType, WeakEntity, actions,
 };
 
 use crate::i18n::{I18n, t};
@@ -105,12 +105,6 @@ pub fn init(cx: &mut App) {
 pub fn os_binding(keys: &str, action: impl Action, context: Option<&str>, cx: &App) -> KeyBinding {
     let context = context.map(|context| Rc::new(KeyBindingContextPredicate::parse(context).unwrap()));
     KeyBinding::load(keys, Box::new(action), context, false, None, cx).unwrap()
-}
-
-// Key glyphs on macOS, Ctrl+J style text elsewhere.
-pub fn shortcut_label(action: &dyn Action, window: &Window) -> Option<String> {
-    let binding = window.highest_precedence_binding_for_action(action)?;
-    Some(keystroke_label(binding.keystrokes().first()?))
 }
 
 // The keys to press. Windows matches Shift and a symbol by the character typed, so Ctrl+Shift+. is bound as ctrl->.

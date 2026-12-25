@@ -4,7 +4,6 @@ use gpui_kit::base::input::{AddCursorAbove, AddCursorBelow};
 use gpui_kit::component::RopeExt as _;
 use gpui_kit::component::input::{
     Backspace, Copy, Cut, DeleteToNextWordEnd, DeleteToPreviousWordStart, EditorState, Escape, GoToDefinition, Paste,
-    Undo,
 };
 use gpui_kit::*;
 use lsp_types::Position;
@@ -126,10 +125,6 @@ pub fn handlers<E: InteractiveElement>(el: E, editor: &Entity<EditorState>, comm
     .capture_action({
         let editor = on();
         move |_: &DeleteToNextWordEnd, window, cx| delete_word(&editor, false, window, cx)
-    })
-    .capture_action({
-        let editor = on();
-        move |_: &Undo, _, cx| restore_carets(&editor, cx)
     })
     .on_action({
         let editor = on();
@@ -568,19 +563,12 @@ fn delete_word(editor: &Entity<EditorState>, left: bool, window: &mut Window, cx
         return;
     }
     let ranges: Vec<Range<usize>> = selections.iter().map(|(caret, _)| delete_at(caret.start).0).collect();
-    let carets: Vec<(Range<usize>, bool)> = selections.into_iter().map(|(caret, _)| (caret, false)).collect();
-    delete_ranges(editor, ranges, carets, window, cx);
+    delete_ranges(editor, ranges, window, cx);
     cx.stop_propagation();
 }
 
 // Deletes one range per caret in one undo step, by selecting them all for GPUI Kit's Backspace.
-fn delete_ranges(
-    editor: &Entity<EditorState>,
-    ranges: Vec<Range<usize>>,
-    carets: Vec<(Range<usize>, bool)>,
-    window: &mut Window,
-    cx: &mut App,
-) {
+fn delete_ranges(editor: &Entity<EditorState>, ranges: Vec<Range<usize>>, window: &mut Window, cx: &mut App) {
     let mut merged: Vec<Range<usize>> = Vec::new();
     let mut sorted: Vec<&Range<usize>> = ranges.iter().filter(|range| !range.is_empty()).collect();
     sorted.sort_by_key(|range| range.start);
@@ -597,7 +585,10 @@ fn delete_ranges(
     let lead = merged.iter().position(|range| range.start <= main.start && main.end <= range.end).unwrap_or(0);
     let lead = merged.remove(lead);
     let selected = std::iter::once(lead).chain(merged.iter().cloned()).map(|range| (range, false));
-    editor.update(cx, |state, cx| state.set_selections(selected.collect(), cx));
+    editor.update(cx, |state, cx| {
+        state.begin_undo_group();
+        state.set_selections(selected.collect(), cx);
+    });
     let (selected, focus) = editor.read_with(cx, |state, cx| (state.selections(), state.focus_handle(cx)));
     focus.dispatch_action(&Backspace, window, cx);
     let after = |at: usize| {
@@ -608,35 +599,9 @@ fn delete_ranges(
         let at = after(range.start);
         (at..at, false)
     });
-    editor.update(cx, |state, cx| state.set_selections(left.collect(), cx));
-    cx.set_global(LastWordDelete { editor: editor.entity_id(), selected, carets });
-}
-
-// The last multi-caret word delete, which GPUI Kit's Undo brings back as selections rather than carets.
-struct LastWordDelete {
-    editor: EntityId,
-    selected: Vec<(Range<usize>, bool)>,
-    carets: Vec<(Range<usize>, bool)>,
-}
-
-impl Global for LastWordDelete {}
-
-// Runs before GPUI Kit's Undo, so checks once it's done.
-fn restore_carets(editor: &Entity<EditorState>, cx: &mut App) {
-    let Some(last) = cx.try_global::<LastWordDelete>().filter(|last| last.editor == editor.entity_id()) else {
-        return;
-    };
-    let mut selected: Vec<Range<usize>> = last.selected.iter().map(|(range, _)| range.clone()).collect();
-    selected.sort_by_key(|range| range.start);
-    let (carets, editor) = (last.carets.clone(), editor.clone());
-    cx.defer(move |cx| {
-        editor.update(cx, |state, cx| {
-            let mut now: Vec<Range<usize>> = state.selections().into_iter().map(|(range, _)| range).collect();
-            now.sort_by_key(|range| range.start);
-            if now == selected {
-                state.set_selections(carets, cx);
-            }
-        });
+    editor.update(cx, |state, cx| {
+        state.set_selections(left.collect(), cx);
+        state.end_undo_group();
     });
 }
 

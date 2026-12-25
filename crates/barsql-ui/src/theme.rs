@@ -21,6 +21,11 @@ struct Previewing(bool);
 
 impl Global for Previewing {}
 
+// Read while drawing, where a settings read could wait on a write to disk.
+struct EditorFont(f32);
+
+impl Global for EditorFont {}
+
 // For what covers other drawing, which a see-through theme colour wouldn't.
 pub fn opaque(color: Hsla) -> Hsla {
     Hsla { a: 1., ..color }
@@ -46,6 +51,8 @@ pub fn init(cx: &mut App) {
     // Focus shows as a tinted border instead of a ring.
     Theme::global_mut(cx).focus_ring = false;
     apply_zoom(zoom(cx), None, cx);
+    let size = stored_editor_font(cx);
+    cx.set_global(EditorFont(size));
 }
 
 // What the View > Theme menu picks. Unset or unknown values mean Match System.
@@ -262,8 +269,12 @@ fn apply_zoom(value: f32, window: Option<&mut Window>, cx: &mut App) {
     }
 }
 
-// Whole pixels. A stored value out of range is clamped.
 pub fn editor_font_size(cx: &App) -> f32 {
+    cx.try_global::<EditorFont>().map_or_else(|| stored_editor_font(cx), |font| font.0)
+}
+
+// Whole pixels. A stored value out of range is clamped.
+fn stored_editor_font(cx: &App) -> f32 {
     setting(cx, EDITOR_FONT_KEY)
         .and_then(|size| size.trim().parse::<i64>().ok())
         .map_or(DEFAULT_EDITOR_FONT, |size| (size as f32).clamp(EDITOR_FONT_RANGE.0, EDITOR_FONT_RANGE.1))
@@ -272,5 +283,6 @@ pub fn editor_font_size(cx: &App) -> f32 {
 pub fn set_editor_font_size(value: f32, window: &mut Window, cx: &mut App) {
     let value = value.round().clamp(EDITOR_FONT_RANGE.0, EDITOR_FONT_RANGE.1);
     set_setting(cx, EDITOR_FONT_KEY, &value.to_string());
+    cx.set_global(EditorFont(value));
     window.refresh();
 }

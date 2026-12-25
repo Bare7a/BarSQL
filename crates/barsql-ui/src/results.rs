@@ -378,11 +378,6 @@ fn underline(color: Hsla) -> Div {
     div().absolute().left_0().right_0().bottom_0().h(rems(0.154)).bg(color)
 }
 
-// t_count, with the count grouped as the language writes numbers.
-fn counted(cx: &App, key: &str, n: usize, vars: &[(&str, &str)]) -> String {
-    t_count(cx, key, n as i64, vars).replace(&n.to_string(), &i18n::count(cx, n))
-}
-
 // Grids and plans get separate numbers, like Result 1, Plan 1, Result 2. A failed EXPLAIN has no plan, so
 // it counts as a grid.
 fn ordinals(plans: impl IntoIterator<Item = bool>) -> Vec<usize> {
@@ -1100,12 +1095,14 @@ impl ResultsPanel {
         let theme = cx.theme().clone();
         let total = self.messages.total();
         let count = match self.messages.matched() {
-            Some(matched) => counted(cx, "results.messagesMatched", total, &[("matched", &i18n::count(cx, matched))]),
-            None => counted(cx, "results.messagesCount", total, &[]),
+            Some(matched) => {
+                t_count(cx, "results.messagesMatched", total as i64, &[("matched", &i18n::count(cx, matched))])
+            }
+            None => t_count(cx, "results.messagesCount", total as i64, &[]),
         };
         let warnings = self.messages.count(MessageLevel::Warning);
         let warned = (warnings > 0 && self.messages.matched().is_none()).then(|| {
-            let text = counted(cx, "results.messagesWarnings", warnings, &[]);
+            let text = t_count(cx, "results.messagesWarnings", warnings as i64, &[]);
             div().text_color(theme.warning).child(format!(" · {text}"))
         });
         let strip = h_flex()

@@ -19,7 +19,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::actions::{ToggleJsonPanel, shortcut_label};
+use crate::actions::ToggleJsonPanel;
 use crate::form::{self, ToolButton as _};
 use crate::grid::RowRef;
 use crate::i18n::{I18n, count, t, t_with};
@@ -447,7 +447,7 @@ impl JsonPanel {
 impl Render for JsonPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let shortcut = shortcut_label(&ToggleJsonPanel, window).unwrap_or_default();
+        let shortcut = crate::shortcuts::shown("toggleJsonPanel", cx);
         let close = t_with(cx, "tooltip.closeJsonViewer", &[("shortcut", &shortcut)]);
         let number = self.row.as_ref().map(|row| t_with(cx, "jsonViewer.row", &[("number", &count(cx, row.number))]));
         // The header lines up with the tab bar, the filter row with the toolbar, and the buttons with the window's.

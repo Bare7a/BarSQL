@@ -663,15 +663,12 @@ impl QueryBuilder {
         if self.problem.is_some() || ix >= self.design.tables.len() {
             return;
         }
-        if ix < self.places.len() {
-            let place = self.places.remove(ix);
+        if let Some(place) = self.places.try_remove(ix) {
             self.remembered.insert(card_key(&self.design.tables[ix]), place);
         }
         self.hovered = None;
         self.pressed = None;
-        if ix < self.found.len() {
-            self.found.remove(ix);
-        }
+        self.found.try_remove(ix);
         self.edit(cx, |design| design.remove_table(ix));
         self.rearrange(cx);
     }

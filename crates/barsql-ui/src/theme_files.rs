@@ -163,9 +163,9 @@ pub fn blurred(entry: &ThemeEntry) -> bool {
 }
 
 pub fn parse_set(text: &str, source: Source) -> anyhow::Result<Vec<ThemeEntry>> {
-    let set: ThemeSet = serde_json::from_str(text)?;
     let raw: Value = serde_json::from_str(text)?;
     let objects = raw.get("themes").and_then(Value::as_array).cloned().unwrap_or_default();
+    let set: ThemeSet = serde_json::from_value(raw)?;
     let (author, url) = (set.author.map(|a| a.to_string()), set.url.map(|u| u.to_string()));
     let entries = set.themes.into_iter().zip(objects).map(|(mut config, json)| {
         with_barsql_shape(&mut config);
@@ -188,8 +188,17 @@ pub(crate) fn with_barsql_shape(config: &mut ThemeConfig) {
 
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
-const IGNORED_KEYS: [&str; 8] =
-    ["font.size", "font.family", "mono_font.family", "mono_font.size", "radius", "radius.lg", "shadow", "is_default"];
+const IGNORED_KEYS: [&str; 9] = [
+    "font.size",
+    "font.family",
+    "mono_font.family",
+    "mono_font.size",
+    "radius",
+    "radius.lg",
+    "window.radius",
+    "shadow",
+    "is_default",
+];
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Problem {

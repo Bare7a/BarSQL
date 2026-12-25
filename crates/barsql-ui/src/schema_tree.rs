@@ -615,7 +615,7 @@ impl SchemaTree {
             return;
         }
         tree.open_groups.insert(key.clone());
-        if !matches!(tree.groups.get(&key), Some(GroupState::Loading | GroupState::Loaded(_))) {
+        if !matches!(tree.groups.get(&key), Some(GroupState::Loading(_) | GroupState::Loaded(_))) {
             self.load_group(&conn, &key, cx);
         }
         self.rebuild(cx);
@@ -624,8 +624,10 @@ impl SchemaTree {
     fn load_group(&mut self, conn: &ConnectionConfig, key: &GroupKey, cx: &mut Context<Self>) {
         let keys = key.loaded_with();
         let tree = self.trees.entry(&conn.id);
+        tree.loads += 1;
+        let number = tree.loads;
         for key in &keys {
-            tree.groups.insert(key.clone(), GroupState::Loading);
+            tree.groups.insert(key.clone(), GroupState::Loading(number));
         }
         let generation = |cx: &App, id: &str| schema::get(cx, id).map(|d| d.generation());
         let started = generation(cx, &conn.id);
@@ -654,6 +656,10 @@ impl SchemaTree {
                     return;
                 }
                 let tree = this.trees.entry(&conn.id);
+                // A later load of the group took this one's place, and an older list mustn't replace its rows.
+                if !matches!(tree.groups.get(&key), Some(GroupState::Loading(waited)) if *waited == number) {
+                    return;
+                }
                 match result {
                     Some(Ok(lists)) => {
                         for (group, rows) in lists {
@@ -752,7 +758,7 @@ impl SchemaTree {
     // A search shows a schema's group while it loads, then only if a name in it matches.
     fn group_found(&self, conn: &ConnectionConfig, group: &GroupKey) -> bool {
         match self.trees.get(&conn.id).and_then(|tree| tree.groups.get(group)) {
-            Some(GroupState::Loading) => true,
+            Some(GroupState::Loading(_)) => true,
             Some(GroupState::Loaded(list)) => list.iter().any(|row| self.finds(row)),
             Some(GroupState::Failed) | None => false,
         }
@@ -845,7 +851,9 @@ impl SchemaTree {
             return;
         }
         match (state, shown) {
-            (Some(GroupState::Loading), _) => rows.push(note(&key, depth + 1, t(cx, "sidebar.loadingObjects"), true)),
+            (Some(GroupState::Loading(_)), _) => {
+                rows.push(note(&key, depth + 1, t(cx, "sidebar.loadingObjects"), true))
+            }
             (_, Some((found, _))) if found.is_empty() => {
                 rows.push(note(&key, depth + 1, t(cx, &format!("sidebar.empty.{}", group.group.key())), false))
             }
