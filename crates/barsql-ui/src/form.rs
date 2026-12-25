@@ -579,8 +579,16 @@ pub fn shortcut_hints(hints: impl IntoIterator<Item = (String, SharedString)>, c
 
 // A shortcut as key caps, "+" between them.
 pub fn keys(shortcut: &str, cx: &App) -> Div {
+    let theme = cx.theme();
     h_flex().gap(rems(0.308)).children(key_parts(shortcut).into_iter().enumerate().flat_map(|(ix, key)| {
-        let plus = (ix > 0).then(|| div().child("+").into_any_element());
+        let plus = (ix > 0).then(|| {
+            div()
+                .font_family(theme.mono_font_family.clone())
+                .text_size(TEXT_XS)
+                .text_color(theme.muted_foreground)
+                .child("+")
+                .into_any_element()
+        });
         plus.into_iter().chain([keycap(key.to_string(), cx).into_any_element()])
     }))
 }

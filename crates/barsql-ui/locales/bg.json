@@ -356,6 +356,7 @@
     "addRowDialog": { "choosePlaceholder": "Изберете стойност…" }
   },
   "shortcuts": {
+    "recording": "Натиснете клавиши (Esc за отказ)",
     "items": {
       "showAlgebra": "Показване на заявката като релационна алгебра",
       "openQueryBuilder": "Конструктор на заявки",
