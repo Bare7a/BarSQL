@@ -4,7 +4,7 @@ Everything BarSQL does, one area per page. For screenshots, see the [README](../
 
 | Page | What it covers |
 | ---- | -------------- |
-| [⬇️ Installing](install.md) | Which file to pick, Homebrew, Scoop, the Linux install script, the first launch, uninstalling |
+| [⬇️ Installing](install.md) | Which file to pick, Homebrew, winget, Scoop, the Linux install script, the first launch, uninstalling |
 | [🔌 Connections](connections.md) | Folders, read-only mode, every database on a server, SSL and TLS, SSH tunnels, SQLite extensions, engine notes |
 | [🧠 SQL Editor](editor.md) | Autocomplete, multiple cursors, scripts, transactions, the query plan viewer, the relational algebra graph, query builder tabs, saved queries and history |
 | [🗃️ Schema Explorer](schema.md) | The databases list, the schema tree, ER diagrams, schema compare, Copy DDL, schema changes, the structure editor, table backups |

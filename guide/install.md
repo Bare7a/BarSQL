@@ -47,7 +47,6 @@ brew install bare7a/tap/barsql
 
 Already have BarSQL in Applications? Add `--adopt` to take over that copy.
 
-<!-- winget: uncomment once Microsoft approves Bare7a.BarSQL.
 ### winget
 
 On Windows, [winget](https://learn.microsoft.com/windows/package-manager/) runs the installer for you:
@@ -56,7 +55,6 @@ On Windows, [winget](https://learn.microsoft.com/windows/package-manager/) runs 
 winget install Bare7a.BarSQL
 ```
 
--->
 ### Scoop
 
 On Windows, [Scoop](https://scoop.sh) installs the portable build and keeps its `BarSQL-data` folder from one version to the next:
@@ -96,6 +94,7 @@ Removing BarSQL leaves its `BarSQL-data` folder, with your connections and their
 
 - **Installer** - uninstall BarSQL from Settings → Apps → Installed apps
 - **Homebrew** - `brew uninstall bare7a/tap/barsql`, or `brew uninstall --zap bare7a/tap/barsql` to delete `BarSQL-data` as well
+- **winget** - `winget uninstall Bare7a.BarSQL`
 - **Scoop** - `scoop uninstall barsql`, or `scoop uninstall --purge barsql` to delete `BarSQL-data` as well
 - **Linux packages** - `sudo apt remove barsql`, `sudo dnf remove barsql`, `sudo zypper remove barsql` or `sudo pacman -R barsql`
 - **The install script's portable build** keeps `BarSQL-data` inside `~/.local/share/barsql`, so move it out first to keep your connections, then:
