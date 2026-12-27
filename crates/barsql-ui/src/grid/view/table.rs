@@ -464,9 +464,8 @@ impl Grid {
         let display = self.order.display_of(editing.row)?;
         let col = self.columns.iter().position(|&c| c == editing.column)?;
         let m = &self.metrics;
-        let scroll = self.scroll.position();
-        let origin =
-            point(m.gutter_width + self.col_x[col] - scroll.x, self.row_top(display) - self.scroll.grid().top());
+        let left = m.gutter_width + self.col_x[col] - self.scroll_x();
+        let origin = point(left, self.row_top(display) - self.scroll.grid().top());
         let size = size(self.col_x[col + 1] - self.col_x[col], m.row_height);
         Some((editing.input.clone(), Bounds::new(origin, size)))
     }

@@ -17,7 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::copy::{self, CopyTarget, Staged};
-use super::layout::{SAMPLE_ROWS, auto_width_ch, fraction_len, row_height, shown_number};
+use super::layout::{self, SAMPLE_ROWS, auto_width_ch, fraction_len, shown_number};
 use super::range::{self, CellCoord};
 use super::scroll::{GridScroll, LANE};
 use super::selection::{Arrow, GUTTER, Selection, View};
@@ -35,6 +35,9 @@ pub const STRIPES_KEY: &str = "barsql-grid-stripes";
 pub const TYPE_COLORS_KEY: &str = "barsql-grid-type-colors";
 const MIN_COLUMN_PX: f32 = 40.;
 const RESIZE_HANDLE_PX: f32 = 5.;
+// GPUI Kit's one-line input scrolls to keep this much free past its caret, and the caret itself.
+const CARET_MARGIN: Pixels = px(10.);
+const CARET: Pixels = px(1.);
 // Longer values are cut before layout. The cell viewer still shows them whole.
 const MAX_CELL_CHARS: usize = 1000;
 // Larger results sort off the main thread, keeping the previous order until the new one is ready.
@@ -317,9 +320,13 @@ enum Target {
     Check { row: usize, col: usize },
 }
 
-// All in px at the current zoom.
+// All in px at the current zoom, in whole device pixels, or lines would come out thicker in some rows than in others.
 #[derive(Debug, Clone, Copy, Default)]
 struct Metrics {
+    scale: f32,
+    // The thickness of a border and of a focus ring.
+    line: Pixels,
+    ring: Pixels,
     font_size: Pixels,
     line_height: Pixels,
     row_height: Pixels,
@@ -338,22 +345,34 @@ struct Metrics {
     ch: Pixels,
 }
 
-fn header_height(rem: f32) -> Pixels {
-    px((rem * (0.462 * 2. + 1.385)).round() + 1.)
+fn line(window: &Window) -> Pixels {
+    window.pixel_snap(px(1.))
+}
+
+fn header_height(window: &Window) -> Pixels {
+    let rem = f32::from(window.rem_size());
+    window.pixel_snap(px((rem * (0.462 * 2. + 1.385)).round() + 1.))
+}
+
+fn row_height(window: &Window) -> Pixels {
+    window.pixel_snap(px(layout::row_height(window.rem_size().into())))
 }
 
 impl Metrics {
     fn new(font: &Font, window: &Window) -> Self {
         let rem = f32::from(window.rem_size());
-        let r = |value: f32| px((rem * value).round());
+        let r = |value: f32| window.pixel_snap(px((rem * value).round()));
         let font_size = px(rem * 0.923);
         let text_system = window.text_system();
         let ch = text_system.ch_advance(text_system.resolve_font(font), font_size).unwrap_or(px(rem * 0.6));
         Self {
+            scale: window.scale_factor(),
+            line: line(window),
+            ring: window.pixel_snap(px(2.)),
             font_size,
             line_height: r(1.231),
-            row_height: px(row_height(rem)),
-            header_height: header_height(rem),
+            row_height: row_height(window),
+            header_height: header_height(window),
             gutter_width: px(0.),
             cell_pad_x: r(0.769),
             cell_pad_y: r(0.308),
@@ -371,7 +390,13 @@ impl Metrics {
     // As wide as row number `number` needs, and no wider.
     fn fit_gutter(&mut self, number: usize) {
         let digits = number.max(1).ilog10() + 1;
-        self.gutter_width = (self.ch * digits as f32 + self.gutter_pad_x * 2. + px(1.)).ceil();
+        let width = self.ch * digits as f32 + self.gutter_pad_x * 2. + self.line;
+        self.gutter_width = px((f32::from(width) * self.scale).ceil() / self.scale);
+    }
+
+    // To the nearest device pixel.
+    fn snap(&self, value: Pixels) -> Pixels {
+        px((f32::from(value) * self.scale).round() / self.scale)
     }
 }
 
@@ -468,8 +493,8 @@ impl Grid {
 
     // From the rem size, so an owner can size the grid to its rows before it first paints.
     pub fn fit_height(&self, window: &Window) -> Pixels {
-        let rem = f32::from(window.rem_size());
-        header_height(rem) + px(row_height(rem)) * self.order.len() as f32 + self.scroll.lanes().height
+        let rows = row_height(window) * self.order.len() as f32 - line(window);
+        header_height(window) + rows + self.scroll.lanes().height
     }
 
     pub fn focused_row(&self) -> Option<RowRef> {
@@ -699,7 +724,8 @@ impl Grid {
         self.col_x.clear();
         self.col_x.push(x);
         for &column in &self.columns {
-            x += self.width_px(column);
+            // The sum too, as rounding adds up over a thousand columns.
+            x = self.metrics.snap(x + self.metrics.snap(self.width_px(column)));
             self.col_x.push(x);
         }
     }
@@ -707,12 +733,12 @@ impl Grid {
     // Sets the cells out in `bounds`. The gutter makes room for the row numbers this layout brings on screen and keeps it
     // when they get shorter, so neither rows streaming in under the first ones nor scrolling back up moves the columns.
     fn lay_out(&mut self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
-        let width = self.col_x.last().copied().unwrap_or_default();
-        let height = f64::from(self.metrics.row_height) * self.order.len() as f64;
+        let line = self.metrics.line;
+        let width = self.col_x.last().copied().unwrap_or_default() - line;
         loop {
             let origin = bounds.origin + point(self.metrics.gutter_width, self.metrics.header_height);
             // The body stops at the bars' lanes, and so do the header and gutter.
-            let body = self.scroll.set_layout(bounds, origin, width, height);
+            let body = self.scroll.set_layout(bounds, origin, width, self.rows_height(), line);
             let bottom = self.scroll.y() + f64::from(body.size.height);
             let last = ((bottom / f64::from(self.metrics.row_height)).ceil() as usize).min(self.order.len());
             if last <= self.numbered {
@@ -723,18 +749,33 @@ impl Grid {
         }
     }
 
+    // Short of the last row's line, as what follows the grid has one of its own.
+    fn rows_height(&self) -> f64 {
+        f64::from(self.metrics.row_height) * self.order.len() as f64 - f64::from(self.metrics.line)
+    }
+
     // The first display row on screen, and how far it starts above the cells. Rows are placed from it rather than from
     // the top of the result, which past a few million rows is too far down for an f32 to place them evenly.
     fn first_shown(&self) -> (usize, Pixels) {
         let (y, height) = (self.scroll.y(), f64::from(self.metrics.row_height));
         let first = (y / height).floor() as usize;
-        (first, px((y - height * first as f64) as f32))
+        (first, self.metrics.snap(px((y - height * first as f64) as f32)))
     }
 
     // In window coordinates.
     fn row_top(&self, row: usize) -> Pixels {
         let (first, above) = self.first_shown();
         place_row(self.scroll.viewport().top(), first, above, self.metrics.row_height, row)
+    }
+
+    // Rounded only to draw by, as small scrolls add up in fractions.
+    fn scroll_x(&self) -> Pixels {
+        self.metrics.snap(self.scroll.position().x)
+    }
+
+    // In window coordinates.
+    fn col_left(&self, col: usize) -> Pixels {
+        self.scroll.viewport().left() + self.col_x[col] - self.scroll_x()
     }
 
     // The display row drawn at window `y`, which may be past the last.
@@ -889,28 +930,29 @@ impl Grid {
     }
 
     fn visible_rows(&self) -> usize {
-        let height = self.scroll.viewport().size.height;
+        let height = self.scroll.viewport().size.height + self.metrics.line;
         ((height / self.metrics.row_height).floor() as usize).max(1)
     }
 
     fn reveal(&mut self, row: usize, col: isize) {
-        let height = f64::from(self.metrics.row_height);
-        self.scroll.set_rows_height(height * self.order.len() as f64);
-        let size = self.scroll.viewport().size;
+        self.scroll.set_rows_height(self.rows_height());
+        let (size, line) = (self.scroll.viewport().size, self.metrics.line);
         let (mut x, mut y) = (self.scroll.position().x, self.scroll.y());
+        let height = f64::from(self.metrics.row_height);
         let top = height * row as f64;
+        let bottom = top + height - f64::from(line);
         if top < y {
             y = top;
-        } else if top + height > y + f64::from(size.height) {
-            y = top + height - f64::from(size.height);
+        } else if bottom > y + f64::from(size.height) {
+            y = bottom - f64::from(size.height);
         }
         if let Ok(col) = usize::try_from(col)
             && let (Some(&left), Some(&right)) = (self.col_x.get(col), self.col_x.get(col + 1))
         {
             if left < x {
                 x = left;
-            } else if right > x + size.width {
-                x = (right - size.width).min(left);
+            } else if right - line > x + size.width {
+                x = (right - line - size.width).min(left);
             }
         }
         self.scroll.scroll_to(x, y);
@@ -985,16 +1027,16 @@ impl Grid {
         }
         let m = &self.metrics;
         let local = position - bounds.origin;
-        let scroll = self.scroll.position();
+        let scroll_x = self.scroll_x();
         let in_header = local.y < m.header_height;
         let in_gutter = local.x < m.gutter_width;
-        let col = (!in_gutter).then(|| self.column_at(local.x - m.gutter_width + scroll.x)).flatten();
+        let col = (!in_gutter).then(|| self.column_at(local.x - m.gutter_width + scroll_x)).flatten();
         let row = (!in_header).then(|| self.row_at(position.y)).filter(|&row| row < self.order.len());
         match (in_header, in_gutter) {
             (true, true) => Some(Target::Corner),
             (true, false) => {
                 let col = col?;
-                let x = local.x - m.gutter_width + scroll.x - self.col_x[col];
+                let x = local.x - m.gutter_width + scroll_x - self.col_x[col];
                 let width = self.col_x[col + 1] - self.col_x[col];
                 let chevron_left = width - m.cell_pad_x - m.chevron;
                 let chevron_top = (m.header_height - m.chevron) / 2.;
@@ -1033,11 +1075,10 @@ impl Grid {
 
     // A boolean's checkbox, in the middle of its cell, in window coordinates.
     fn check_box(&self, row: usize, col: usize) -> Bounds<Pixels> {
-        let (bounds, m, scroll) = (self.scroll.grid(), &self.metrics, self.scroll.position());
-        let left = bounds.left() + m.gutter_width + self.col_x[col] - scroll.x;
-        let top = self.row_top(row);
-        let center = point(left + (self.col_x[col + 1] - self.col_x[col]) / 2., top + (m.row_height - px(1.)) / 2.);
-        Bounds::new(center - point(m.check / 2., m.check / 2.), size(m.check, m.check))
+        let m = &self.metrics;
+        let left = self.col_left(col) + m.snap((self.col_x[col + 1] - self.col_x[col] - m.check) / 2.);
+        let top = self.row_top(row) + m.snap((m.row_height - m.line - m.check) / 2.);
+        Bounds::new(point(left, top), size(m.check, m.check))
     }
 
     // Whether the cell at display row `row` holds a boolean a click can flip.
@@ -1051,15 +1092,10 @@ impl Grid {
 
     // Foreign-key button at the cell's right edge, in window coordinates.
     fn jump_box(&self, row: usize, col: usize) -> Bounds<Pixels> {
-        let bounds = self.scroll.grid();
         let m = &self.metrics;
-        let scroll = self.scroll.position();
-        let right = bounds.left() + m.gutter_width + self.col_x[col + 1] - scroll.x - px(1.) - m.jump_inset;
-        let top = self.row_top(row);
-        Bounds::new(
-            point(right - m.chevron, top + (m.row_height - px(1.) - m.chevron) / 2.),
-            size(m.chevron, m.chevron),
-        )
+        let left = self.col_left(col + 1) - m.line - m.jump_inset - m.chevron;
+        let top = self.row_top(row) + m.snap((m.row_height - m.line - m.chevron) / 2.);
+        Bounds::new(point(left, top), size(m.chevron, m.chevron))
     }
 
     // Clamps to the nearest cell so a drag can leave the body.
@@ -1068,10 +1104,10 @@ impl Grid {
         if rows == 0 || self.columns.is_empty() {
             return None;
         }
-        let (body, scroll) = (self.scroll.viewport(), self.scroll.position());
+        let body = self.scroll.viewport();
         // Not clamp, which panics on a body squeezed under 1px.
         let row = self.row_at(position.y.max(body.top()).min(body.bottom() - px(1.))).min(rows - 1);
-        let x = position.x.max(body.left()).min(body.right() - px(1.)) - body.left() + scroll.x;
+        let x = position.x.max(body.left()).min(body.right() - px(1.)) - body.left() + self.scroll_x();
         let col = self.column_at(x).unwrap_or(self.columns.len() - 1);
         Some(CellCoord { row, col })
     }
@@ -1244,17 +1280,21 @@ fn grid_font(cx: &App) -> Font {
 }
 
 impl Grid {
-    // Editor fills the cell inside its borders, with a 2px ring outside.
+    // Editor fills the cell inside its borders. Its ring goes around it, but inside where the grid ends.
     fn editor_overlay(&self, cx: &mut Context<Self>) -> Option<Div> {
         let m = self.metrics;
         self.editor_bounds().map(|(input, bounds)| {
-            let ring = px(2.);
-            let ringed = Bounds::new(
-                point(bounds.left() - ring, bounds.top() - ring),
-                size(bounds.size.width - px(1.) + ring * 2., bounds.size.height - px(1.) + ring * 2.),
-            );
+            let inner = Bounds::new(bounds.origin, bounds.size - size(m.line, m.line));
+            let grid = self.scroll.grid().size;
+            let right = (grid.width - inner.right()).clamp(px(0.), m.ring);
+            let bottom = (grid.height - inner.bottom()).clamp(px(0.), m.ring);
+            let ringed = inner.extend(Edges { top: m.ring, right, bottom, left: m.ring });
             let picker = self.picker_list(Bounds::new(self.scroll.grid().origin + ringed.origin, ringed.size), cx);
+            // The text stays put, in the room it has at rest. The input's own margin goes past that, under a cover.
+            let text_right = bounds.size.width - m.cell_pad_x;
+            let (room, input_width) = (ringed.inset(m.ring).size, text_right + CARET_MARGIN);
             let theme = cx.theme();
+            let background = crate::theme::opaque(theme.background);
             div()
                 .absolute()
                 .left(ringed.left())
@@ -1263,7 +1303,8 @@ impl Grid {
                 .h(ringed.size.height)
                 .border_2()
                 .border_color(theme.ring)
-                .bg(crate::theme::opaque(theme.background))
+                .overflow_hidden()
+                .bg(background)
                 // Its own Cut/Copy/Paste menu, not the grid's, which would also take focus and commit the edit.
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_action(|_: &ShowContextMenu, _, _| {})
@@ -1285,11 +1326,16 @@ impl Grid {
                         .context_menu(crate::context_menu::input(&input))
                         .appearance(false)
                         .size_full()
-                        .px(m.cell_pad_x)
-                        .py_0()
+                        .w(input_width.max(room.width))
+                        .pl(m.cell_pad_x)
+                        .pr((room.width - input_width).max(px(0.)))
+                        .pt(m.cell_pad_y)
+                        .pb((room.height - m.cell_pad_y - m.line_height).max(px(0.)))
+                        .line_height(m.line_height)
                         .text_size(m.font_size)
                         .font_family(theme.mono_font_family.clone()),
                 )
+                .child(div().absolute().top_0().bottom_0().left(text_right + CARET).right_0().bg(background))
                 .children(picker)
         })
     }
@@ -1664,7 +1710,7 @@ struct Sheet<'a> {
     m: Metrics,
     bounds: Bounds<Pixels>,
     body: Bounds<Pixels>,
-    scroll: Point<Pixels>,
+    scroll_x: Pixels,
     first_shown: usize,
     above: Pixels,
     shown_rows: Range<usize>,
@@ -1700,12 +1746,12 @@ impl<'a> Sheet<'a> {
         let m = grid.metrics;
         let total_width = grid.col_x.last().copied().unwrap_or_default();
         let rows = grid.order.len();
-        let scroll = grid.scroll.position();
+        let scroll_x = grid.scroll_x();
         let (first_shown, above) = grid.first_shown();
         let first_row = first_shown.min(rows);
         let last_row = (first_shown + ((body.size.height + above) / m.row_height).ceil() as usize).min(rows);
-        let first_col = grid.column_at(scroll.x).unwrap_or(grid.columns.len());
-        let end_col = grid.col_x.partition_point(|&left| left < scroll.x + body.size.width).min(grid.columns.len());
+        let first_col = grid.column_at(scroll_x).unwrap_or(grid.columns.len());
+        let end_col = grid.col_x.partition_point(|&left| left < scroll_x + body.size.width).min(grid.columns.len());
         let selection = &grid.selection;
         let mut sheet = Self {
             grid,
@@ -1713,12 +1759,12 @@ impl<'a> Sheet<'a> {
             m,
             bounds,
             body,
-            scroll,
+            scroll_x,
             first_shown,
             above,
             shown_rows: first_row..last_row,
             visible_cols: first_col..end_col.max(first_col),
-            columns_right: body.left() + total_width - scroll.x,
+            columns_right: body.left() + total_width - scroll_x,
             rows_bottom: px(0.),
             focused: grid.focus_handle.is_focused(window),
             has_selection: !selection.is_empty(),
@@ -1737,7 +1783,7 @@ impl<'a> Sheet<'a> {
     }
 
     fn col_left(&self, col: usize) -> Pixels {
-        self.body.left() + self.grid.col_x[col] - self.scroll.x
+        self.body.left() + self.grid.col_x[col] - self.scroll_x
     }
 
     // Also returns the checkboxes a click flips, which take the pointing hand.
@@ -1801,7 +1847,7 @@ impl<'a> Sheet<'a> {
             }
             cells.quads.push(fill(
                 Bounds::from_corners(
-                    point(self.body.left(), top + m.row_height - px(1.)),
+                    point(self.body.left(), top + m.row_height - m.line),
                     point(self.columns_right, top + m.row_height),
                 ),
                 colors.border,
@@ -1811,7 +1857,7 @@ impl<'a> Sheet<'a> {
             let right = self.col_left(col + 1);
             cells.quads.push(fill(
                 Bounds::from_corners(
-                    point(right - px(1.), self.body.top()),
+                    point(right - m.line, self.body.top()),
                     point(right, self.rows_bottom.min(self.body.bottom())),
                 ),
                 colors.border,
@@ -1880,7 +1926,7 @@ impl<'a> Sheet<'a> {
             let line = self.value_text(&text, &style.null, shapers, window);
             cells.texts.push((line.0, point(line.1, top + m.cell_pad_y)));
         }
-        let inner = Bounds::new(cell.origin, size(width - px(1.), m.row_height - px(1.)));
+        let inner = Bounds::new(cell.origin, size(width - m.line, m.row_height - m.line));
         if staged && edges.is_none() {
             cells.quads.push(quad(
                 inner,
@@ -1897,7 +1943,7 @@ impl<'a> Sheet<'a> {
         let right = left + width - m.cell_pad_x - jump_width;
         for (ix, icon) in marks.iter().enumerate() {
             let x = right - (m.icon + m.gap) * (marks.len() - ix) as f32 + m.gap;
-            let y = top + (m.row_height - px(1.) - m.icon) / 2.;
+            let y = top + (m.row_height - m.line - m.icon) / 2.;
             cells.icons.push((Bounds::new(point(x, y), size(m.icon, m.icon)), icon.path(), colors.muted));
         }
         if jump {
@@ -1914,7 +1960,7 @@ impl<'a> Sheet<'a> {
             cells.quads.push(quad(inner, px(0.), transparent_black(), widths, colors.accent, BorderStyle::Solid));
         }
         if focus_here && self.focused {
-            cells.quads.push(quad(cell, px(0.), transparent_black(), px(2.), colors.accent, BorderStyle::Solid));
+            cells.quads.push(quad(inner, px(0.), transparent_black(), px(2.), colors.accent, BorderStyle::Solid));
         } else if focus_here && !has_selection && !staged {
             cells.quads.push(quad(inner, px(0.), transparent_black(), px(1.), colors.accent, BorderStyle::Solid));
         }
@@ -2027,22 +2073,22 @@ impl<'a> Sheet<'a> {
                 _ => ((row + 1).to_string(), if hovered_cell { colors.text } else { colors.muted }),
             };
             let line = plain.shape(&label, text_color, m.gutter_width - m.gutter_pad_x * 2., window);
-            let x = cell.right() - px(1.) - m.gutter_pad_x - line.width;
+            let x = cell.right() - m.line - m.gutter_pad_x - line.width;
             gutter.texts.push((line, point(x, top + m.cell_pad_y)));
             gutter.quads.push(fill(
-                Bounds::from_corners(point(cell.left(), cell.bottom() - px(1.)), cell.bottom_right()),
+                Bounds::from_corners(point(cell.left(), cell.bottom() - m.line), cell.bottom_right()),
                 colors.border,
             ));
-            let inner = Bounds::new(cell.origin, size(m.gutter_width - px(1.), m.row_height - px(1.)));
+            let inner = Bounds::new(cell.origin, size(m.gutter_width - m.line, m.row_height - m.line));
             if focus_display == Some(row) && selection.focus_col == GUTTER && self.focused {
-                gutter.quads.push(quad(cell, px(0.), transparent_black(), px(2.), colors.accent, BorderStyle::Solid));
+                gutter.quads.push(quad(inner, px(0.), transparent_black(), px(2.), colors.accent, BorderStyle::Solid));
             } else if focus_here {
                 gutter.quads.push(quad(inner, px(0.), transparent_black(), px(1.), colors.accent, BorderStyle::Solid));
             }
         }
         let rows = self.gutter_rows();
         gutter.quads.push(fill(
-            Bounds::from_corners(point(rows.right() - px(1.), rows.top()), rows.bottom_right()),
+            Bounds::from_corners(point(rows.right() - m.line, rows.top()), rows.bottom_right()),
             colors.border,
         ));
         (gutter, gutter_mask)
@@ -2064,7 +2110,7 @@ impl<'a> Sheet<'a> {
         }
         header.quads.push(fill(
             Bounds::from_corners(
-                point(header_mask.left(), header_mask.bottom() - px(1.)),
+                point(header_mask.left(), header_mask.bottom() - m.line),
                 point(self.columns_right.min(body.right()), header_mask.bottom()),
             ),
             colors.border,
@@ -2101,7 +2147,7 @@ impl<'a> Sheet<'a> {
         let key = grid.key_icon(column);
         let mut title_left = left + m.cell_pad_x;
         if let Some(icon) = key {
-            let top = cell.top() + (m.header_height - px(1.) - m.icon) / 2.;
+            let top = cell.top() + (m.header_height - m.line - m.icon) / 2.;
             let color = if icon == Lucide::KeyRound { colors.key } else { colors.link };
             header.icons.push((Bounds::new(point(title_left, top), size(m.icon, m.icon)), icon.path(), color));
             title_left += m.icon + m.gap;
@@ -2110,7 +2156,7 @@ impl<'a> Sheet<'a> {
         let title_color = if selected { colors.accent } else { colors.text };
         let meta = &grid.set.columns[column];
         let line = bold.shape(&display_text(&meta.name), title_color, title_width, window);
-        let title_top = cell.top() + (m.header_height - px(1.) - m.line_height) / 2.;
+        let title_top = cell.top() + (m.header_height - m.line - m.line_height) / 2.;
         // The type follows faintly, when the name leaves room for all of it. A cut `var…` says nothing.
         let room = title_width - line.width - m.gap;
         let type_name = display_type(grid.dialect, &meta.type_name);
@@ -2148,14 +2194,14 @@ impl<'a> Sheet<'a> {
         if selected {
             header.quads.push(fill(
                 Bounds::from_corners(
-                    point(cell.left(), cell.bottom() - px(1.) - px(2.)),
-                    point(cell.right(), cell.bottom() - px(1.)),
+                    point(cell.left(), cell.bottom() - m.line - m.ring),
+                    point(cell.right(), cell.bottom() - m.line),
                 ),
                 colors.accent,
             ));
         }
         header.quads.push(fill(
-            Bounds::from_corners(point(cell.right() - px(1.), cell.top()), cell.bottom_right()),
+            Bounds::from_corners(point(cell.right() - m.line, cell.top()), cell.bottom_right()),
             colors.border,
         ));
         let handle = Bounds::from_corners(point(cell.right() - px(RESIZE_HANDLE_PX), cell.top()), cell.bottom_right());
@@ -2181,20 +2227,14 @@ impl<'a> Sheet<'a> {
             BorderStyle::Solid,
         ));
 
-        // A border along each bar's lane, where the last column and row have theirs at the end of the scroll.
-        let lanes = self.grid.scroll.lanes();
+        // Along each bar's lane.
+        let (lanes, end) = (self.grid.scroll.lanes(), body.bottom_right() + point(m.line, m.line));
         let mut edges = Layer::new(bounds);
         if lanes.width > px(0.) {
-            edges.quads.push(fill(
-                Bounds::from_corners(point(body.right() - px(1.), bounds.top()), body.bottom_right()),
-                colors.border,
-            ));
+            edges.quads.push(fill(Bounds::from_corners(point(body.right(), bounds.top()), end), colors.border));
         }
         if lanes.height > px(0.) {
-            edges.quads.push(fill(
-                Bounds::from_corners(point(bounds.left(), body.bottom() - px(1.)), body.bottom_right()),
-                colors.border,
-            ));
+            edges.quads.push(fill(Bounds::from_corners(point(bounds.left(), body.bottom()), end), colors.border));
         }
         (corner, edges)
     }
@@ -2263,11 +2303,8 @@ impl Grid {
     }
 
     pub(crate) fn cell_point(&self, row: usize, col: usize) -> Point<Pixels> {
-        let (bounds, m, scroll) = (self.scroll.grid(), &self.metrics, self.scroll.position());
-        point(
-            bounds.left() + m.gutter_width + (self.col_x[col] + self.col_x[col + 1]) / 2. - scroll.x,
-            self.row_top(row) + m.row_height / 2.,
-        )
+        let middle = (self.col_left(col) + self.col_left(col + 1)) / 2.;
+        point(middle, self.row_top(row) + self.metrics.row_height / 2.)
     }
 
     pub(crate) fn gutter_point(&self, row: usize) -> Point<Pixels> {
@@ -2279,11 +2316,8 @@ impl Grid {
 
     // On the column's name, clear of its sort button and resize edge.
     pub(crate) fn header_point(&self, col: usize) -> Point<Pixels> {
-        let (bounds, m, scroll) = (self.scroll.grid(), &self.metrics, self.scroll.position());
-        point(
-            bounds.left() + m.gutter_width + self.col_x[col] + m.cell_pad_x + px(2.) - scroll.x,
-            bounds.top() + m.header_height / 2.,
-        )
+        let m = &self.metrics;
+        point(self.col_left(col) + m.cell_pad_x + px(2.), self.scroll.grid().top() + m.header_height / 2.)
     }
 }
 
@@ -2338,11 +2372,9 @@ impl Grid {
     }
 
     pub(crate) fn chevron_point(&self, col: usize) -> Point<Pixels> {
-        let (bounds, m, scroll) = (self.scroll.grid(), &self.metrics, self.scroll.position());
-        point(
-            bounds.left() + m.gutter_width + self.col_x[col + 1] - m.cell_pad_x - m.chevron / 2. - scroll.x,
-            bounds.top() + m.header_height / 2.,
-        )
+        let m = &self.metrics;
+        let middle = self.col_left(col + 1) - m.cell_pad_x - m.chevron / 2.;
+        point(middle, self.scroll.grid().top() + m.header_height / 2.)
     }
 
     pub(crate) fn check_point(&self, row: usize, col: usize) -> Point<Pixels> {

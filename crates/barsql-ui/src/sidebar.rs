@@ -652,8 +652,11 @@ impl Sidebar {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .border_t_1()
-                    .border_color(theme.border)
+                    // The open list's splitter draws the line.
+                    .map(|tree| match collapsed {
+                        true => tree.border_t_1().border_color(theme.border),
+                        false => tree.pt_px(),
+                    })
                     .child(div().flex_1().min_h_0().child(self.schema_tree.clone()))
                     .when(!collapsed, |el| {
                         el.child(
@@ -719,11 +722,46 @@ impl Render for Sidebar {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::TestAppContext;
+    use barsql_core::{ConnectionConfig, DatabaseInfo, DriverType};
+    use gpui_kit::component::ActiveTheme as _;
+    use gpui_kit::{Modifiers, TestAppContext, point, px};
 
     use super::Sidebar;
     use crate::dialogs::Alerted;
-    use crate::test_support::{Env, in_root};
+    use crate::test_support::{Env, SCALES, in_root, stroke, strokes};
+
+    #[gpui_kit::test]
+    fn one_line_parts_the_databases_from_the_tree(cx: &mut TestAppContext) {
+        let env = Env::new(cx);
+        let server = ConnectionConfig {
+            name: "Server".into(),
+            driver: DriverType::Postgres,
+            host: "127.0.0.1".into(),
+            port: 9,
+            database: "forum".into(),
+            username: "u".into(),
+            show_all_databases: true,
+            ..Default::default()
+        };
+        let server = env.runtime.block_on(env.bar.save_connection(server)).unwrap();
+        let (sidebar, cx) = in_root(cx, Sidebar::new);
+        cx.run_until_parked();
+        sidebar.update(cx, |sidebar, cx| sidebar.set_selected(&server.id, cx));
+        let pane = sidebar.read_with(cx, |sidebar, _| sidebar.database_pane());
+        let listed = DatabaseInfo { name: "forum".into(), can_connect: true, system: false };
+        pane.update(cx, |pane, cx| pane.show_list(vec![listed], cx));
+        for (scale, open) in SCALES.into_iter().flat_map(|scale| [(scale, true), (scale, false)]) {
+            cx.simulate_scale_factor_change(scale);
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(cx.debug_bounds("database-list").is_some(), open);
+            let list = cx.debug_bounds("databases").expect("the databases");
+            let (x, border) = (list.center().x, cx.update(|_, cx| cx.theme().border));
+            let lines = strokes(border, point(x, list.bottom() - px(4.)), point(x, list.bottom() + px(6.)), cx);
+            assert_eq!(lines, [stroke(1., scale)], "at {scale}x, open: {open}");
+            let toggle = cx.debug_bounds("databases-toggle").expect("its header");
+            cx.simulate_click(toggle.center(), Modifiers::none());
+        }
+    }
 
     #[gpui_kit::test]
     fn history_of_a_deleted_connection_says_why_it_cannot_open(cx: &mut TestAppContext) {

@@ -3,7 +3,10 @@ use std::time::Duration;
 use barsql_app::BarApp;
 use barsql_core::{ConnectionConfig, DriverType};
 use gpui_kit::component::Root;
-use gpui_kit::{AppContext as _, Context, Entity, Render, TestAppContext, VisualTestContext, Window};
+use gpui_kit::{
+    AppContext as _, Context, Entity, Hsla, Pixels, Point, Quad, Render, ScaledPixels, TestAppContext,
+    VisualTestContext, Window, point,
+};
 
 use crate::{actions, grid, list_nav, plan_view, saved_queries, schema, schema_tree, shortcuts, state, theme};
 
@@ -104,6 +107,36 @@ pub fn settle(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestCo
         std::thread::sleep(Duration::from_millis(5));
     }
     panic!("timed out waiting for the UI to settle");
+}
+
+// Display scales, for what rounds to device pixels.
+pub const SCALES: [f32; 7] = [1., 1.25, 1.5, 1.75, 2., 2.25, 3.];
+
+// The thickness GPUI gives a border `width` px wide, in device pixels.
+pub fn stroke(width: f32, scale: f32) -> usize {
+    (width * scale - 0.5).ceil() as usize
+}
+
+// How thick each stroke of `color` is that a line across or down the window crosses, in device pixels.
+pub fn strokes(color: Hsla, from: Point<Pixels>, to: Point<Pixels>, cx: &mut VisualTestContext) -> Vec<usize> {
+    let (quads, scale) = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        (window.painted_quads(), window.scale_factor())
+    });
+    let [from, to] = [from, to].map(|at| at.map(|at| (f32::from(at) * scale).floor()));
+    let along = |from: f32, to: f32, n: usize| if to > from { from + n as f32 } else { from };
+    let mut strokes = vec![0];
+    for n in 0..(to.x - from.x).max(to.y - from.y) as usize {
+        let center = point(along(from.x, to.x, n), along(from.y, to.y, n)).map(|at| ScaledPixels(at + 0.5));
+        let covers = |quad: &&Quad| quad.bounds.contains(&center) && quad.content_mask.bounds.contains(&center);
+        let shown = quads.iter().rev().find(covers).and_then(|quad| quad.background.as_solid());
+        match shown == Some(color) {
+            true => *strokes.last_mut().unwrap() += 1,
+            false => strokes.push(0),
+        }
+    }
+    strokes.retain(|&thickness| thickness > 0);
+    strokes
 }
 
 // As a person types: each key's tasks finish and a frame draws before the next key.
