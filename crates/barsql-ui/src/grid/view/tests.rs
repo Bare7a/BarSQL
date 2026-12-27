@@ -6,11 +6,12 @@ use std::sync::Arc;
 use barsql_db::{ChunkBuilder, ColumnMeta, ResultSet};
 use barsql_io::ExportFormat;
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::Root;
+use gpui_kit::component::scroll::ScrollbarHandle as _;
+use gpui_kit::component::{ActiveTheme as _, Root};
 use gpui_kit::{
-    AppContext as _, Bounds, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement, Modifiers,
-    MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, ScrollDelta, ScrollEvent,
-    Styled as _, TestAppContext, VisualTestContext, Window, div, point, px,
+    AppContext as _, Axis, Bounds, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement, Modifiers,
+    MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Quad, Render, ScaledPixels,
+    ScrollDelta, ScrollEvent, Styled as _, TestAppContext, VisualTestContext, Window, div, point, px,
 };
 
 use super::{
@@ -18,7 +19,7 @@ use super::{
 };
 use crate::grid::copy::flag;
 use crate::grid::range::CellRange;
-use crate::test_support::Env;
+use crate::test_support::{Env, SCALES, stroke, strokes};
 use crate::theme::contrast;
 
 // The engine's own true and false, or 0 and 1 in a column declared boolean, as SQLite stores them.
@@ -743,7 +744,7 @@ fn the_end_of_millions_of_rows_draws_and_scrolls_evenly(cx: &mut TestAppContext)
             assert_eq!(g.row_top(row + 1) - top, height, "row {row}");
             assert_eq!([g.row_at(top + px(1.)), g.row_at(top + height - px(1.))], [row, row]);
         }
-        assert_eq!(g.row_top(rows), g.scroll.viewport().bottom(), "the last row ends at the bottom");
+        assert_eq!(g.row_top(rows) - g.metrics.line, g.scroll.viewport().bottom(), "the last row ends at the bottom");
     });
     let at = read(&grid, cx, |g| g.cell_point(rows - 5, 0));
     let before = read(&grid, cx, |g| g.scroll.y());
@@ -829,9 +830,8 @@ fn the_bars_never_cover_the_last_row_or_column(cx: &mut TestAppContext) {
     assert_eq!(hit(point(body.right() + px(1.), body.top() + px(1.)), cx), None, "the right lane, over a column");
 
     cx.simulate_keystrokes("end right right");
-    let (bounds, ..) = geometry(&grid, cx);
-    let corner = bounds.bottom_right() - point(LANE, LANE);
-    assert_eq!(hit(corner - point(px(1.), px(1.)), cx), Some(Target::Cell { row: 499, col: 2 }));
+    let corner = body.bottom_right() - point(px(1.), px(1.));
+    assert_eq!(hit(corner, cx), Some(Target::Cell { row: 499, col: 2 }));
 }
 
 // GPUI Kit's bar takes only the primary button, so a right-click would reach the grid and open the focused cell's menu.
@@ -1038,7 +1038,7 @@ fn a_row_pushed_since_the_last_frame_scrolls_into_view(cx: &mut TestAppContext) 
     });
     let (position, viewport, row) =
         read(&grid, cx, |g| (g.scroll.position(), g.scroll.viewport(), g.metrics.row_height));
-    assert!(position.y + viewport.size.height >= row * 101., "{position:?} {viewport:?}");
+    assert!(position.y + viewport.size.height >= row * 101. - px(1.), "{position:?} {viewport:?}");
 }
 
 // A cell's own values, like a foreign key's referenced columns, win over its column's.
@@ -1143,14 +1143,185 @@ fn a_cleared_cell_stages_null_and_a_typed_one_its_text(cx: &mut TestAppContext) 
     assert_eq!(*edits.borrow(), [(0, 0, None), (0, 1, Some("x".into()))]);
 }
 
-// An owner can size the grid to its rows before it first paints: the header and every row, as they're painted.
+// The grid sized to its rows, as the structure tab has it.
+struct Fitted(Entity<Grid>);
+
+impl Render for Fitted {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let height = self.0.read(cx).fit_height(window);
+        div().child(div().h(px(20.))).child(div().h(height).child(self.0.clone()))
+    }
+}
+
 #[gpui_kit::test]
-fn the_fit_height_is_the_header_and_rows(cx: &mut TestAppContext) {
-    let (_env, grid, cx) = open(cx, 3);
-    let fit = cx.update(|window, cx| grid.read(cx).fit_height(window));
-    draw(cx);
-    let m = read(&grid, cx, |g| g.metrics);
-    assert_eq!(fit, m.header_height + m.row_height * 3.);
+fn a_grid_sized_to_its_rows_has_nothing_to_scroll(cx: &mut TestAppContext) {
+    let _env = Env::new(cx);
+    let grid = cx.new(|cx| Grid::new(columns(), cx));
+    let fitted = grid.clone();
+    let window = cx.add_window(move |window, cx| Root::new(cx.new(|_| Fitted(fitted)), window, cx));
+    let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+    for scale in SCALES {
+        cx.simulate_scale_factor_change(scale);
+        for rows in 1..=12 {
+            let mut set = ResultSet::new(columns());
+            set.push(Arc::new(sample(rows).finish()));
+            grid.update(cx, |grid, cx| grid.replace_set(set, &[], cx));
+            draw(cx);
+            let last = read(&grid, cx, |g| g.row_top(rows) - g.metrics.line);
+            let (body, bar) = read(&grid, cx, |g| (g.scroll.viewport().bottom(), g.scroll.bar(Axis::Vertical)));
+            assert!((last - body).abs() < px(0.01), "{rows} rows at {scale}x end at {last}, the grid at {body}");
+            let (content, room) = (bar.content_size().height, bar.viewport_bounds().size.height);
+            assert!(content <= room, "a bar for {rows} rows at {scale}x: {content} in {room}");
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn lines_and_the_focus_ring_are_as_thick_in_every_row(cx: &mut TestAppContext) {
+    let (_env, grid, cx) = open(cx, 100);
+    let (border, accent) = cx.update(|_, cx| (cx.theme().border, cx.theme().primary));
+    grid.update(cx, |grid, _| grid.widths = vec![Width::Px(px(701.)); 3]);
+    cx.simulate_keystrokes("down down right");
+    for (scale, scrolled) in SCALES.into_iter().flat_map(|scale| [0., 0.3, 10.7].map(|by| (scale, by))) {
+        cx.simulate_scale_factor_change(scale);
+        grid.update(cx, |grid, cx| {
+            grid.scroll.scroll_to(px(scrolled), scrolled.into());
+            cx.notify();
+        });
+        draw(cx);
+        let points = |g: &Grid| [g.cell_point(2, 1), g.gutter_point(2), g.header_point(1), g.cell_point(10, 2)];
+        let [cell, gutter, header, end] = read(&grid, cx, points);
+        let down = |x| (point(x, px(0.)), point(x, end.y));
+        let across = |y| (point(px(0.), y), point(end.x, y));
+        for (name, (from, to), sides) in [
+            ("down the focused cell", down(cell.x), 2),
+            ("across the focused cell", across(cell.y), 2),
+            ("down the row numbers", down(gutter.x), 0),
+            ("across the header", across(header.y), 0),
+        ] {
+            let at = format!("{name} at {scale}x, scrolled by {scrolled}");
+            let lines = strokes(border, from, to, cx);
+            assert!(lines.len() > 1 && lines.iter().all(|&line| line == stroke(1., scale)), "{at}: {lines:?}");
+            assert_eq!(strokes(accent, from, to, cx), vec![stroke(2., scale); sides], "{at}");
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn the_cell_editor_fills_the_cell_up_to_its_lines(cx: &mut TestAppContext) {
+    let (_env, grid, cx) = open(cx, 10);
+    grid.update(cx, |grid, cx| grid.set_overlay(TableOverlay { editable: true, ..Default::default() }, cx));
+    cx.simulate_keystrokes("down right");
+    for scale in SCALES {
+        cx.simulate_scale_factor_change(scale);
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        let ring = cx.update(|window, cx| {
+            let of_ring = |quad: &&Quad| quad.background == cx.theme().ring.into();
+            window.painted_quads().iter().rfind(of_ring).map(|quad| quad.bounds).expect("the editor's ring")
+        });
+        let around = read(&grid, cx, |g| {
+            let (m, corner) = (&g.metrics, point(g.col_left(1), g.row_top(1)));
+            let end = point(g.col_left(2) - m.line, g.row_top(2) - m.line);
+            Bounds::from_corners(corner, end).dilate(m.ring).map(|at| ScaledPixels((f32::from(at) * scale).round()))
+        });
+        assert_eq!(ring, around, "at {scale}x");
+        cx.simulate_keystrokes("escape");
+    }
+}
+
+// Its input keeps room free past the caret, so a value as wide as its column would slide out of sight.
+#[gpui_kit::test]
+fn a_cells_text_stays_put_as_its_editor_opens(cx: &mut TestAppContext) {
+    let (_env, grid, cx) = open(cx, 100);
+    grid.update(cx, |grid, cx| grid.set_overlay(TableOverlay { editable: true, ..Default::default() }, cx));
+    for (scale, zoom) in SCALES.into_iter().flat_map(|scale| [10., 13., 22.].map(|zoom| (scale, zoom))) {
+        cx.simulate_scale_factor_change(scale);
+        cx.update(|window, cx| crate::theme::set_zoom(zoom, window, cx));
+        draw(cx);
+        let text = read(&grid, cx, |g| g.metrics.ch * "name 99".len() as f32);
+        let tight = read(&grid, cx, |g| text + g.metrics.cell_pad_x * 2. + px(1.));
+        for (row, width) in [(98, Width::Ch("name 98".len() + 3)), (99, Width::Px(tight))] {
+            cx.update(|window, cx| {
+                grid.update(cx, |grid, cx| {
+                    grid.widths[1] = width;
+                    grid.edit_cell(row, 1, window, cx);
+                })
+            });
+            draw(cx);
+            let (caret, line, cell) = cx.update(|_, cx| {
+                let grid = grid.read(cx);
+                let input = grid.editing.as_ref().unwrap().input.read(cx);
+                let (start, m) = (point(grid.col_left(1), grid.row_top(row)), &grid.metrics);
+                let end = point(grid.col_left(2) - m.line, grid.row_top(row + 1) - m.line);
+                (input.cursor_layout().expect("a caret").0, input.input_bounds(), Bounds::from_corners(start, end))
+            });
+            let at = format!("row {row} at {scale}x, zoom {zoom}");
+            let (pad_x, pad_y) = read(&grid, cx, |g| (g.metrics.cell_pad_x, g.metrics.cell_pad_y));
+            assert!((caret.left() - cell.left() - pad_x - text).abs() < px(0.1), "{at}: {caret:?} in {cell:?}");
+            assert!(caret.right() < cell.right(), "{at}: {caret:?} in {cell:?}");
+            assert!((line.top() - cell.top() - pad_y).abs() < px(0.01), "{at}: {line:?} in {cell:?}");
+            cx.simulate_keystrokes("escape");
+        }
+    }
+}
+
+// Above a footer and beside a panel, each with a border of its own.
+struct Framed(Entity<Grid>);
+
+impl Render for Framed {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let border = cx.theme().border;
+        let beside = div().w(px(60.)).h_full().border_l_1().border_color(border);
+        let row = div().flex().flex_1().min_h_0().child(div().flex_1().min_w_0().child(self.0.clone())).child(beside);
+        div().flex().flex_col().size_full().child(row).child(div().h(px(30.)).border_t_1().border_color(border))
+    }
+}
+
+#[gpui_kit::test]
+fn the_last_row_and_column_share_the_line_that_follows(cx: &mut TestAppContext) {
+    let _env = Env::new(cx);
+    let grid = cx.new(|cx| Grid::new(columns(), cx));
+    let framed = grid.clone();
+    let window = cx.add_window(move |window, cx| Root::new(cx.new(|_| Framed(framed)), window, cx));
+    let cx = VisualTestContext::from_window(window.into(), cx).into_mut();
+    let (border, ring) = cx.update(|_, cx| (cx.theme().border, cx.theme().ring));
+    grid.update(cx, |grid, cx| grid.set_overlay(TableOverlay { editable: true, ..Default::default() }, cx));
+    // Rows that scroll, columns that do, and both.
+    for (scale, (rows, width)) in
+        SCALES.into_iter().flat_map(|s| [(100, 90.), (3, 900.), (100, 900.)].map(|of| (s, of)))
+    {
+        cx.simulate_scale_factor_change(scale);
+        let mut set = ResultSet::new(columns());
+        set.push(Arc::new(sample(rows).finish()));
+        grid.update(cx, |grid, cx| {
+            grid.replace_set(set, &[], cx);
+            grid.scroll.scroll_to(px(0.), 0.);
+            grid.widths = vec![Width::Px(px(width)); 3];
+            grid.user_sized = (0..3).collect();
+        });
+        draw(cx);
+        for row in [rows / 2, rows - 1] {
+            cx.update(|window, cx| grid.update(cx, |grid, cx| grid.focus_cell(row, 2, window, cx)));
+            draw(cx);
+            let (cell, end) =
+                read(&grid, cx, |g| (g.cell_point(row, 2), g.scroll.viewport().bottom_right() + point(px(8.), px(8.))));
+            let at = format!("row {row} of {rows}, {width}px columns, at {scale}x");
+            let (down, across) = (point(cell.x, end.y), point(end.x, cell.y));
+            if rows == 100 {
+                assert_eq!(strokes(border, cell, down, cx), [stroke(1., scale)], "below {at}");
+            }
+            if width == 900. {
+                assert_eq!(strokes(border, cell, across, cx), [stroke(1., scale)], "beside {at}");
+            }
+            cx.simulate_keystrokes("enter");
+            draw(cx);
+            for (side, to) in [("below", down), ("beside", across)] {
+                assert_eq!(strokes(ring, cell, to, cx), [stroke(2., scale)], "the editor's ring {side} {at}");
+            }
+            cx.simulate_keystrokes("escape");
+        }
+    }
 }
 
 // A fitted column makes room for its cells' marks beside its text, as it does for a header's key icon.

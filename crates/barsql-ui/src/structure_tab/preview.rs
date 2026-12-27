@@ -98,10 +98,12 @@ pub(super) fn panel(tab: &StructureTab, cx: &mut Context<StructureTab>) -> impl 
     v_flex()
         .debug_selector(|| "structure-preview-panel".into())
         .relative()
-        // Open, it takes the room the rows leave, and no less than the height its edge was dragged to.
-        .map(|panel| if open { panel.flex_1().min_h(least) } else { panel.flex_none() })
-        .border_t_1()
-        .border_color(theme.border)
+        // Open, it takes the room the rows leave, and no less than the height its edge was dragged to. Its splitter
+        // draws the line then.
+        .map(|panel| match open {
+            true => panel.flex_1().min_h(least).pt_px(),
+            false => panel.flex_none().border_t_1().border_color(theme.border),
+        })
         .child(
             h_flex()
                 .h(rems(LABEL_ROW))

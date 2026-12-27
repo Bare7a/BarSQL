@@ -1,12 +1,14 @@
 use barsql_core::{ConnectionConfig, Value};
 use barsql_sql::structure::Section;
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{Entity, Modifiers, MouseButton, Pixels, TestAppContext, point, px};
 
 use super::driver::{Driver, open, open_with, selector};
 use crate::actions::{CloseTab, EditTableStructure, Quit, ReopenClosedTab};
 use crate::grid::Grid;
 use crate::schema_tree::SchemaTree;
+use crate::test_support::{SCALES, stroke, strokes};
 use crate::workspace::QuitRequests;
 
 // Table menu positions, counted from Browse data at 0.
@@ -194,6 +196,23 @@ fn the_rows_take_their_height_and_the_preview_the_rest(cx: &mut TestAppContext) 
     let footer = bounds_of(&mut app, "structure-footer");
     assert_eq!(panel.top(), body.bottom());
     assert!(panel.bottom() <= footer.top(), "{panel:?} over {footer:?}");
+}
+
+#[gpui_kit::test]
+fn one_line_parts_the_rows_from_the_preview(cx: &mut TestAppContext) {
+    let mut app = structure_of(cx);
+    for (scale, open) in SCALES.into_iter().flat_map(|scale| [(scale, true), (scale, false)]) {
+        app.cx.simulate_scale_factor_change(scale);
+        let (body, panel) = (bounds_of(&mut app, "structure-body"), bounds_of(&mut app, "structure-preview-panel"));
+        let grid = grid(&mut app);
+        let last = app.grid_point(&grid, |grid| grid.cell_point(1, NAME));
+        for (place, x) in [("under the rows", last.x), ("beside them", body.right() - px(40.))] {
+            let border = app.cx.update(|_, cx| cx.theme().border);
+            let lines = strokes(border, point(x, last.y), point(x, panel.top() + px(8.)), app.cx);
+            assert_eq!(lines, [stroke(1., scale)], "{place} at {scale}x, open: {open}");
+        }
+        app.click("structure-preview-toggle");
+    }
 }
 
 #[gpui_kit::test]
